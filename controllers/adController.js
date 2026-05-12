@@ -1,3 +1,6 @@
+import { randomBytes } from "crypto";
+import { gzip } from "zlib";
+import { promisify } from "util";
 import { AdConfig, AdConfigHistory } from "../models/AdConfig.js";
 import AdSettings from "../models/AdSettings.js";
 import User from "../models/userModel.js";
@@ -5,7 +8,10 @@ import { verifySSV, checkRewardRateLimit, checkDailyCap } from "../services/AdMo
 import { getFeedProfile } from "../services/PsychProfilerService.js";
 import redisClient, { REDIS_CONFIG, isRedisReady } from "../config/redis.js";
 import { invalidate as invalidateSuperCache } from "../middleware/superCache.js";
+import { putR2Object, getR2PublicBase, R2_CONTEXT_DEFAULT } from "../services/r2Storage.js";
 import url from 'url';
+
+const gzipAsync = promisify(gzip);
 
 /** v2: includes engagementManualOverride + resolved auto vs manual caps */
 const ADS_SETTINGS_REDIS_KEY = `${REDIS_CONFIG.PREFIXES.CACHE}ads:settings:v2`;
@@ -478,6 +484,64 @@ export const updateAdConfig = async (req, res) => {
 
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
+    }
+};
+
+/**
+ * Admin: upload image or video for an in-house promo creative.
+ * Images → gzip → R2  (URL ends in .ext.gz, client decompresses with pako)
+ * Videos → raw → R2   (MP4/WebM are already compressed; gzip adds no benefit)
+ *
+ * POST /admin/ads/promo-upload  (multipart field: "media")
+ * Returns: { success: true, url: "https://cdn.../ads/..." }
+ */
+export const uploadAdPromoMedia = async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: "No file uploaded" });
+        }
+        const { buffer, mimetype, originalname } = req.file;
+
+        // Safe extension
+        const rawExt = (originalname || "file").split(".").pop().toLowerCase().replace(/[^\w]/g, "") || "bin";
+
+        const IMAGE_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"]);
+        const VIDEO_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm", "video/x-msvideo"]);
+        const isImage = IMAGE_TYPES.has(mimetype) || mimetype.startsWith("image/");
+        const isVideo = VIDEO_TYPES.has(mimetype) || mimetype.startsWith("video/");
+
+        if (!isImage && !isVideo) {
+            return res.status(400).json({ success: false, message: `Unsupported type: ${mimetype}` });
+        }
+
+        const uid = `${Date.now()}_${randomBytes(6).toString("hex")}`;
+
+        let publicUrl;
+        if (isImage) {
+            // Gzip the image — client (pako) decompresses on device, zero server load at read time
+            const compressed = await gzipAsync(buffer, { level: 6 });
+            const key = `ads/${uid}.${rawExt}.gz`;
+            publicUrl = await putR2Object({
+                key,
+                body: compressed,
+                contentType: mimetype,
+                context: R2_CONTEXT_DEFAULT,
+            });
+        } else {
+            // Raw video — already compressed codec, gzip wastes CPU and adds latency
+            const key = `ads/${uid}.${rawExt}`;
+            publicUrl = await putR2Object({
+                key,
+                body: buffer,
+                contentType: mimetype,
+                context: R2_CONTEXT_DEFAULT,
+            });
+        }
+
+        res.json({ success: true, url: publicUrl });
+    } catch (e) {
+        console.error("[uploadAdPromoMedia]", e);
+        res.status(500).json({ success: false, message: e.message || "Upload failed" });
     }
 };
 
