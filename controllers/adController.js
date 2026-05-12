@@ -41,7 +41,8 @@ function sanitizeInHousePromotions(raw) {
     return raw.slice(0, 25).map((p) => {
         const placementRaw = String(p.placement || "home").toLowerCase().replace(/[^a-z0-9_-]/g, "") || "home";
         const placement = PLACEMENT_ALLOW.has(placementRaw) ? placementRaw : "home";
-        const format = p.format === "video" ? "video" : "image";
+        const VALID_FORMATS = new Set(["image", "video", "youtube", "instagram"]);
+        const format = VALID_FORMATS.has(p.format) ? p.format : "image";
         return {
             enabled: Boolean(p.enabled),
             placement,
@@ -207,10 +208,11 @@ export const getInHousePromotion = async (req, res) => {
         const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 10) : 1;
         const selected = candidates.slice(0, limit);
 
+        const RESPONSE_FORMATS = new Set(["image", "video", "youtube", "instagram"]);
         const mapPromo = (p) => ({
             id: p._id != null ? String(p._id) : undefined,
             placement: p.placement,
-            format: p.format === "video" ? "video" : "image",
+            format: RESPONSE_FORMATS.has(p.format) ? p.format : "image",
             mediaUrl: String(p.mediaUrl || "").trim(),
             thumbnailUrl: String(p.thumbnailUrl || "").trim(),
             linkUrl: String(p.linkUrl || "").trim(),

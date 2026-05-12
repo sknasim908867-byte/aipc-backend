@@ -45,7 +45,7 @@ const adSettingsSchema = new mongoose.Schema(
                     enabled: { type: Boolean, default: false },
                     /** home | feed | more | kbc | profile | exam | wallet | global */
                     placement: { type: String, required: true, maxlength: 64 },
-                    format: { type: String, enum: ["image", "video"], default: "image" },
+                    format: { type: String, enum: ["image", "video", "youtube", "instagram"], default: "image" },
                     mediaUrl: { type: String, maxlength: 2048, default: "" },
                     thumbnailUrl: { type: String, maxlength: 2048, default: "" },
                     linkUrl: { type: String, maxlength: 2048, default: "" },
