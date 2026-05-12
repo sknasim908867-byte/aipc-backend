@@ -201,22 +201,27 @@ export const getInHousePromotion = async (req, res) => {
         });
 
         candidates.sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0));
-        const win = candidates[0];
-        if (!win) return res.json({ success: true, promotion: null });
+        if (candidates.length === 0) return res.json({ success: true, promotion: null, promotions: [] });
 
-        const id = win._id != null ? String(win._id) : undefined;
+        const rawLimit = parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 10) : 1;
+        const selected = candidates.slice(0, limit);
+
+        const mapPromo = (p) => ({
+            id: p._id != null ? String(p._id) : undefined,
+            placement: p.placement,
+            format: p.format === "video" ? "video" : "image",
+            mediaUrl: String(p.mediaUrl || "").trim(),
+            thumbnailUrl: String(p.thumbnailUrl || "").trim(),
+            linkUrl: String(p.linkUrl || "").trim(),
+            title: String(p.title || "").trim(),
+            body: String(p.body || "").trim(),
+        });
+
         res.json({
             success: true,
-            promotion: {
-                id,
-                placement: win.placement,
-                format: win.format === "video" ? "video" : "image",
-                mediaUrl: String(win.mediaUrl || "").trim(),
-                thumbnailUrl: String(win.thumbnailUrl || "").trim(),
-                linkUrl: String(win.linkUrl || "").trim(),
-                title: String(win.title || "").trim(),
-                body: String(win.body || "").trim(),
-            },
+            promotion: mapPromo(selected[0]),
+            promotions: selected.map(mapPromo),
         });
     } catch (e) {
         console.error("[getInHousePromotion]", e);
