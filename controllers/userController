@@ -1,0 +1,12 @@
+import ActivityService from "../services/UserActivityService.js";
+
+// In Login
+await ActivityService.log(req, { userId: user._id, type: "AUTH", action: "LOGIN" });
+
+// In Exam (Tab Switch)
+await ActivityService.log(req, { 
+    userId: user._id, 
+    type: "EXAM_EVENT", 
+    action: "TAB_SWITCH", 
+    meta: { sessionId: "XYZ" } 
+});

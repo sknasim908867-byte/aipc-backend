@@ -1,0 +1,48 @@
+import mongoose from "mongoose";
+
+const MESSAGE_STATUSES = ["sent", "delivered", "seen"];
+
+const MessageSchema = new mongoose.Schema(
+  {
+    sender: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
+    receiver: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
+    /** Gzip-compressed body, stored as base64 (fits String; avoids Mixed/binary bloat in logs). */
+    content: { type: String, required: true },
+    contentEncoding: {
+      type: String,
+      enum: ["gzip-base64"],
+      default: "gzip-base64",
+    },
+    mediaUrl: { type: String, default: "", trim: true, maxlength: 2048 },
+    status: {
+      type: String,
+      enum: MESSAGE_STATUSES,
+      default: "sent",
+      index: true,
+    },
+    timestamp: { type: Date, default: Date.now, index: true },
+  },
+  {
+    collection: "messages",
+    timestamps: false,
+  }
+);
+
+// Conversation inbox / outbox — used by fetch APIs (lean + projection).
+MessageSchema.index({ sender: 1, receiver: 1, timestamp: -1 });
+MessageSchema.index({ receiver: 1, sender: 1, timestamp: -1 });
+
+const Message = mongoose.models.Message || mongoose.model("Message", MessageSchema);
+
+export default Message;
+export { MESSAGE_STATUSES };

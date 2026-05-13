@@ -1,0 +1,20 @@
+# অথবা
+vim models/UserActivity.js
+import mongoose from "mongoose";
+
+const MistakeSchema = new mongoose.Schema({
+  userId: { type: String, required: true }, // Firebase UID or similar
+  bankId: { type: String, required: true },
+  subject: String,
+  questionId: String,
+  questionText: String, // স্টুডেন্ট অফলাইনে থাকলেও যাতে ভুল দেখতে পারে তাই টেক্সট সেভ করছি
+  correctAnswer: String,
+  myWrongAnswer: String,
+  savedAt: { type: Date, default: Date.now }
+});
+
+// এক ইউজার যেন একই ভুলের ডুপ্লিকেট না বানায় তার জন্য কম্পাউন্ড ইনডেক্স
+MistakeSchema.index({ userId: 1, questionId: 1 }, { unique: true });
+
+const UserActivity = mongoose.model("MistakeVault", MistakeSchema);
+export default UserActivity;

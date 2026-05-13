@@ -112,6 +112,14 @@ import {
     deleteCoinOffer,
 } from '../controllers/wallet.controller.js';
 import { listAdminTutorials, createTutorial, updateTutorialCarouselSettings, createTutorialsBulk, deleteTutorial, updateTutorial } from '../controllers/tutorialController.js';
+import {
+    adminListPosts,
+    adminGetPost,
+    adminSetEngagement,
+    adminToggleHidePost,
+    adminDeletePost,
+} from '../controllers/adminEngagementController.js';
+import { getAdminAppContent, putAdminAppContent } from '../controllers/appContentAdminController.js';
 
 const router = express.Router();
 
@@ -238,6 +246,10 @@ router.get('/users/:id/banks', requireAdminPermission('content'), (req, res, nex
 router.get('/support-tickets', requireAdminPermission('support'), listSupportTickets);
 router.patch('/support-tickets/:id', requireAdminPermission('support'), patchSupportTicket);
 
+// ── AI support cheat sheet / rule book + legal HTML (mobile CMS) ───────────────
+router.get('/app-content', requireAdminPermission('settings'), getAdminAppContent);
+router.put('/app-content', requireAdminPermission('settings'), putAdminAppContent);
+
 // ── Question issue reports (embedded bank questions) ──────────────────────────
 router.get('/reports', requireAdminPermission('moderation'), listAdminQuestionReports);
 router.patch('/reports/:id', requireAdminPermission('moderation'), patchAdminQuestionReport);
@@ -313,6 +325,13 @@ router.delete('/assets/:id', requireAdminPermission('content'), deleteAsset);
 
 // ── Creator hub: reel (HLS) + MCQ with gzip explanation ──────────────────────
 router.post('/publish', requireAdminPermission('content'), handlePublishUpload, publishCreatorContent);
+
+// ── Feed Post Engagement (manual admin control) ───────────────────────────────
+router.get('/posts',                    requireAdminPermission('moderation'), adminListPosts);
+router.get('/posts/:id',                requireAdminPermission('moderation'), adminGetPost);
+router.post('/posts/:id/engagement',    requireAdminPermission('moderation'), adminSetEngagement);
+router.patch('/posts/:id/hide',         requireAdminPermission('moderation'), adminToggleHidePost);
+router.delete('/posts/:id',             requireAdminPermission('moderation'), adminDeletePost);
 
 // ── Coin Offers (FOMO / Gamified packs) ───────────────────────────────────────
 router.get('/coin-offers',        requireAdminPermission('settings'), adminGetAllCoinOffers);

@@ -1,0 +1,1540 @@
+/**
+ * ========================================================================================================
+ * _______ _____ _______                   _             _           _____    ______ ______             ________ _____
+ * |__   __|_   _|__   __|/\         | \ | |       / ____| |  ____|  ____|            |  ____|  __ \
+ * | |    | |    | |  /  \        |  \| |       | (___   | |__    | |__ ______| |__  | |__) |
+ * | |    | |    | | / /\ \       | . ` |        \___ \  |  __| |  __|______|  __| |  _  /
+ * | |   _| |_   | |/ ____ \      | |\  |        ____) | | |____| |            | |____| | \ \
+ * |_|  |_____|  |_/_/    \_\ |_| \_|       |_____/  |______|_|            |______|_|  \_\
+ *
+ * ========================================================================================================
+ * 🛡️ AIPC BACKEND SERVER - TITAN NUCLEAR EDITION (v5000.STABLE_FINAL_PATCHED)
+ * ========================================================================================================
+ * * 👤 Author              : Nasim Bhay
+ * * 🎯 Hardware            : 1GB RAM / 1 vCPU (Oracle Cloud Free Tier Optimized)
+ * * 🚦 Capacity            : 50,000+ Concurrent Users (With Hysteresis Load Shedding)
+ * * 🏛️ Architecture        : Monolithic Async Event-Driven Architecture
+ * * 🔧 Optimization        : Gzip, Aggressive GC, Connection Pooling, Buffer Logging
+ * * 🐛 FIXED               : REMOVED 'hpp' & 'xss-clean'; Express 5–safe mongo sanitize (no req.query =).
+ * * 🛡️ SECURITY            : Custom In-Place Sanitizer (Non-Destructive).
+ * ========================================================================================================
+ */
+
+// ========================================================================================================
+// 📦 PHASE 1: BOOTSTRAP & DEPENDENCY INJECTION
+// ========================================================================================================
+
+// 1.1 Environment Loading (CRITICAL: Must be first)
+// Uses dotenv/config (process.cwd()-based) as primary loader.
+// A second absolute-path load runs inside hybridDb.js → loadConfig() as safety net.
+import 'dotenv/config';
+
+// 1.2 Core Node Modules
+import fs from "fs-extra";
+import path from "path";
+import { fileURLToPath } from 'url';
+import {
+    performance,
+    monitorEventLoopDelay
+} from 'perf_hooks';
+import v8 from 'v8'; // For deep memory inspection
+import crypto from 'crypto';
+import http from 'http';
+import os from 'os';
+import { constants as zlibConstants } from 'zlib';
+import { execSync } from 'child_process';
+
+// 1.3 Third-Party Frameworks
+import express from "express";
+// EMERGENCY: global mongo-sanitize middleware disabled (see PHASE 9).
+// import * as mongoSanitizeModule from "express-mongo-sanitize";
+import cors from "cors";
+import helmet from "helmet";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
+import net from "net"; 
+import compression from "compression"; // 🔥 PERFORMANCE BOOSTER
+import exploitDropMiddleware, { matchesExploitProbe } from "./middleware/exploitProbe.js";
+
+// ❌ REMOVED CRASHING LIBS: hpp, xss-clean are GONE.
+
+// ⚡ 1.4 HYBRID CACHE & DB IMPORT
+import HybridCache from "./config/cacheConfig.js"; 
+import './config/firebase.js'; // 🔥 Initialize Firebase Admin on Boot
+import TitanDB, { SystemDiagnostics } from "./services/hybridDb.js"; // 🔥 HYBRID DB ENGINE
+// TitanDB.shutdown() stops the WorkerService polling interval for clean PM2 exit
+import redisClient, { createLocalSubscriber, REDIS_CONFIG } from "./config/redis.js"; // 🔑 Redis for rate limiting + Socket adapter
+
+// ========================================================================================================
+// 🔍 PHASE 2: PRE-FLIGHT DIAGNOSTICS & CONFIGURATION
+// ========================================================================================================
+
+// 🔧 FIX: __dirname definition for ES Modules
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// 🛡️ Hard fail if critical secrets are missing or match known insecure defaults (audit / dev leaks).
+const INSECURE_SECRET_VALUES = new Set(
+    [
+        '',
+        'default',
+        'secret',
+        'changeme',
+        'titan_super_secret_key_v1_mega',
+        'titan_refresh_super_secret',
+        'titan_secret_key_prod',
+    ].map((s) => String(s).trim().toLowerCase())
+);
+
+const assertStrongSecret = (name, value) => {
+    const v = value == null ? '' : String(value).trim();
+    if (!v || INSECURE_SECRET_VALUES.has(v.toLowerCase())) {
+        console.error(
+            `\n❌ [FATAL] ${name} is missing or uses an insecure default. Set a strong unique secret in the environment.\n`
+        );
+        process.exit(1);
+    }
+};
+
+['MONGO_URI', 'JWT_SECRET', 'REFRESH_SECRET'].forEach((key) => {
+    if (key === 'MONGO_URI') {
+        if (!process.env.MONGO_URI || !String(process.env.MONGO_URI).trim()) {
+            console.error('\n❌ [FATAL] MONGO_URI is required.\n');
+            process.exit(1);
+        }
+        return;
+    }
+    assertStrongSecret(key, process.env[key]);
+});
+
+// 2.2 System Constants
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const PRIMARY_PORT = Number(process.env.PORT) || 5000;
+const FALLBACK_PORT =
+    Number(process.env.PORT_FALLBACK) || 5004;
+let ACTIVE_PORT = PRIMARY_PORT;
+const ADMIN_SECRET = process.env.ADMIN_SECRET || "titan_admin_override";
+
+// ⚠️ MEMORY TUNING FOR 1GB RAM SERVER
+// OS takes ~200MB. Node overhead ~50MB. Safe Heap Limit = 750MB.
+const MEMORY_LIMIT_MB = 750; 
+
+// 2.3 Directory Scaffolding
+const logDirectory = path.join(__dirname, 'logs');
+const uploadDir = path.join(__dirname, "uploads");
+const tempDir = path.join(__dirname, "temp");
+
+try {
+    fs.ensureDirSync(logDirectory);
+    fs.ensureDirSync(uploadDir); // ✅ Ensures 'uploads' folder exists for Multer
+    fs.ensureDirSync(tempDir);
+} catch (e) {
+    console.error("❌ [FS ERROR] Failed to create system directories:", e.message);
+    process.exit(1);
+}
+
+// 2.4 Stream Initialization (Singletons)
+const accessLogStream = fs.createWriteStream(path.join(logDirectory, 'access.log'), { flags: 'a' });
+const errorLogStream = fs.createWriteStream(path.join(logDirectory, 'error.log'), { flags: 'a' });
+
+// ========================================================================================================
+// 📊 PHASE 3: GLOBAL STATE & TELEMETRY
+// ========================================================================================================
+
+global.SERVER_HEALTH = {
+    status: 'BOOTING',        // BOOTING -> ONLINE -> OVERLOAD -> SHUTTING_DOWN
+    dbConnection: false,
+    redisConnection: false,   // Will be updated by HybridCache
+    errorRate: 0,             // Errors per second rolling window
+    droppedLogs: 0,           // Logs dropped due to backpressure
+    activeRequests: 0,        // Current concurrency count
+    uptimeStart: Date.now(),
+    memoryUsage: 0,           // Last recorded heap usage in MB
+    cachedLag: 0,             // Event Loop Lag (ms, p99)
+    cpuUsage: 0,              // CPU utilisation % (0-100) averaged over watchdog interval
+    totalRequests: 0,
+    gcCount: 0,
+    uncaughtExceptions: 0
+};
+
+// CPU measurement baseline — updated each watchdog tick
+let _lastCpuUsage = process.cpuUsage();
+let _lastCpuTime  = Date.now();
+
+// ========================================================================================================
+// 🧠 PHASE 4: INTELLIGENT LOGGING SYSTEM (Memory Safe)
+// ========================================================================================================
+
+let logBuffer = "";
+let bufferSize = 0;
+const MAX_BUFFER_BYTES = 256 * 1024; // ⬇️ Reduced buffer size for 1GB RAM
+const FLUSH_INTERVAL = 5000; // ⬆️ Increased flush interval to save CPU
+
+const flushLogs = () => {
+    // 1. Flush Main Buffer
+    if (bufferSize > 0 && accessLogStream.writable) {
+        accessLogStream.write(logBuffer);
+        logBuffer = "";
+        bufferSize = 0;
+    }
+
+    // 2. Summarize dropped errors
+    if (global.SERVER_HEALTH.errorRate > 100) {
+        const warning = `[${new Date().toISOString()}] [WARN] [HIGH_LOAD] Suppressed ${global.SERVER_HEALTH.errorRate} errors to prevent disk flood.\n`;
+        if (errorLogStream.writable) errorLogStream.write(warning);
+    }
+
+    // 3. Reset Error Rate Counter
+    global.SERVER_HEALTH.errorRate = 0;
+    global.SERVER_HEALTH.droppedLogs = 0;
+};
+
+const logInterval = setInterval(flushLogs, FLUSH_INTERVAL);
+logInterval.unref();
+
+/** Single-flight guard so nested throws during logging do not recurse. */
+let uncaughtExceptionInFlight = false;
+process.on("uncaughtException", (err) => {
+    if (uncaughtExceptionInFlight) return;
+    uncaughtExceptionInFlight = true;
+    global.SERVER_HEALTH.uncaughtExceptions++;
+    global.SERVER_HEALTH.status = "OVERLOAD";
+    console.error("💥 UNCAUGHT EXCEPTION (process stays up for load shedding):", err);
+    try {
+        if (errorLogStream?.writable) {
+            errorLogStream.write(`UNCAUGHT: ${err?.stack || String(err)}\n`);
+        }
+        flushLogs();
+    } catch (_) {
+        /* avoid secondary throw */
+    }
+    // On a 1GB VPS, exiting on every stray throw amplifies outages under concurrency; restart via PM2 if needed.
+    setTimeout(() => {
+        uncaughtExceptionInFlight = false;
+    }, 250);
+});
+
+process.on("unhandledRejection", (reason) => {
+    global.SERVER_HEALTH.errorRate++;
+    console.error("💥 UNHANDLED REJECTION:", reason);
+    try {
+        if (errorLogStream?.writable) {
+            errorLogStream.write(`UNHANDLED_REJECTION: ${reason}\n`);
+        }
+    } catch (_) {
+        /* ignore */
+    }
+});
+
+// 🛡️ HELPER: Get Real IP (Priority: Cloudflare > Nginx > Socket)
+const getRealIp = (req) => {
+    const hdr = (name) => {
+        const v = req.headers[name];
+        if (v == null) return '';
+        return Array.isArray(v) ? String(v[0]) : String(v);
+    };
+    const cfIp = hdr('cf-connecting-ip');
+    const realIp = hdr('x-real-ip');
+    const forwarded = hdr('x-forwarded-for');
+
+    // 1. Cloudflare is the source of truth if present
+    if (cfIp) return cfIp.trim();
+
+    // 2. Nginx Real IP (set by set_real_ip_from)
+    if (realIp) return realIp.trim();
+
+    // 3. Forwarded Chain (Take the first/leftmost IP)
+    if (forwarded) {
+        const ips = forwarded.split(',').map((ip) => ip.trim());
+        return ips[0];
+    }
+
+    // 4. Fallback to direct connection
+    return req.ip || req.connection?.remoteAddress || '0.0.0.0';
+};
+
+/** Access-safe logging: method, originalUrl, IP, timing only — never reads or assigns req.query (Express 5). */
+const safeLog = (req, res, type = 'INFO', error = null) => {
+    
+    // 🕵️‍♂️ DEBUG MODE: Force print errors to console
+    if (type === 'ERROR' || type === 'FATAL') {
+        global.SERVER_HEALTH.errorRate++;
+    }
+
+    // Drop INFO logs in production to save Disk I/O
+    if (IS_PRODUCTION && type !== 'ERROR' && type !== 'FATAL') return;
+
+    // Load Shedding for logs
+    if (bufferSize > MAX_BUFFER_BYTES && type !== 'ERROR' && type !== 'FATAL') {
+        global.SERVER_HEALTH.droppedLogs++;
+        return;
+    }
+
+    const duration = (performance.now() - (req.startTime || performance.now())).toFixed(2);
+    const timeISO = new Date().toISOString();
+    const userIp = getRealIp(req);
+
+    const logLine = `[${timeISO}] [${type}] ${req.method} ${req.originalUrl} | Status: ${res.statusCode} | IP: ${userIp} | Time: ${duration}ms ${error ? `| ERR: ${error.message}` : ''}\n`;
+
+    if (type === 'ERROR' || type === 'FATAL') {
+        if (errorLogStream.writable) errorLogStream.write(logLine);
+        if (!IS_PRODUCTION) console.error(logLine.trim());
+    } else {
+        logBuffer += logLine;
+        bufferSize += Buffer.byteLength(logLine);
+        if (!IS_PRODUCTION) console.log(logLine.trim());
+    }
+};
+
+const app = express();
+
+// Trust proxy must be set before any middleware that reads forwarded headers.
+app.set("trust proxy", 2);
+
+// Honeypot: drop common exploit probes before CORS/static/SPA (no logging).
+app.use(exploitDropMiddleware);
+
+// CORS — early so preflight (OPTIONS) completes before heavier middleware.
+const DEFAULT_ORIGINS = "https://aipcportal.in,https://www.aipcportal.in,https://aipc-admin.sknasim908867.workers.dev,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:4173";
+const CORS_ORIGINS_RAW = process.env.ALLOWED_ORIGINS || DEFAULT_ORIGINS;
+const CORS_WHITELIST = new Set(
+    CORS_ORIGINS_RAW
+        .split(",")
+        .map(s => s.trim().replace(/\/+$/, ""))
+        .filter(Boolean)
+);
+
+const corsOptions = {
+    origin: function (origin, callback) {
+        if (!origin) return callback(null, true);
+
+        if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+            return callback(null, true);
+        }
+
+        // Admin / tooling served from VPS IPs (any port, e.g. Vite :5174 or static :80)
+        if (/^https?:\/\/(144\.24\.105\.231|80\.225\.228\.188)(:\d+)?$/i.test(origin)) {
+            return callback(null, true);
+        }
+
+        // Cloudflare Workers (*.workers.dev) — admin SPA + preview deploys (any subdomain depth)
+        if (/^https:\/\/[a-z0-9.-]+\.workers\.dev$/i.test(origin)) {
+            return callback(null, true);
+        }
+
+        const normalizedOrigin = origin.replace(/\/+$/, "");
+        if (CORS_WHITELIST.has(origin) || CORS_WHITELIST.has(normalizedOrigin)) {
+            return callback(null, true);
+        }
+
+        return callback(new Error(`CORS: Origin '${origin}' not allowed`), false);
+    },
+    methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Client-ID", "X-App-Version", "x-admin-key", "x-device-id", "x-no-cache", "idempotency-key", "x-swr-refresh"],
+    credentials: true,
+    maxAge: 86400,
+    preflightContinue: false,
+    optionsSuccessStatus: 204
+};
+app.use(cors(corsOptions));
+
+// EMERGENCY DISABLED: scanner probe + [INCOMING REQUEST] middleware (was interacting badly with req lifecycle).
+
+// 🔥 GZIP COMPRESSION — Level 1 (fastest) to minimize CPU on 1GB VPS
+// Brotli disabled: too CPU-heavy for a resource-constrained server
+app.use(compression({
+    level: 1,
+    threshold: 1024,
+    filter: (req, res) => {
+        if (req.headers['x-no-compression']) return false;
+        return compression.filter(req, res);
+    }
+}));
+
+app.use(hlsSegmentCacheHeaders);
+
+// ⚡ INJECT HYBRID CACHE GLOBALLY
+app.set("cache", HybridCache);
+
+// ========================================================================================================
+// ⚡ PHASE 5: EVENT LOOP MONITORING (OPTIMIZED)
+// ========================================================================================================
+
+const histogram = monitorEventLoopDelay({ resolution: 20 });
+histogram.enable();
+
+// ========================================================================================================
+// 🕵️ PHASE 6: DEEP MEMORY WATCHDOG & HEARTBEAT
+// ========================================================================================================
+
+const systemWatchdog = () => {
+    // 1. Basic Memory Check
+    const memUsage = process.memoryUsage();
+    const heapUsedMB = Math.round(memUsage.heapUsed / 1024 / 1024);
+    const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+    global.SERVER_HEALTH.memoryUsage = heapUsedMB;
+
+    // 2. V8 Heap Statistics (Deep Inspection)
+    const heapStats = v8.getHeapStatistics();
+    const heapLimitMB = Math.round(heapStats.heap_size_limit / 1024 / 1024);
+
+    // 3. Event Loop Lag Calculation
+    const rawLag = histogram.percentile(99);
+    global.SERVER_HEALTH.cachedLag = rawLag ? (rawLag / 1e6).toFixed(2) : 0;
+    histogram.reset();
+
+    // 3b. CPU Usage % (process-level, averaged over watchdog interval)
+    const nowCpu      = Date.now();
+    const cpuDelta    = process.cpuUsage(_lastCpuUsage);
+    const elapsedUs   = (nowCpu - _lastCpuTime) * 1000; // ms → µs
+    _lastCpuUsage     = process.cpuUsage();
+    _lastCpuTime      = nowCpu;
+    // (user + system µs) / elapsed µs → fraction → percent; cap at 100
+    const cpuPercent  = Math.min(100, ((cpuDelta.user + cpuDelta.system) / elapsedUs) * 100);
+    global.SERVER_HEALTH.cpuUsage = Math.round(cpuPercent);
+
+    // 4. Redis/Cache Status Check
+    const cacheStats = HybridCache.stats();
+    global.SERVER_HEALTH.redisConnection = cacheStats.redis.status === 'ready' || cacheStats.redis.status === 'connect';
+
+    // 4b. Overload State — ONLY the watchdog stamps lastOverloadTime.
+    // This prevents incoming requests from resetting the stabilization countdown (deadlock fix).
+    const lag = parseFloat(global.SERVER_HEALTH.cachedLag) || 0;
+    const watchdogUnderStress = global.SERVER_HEALTH.cpuUsage > CPU_OVERLOAD_THRESHOLD || lag > LAG_OVERLOAD_THRESHOLD;
+    if (watchdogUnderStress) {
+        isOverloaded     = true;
+        lastOverloadTime = Date.now();
+    }
+
+    // Log recovery progress so it is visible in PM2 logs
+    if (isOverloaded) {
+        const secondsPassed = ((Date.now() - lastOverloadTime) / 1000).toFixed(1);
+        console.log(`⏳ Recovery Timer: ${secondsPassed}s passed (need ${STABILIZATION_TIME_MS / 1000}s calm) | CPU: ${global.SERVER_HEALTH.cpuUsage}% | Lag: ${lag}ms`);
+    }
+
+    // 🛡️ MEMORY SAFETY GUARD (1GB Server Optimization)
+    // Threshold set to 750MB (safe buffer for 1GB VPS)
+    if (heapUsedMB > MEMORY_LIMIT_MB) {
+        console.error(`🔥 [MEMORY CRITICAL] Heap: ${heapUsedMB}MB / Limit: ${MEMORY_LIMIT_MB}MB. Flushing caches...`);
+        global.SERVER_HEALTH.status = 'OVERLOAD';
+        global.SERVER_HEALTH.gcCount++;
+
+        // Flush L1 cache to release object references — V8 will GC on its own schedule
+        // without us forcing a stop-the-world pause on the main thread.
+        // global.gc() was removed: a manual major GC blocks the event loop for 50-300ms,
+        // which is the direct cause of the 200ms event-loop lag spike.
+        HybridCache.flush();
+    } else if (heapUsedMB > (MEMORY_LIMIT_MB * 0.8)) {
+        // Soft Warning at 80% usage
+        console.warn(`⚠️ [MEMORY WARN] High memory usage detected: ${heapUsedMB}MB`);
+    } else {
+        global.SERVER_HEALTH.status = 'ONLINE';
+    }
+};
+
+// Run Watchdog every 5s to save CPU
+setInterval(systemWatchdog, 5000).unref(); 
+
+// ========================================================================================================
+// ⚡ PHASE 7: PRIORITY TRAFFIC TRIAGE (HYSTERESIS LOAD SHEDDING)
+// ========================================================================================================
+
+const getPriority = (url) => {
+    if (/^\/auth\/(login|admin-login)(\?|$)/.test(url)) return 'CRITICAL';
+    if (/^\/api\/v1\/(exam\/submit|auth\/(login|admin-login)|results\/create|wallet\/(transaction|unlock-exam|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)|billing\/(verify|recover-purchases))/.test(url)) return 'CRITICAL';
+    if (/^\/api\/wallet\/(transaction|unlock-exam|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)/.test(url)) return 'CRITICAL';
+    if (/^\/api\/billing\/(verify|recover-purchases)/.test(url)) return 'CRITICAL';
+    // Lightweight static endpoints: zero DB cost, must never be shed
+    if (/^\/api\/v1\/social\/notifications\/count/.test(url)) return 'CRITICAL';
+    if (/^\/api\/v1\/(auth\/verify|auth\/refresh|system\/health|health)/.test(url)) return 'CRITICAL';
+    // Admin panel APIs — must not get 503 from load shedder (same class as HIGH traffic triage)
+    if (/^\/api\/v1\/admin\//.test(url)) return 'HIGH';
+    if (/^\/api\/admin\//.test(url)) return 'HIGH';
+    if (/^\/api\/v1\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold|social\/notifications)/.test(url)) return 'HIGH';
+    if (/^\/api\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold)/.test(url)) return 'HIGH';
+    return 'LOW';
+};
+
+// CPU_OVERLOAD_THRESHOLD: shed requests only when process CPU exceeds this %
+const CPU_OVERLOAD_THRESHOLD  = 80;
+// LAG_OVERLOAD_THRESHOLD: or when event-loop p99 lag exceeds this ms
+const LAG_OVERLOAD_THRESHOLD  = 500;
+// Recovery: clear overload flag once both metrics fall below these calm thresholds
+const CPU_CALM_THRESHOLD      = 60;
+const LAG_CALM_THRESHOLD      = 300;
+// Stabilization timer: server must stay calm for this long before exiting overload state
+// Prevents rapid "flapping" between normal and high-traffic responses
+// 20s is sufficient for a 1GB VPS startup recovery (was 60s — too long)
+const STABILIZATION_TIME_MS   = 20000;
+
+let isOverloaded    = false;
+let lastOverloadTime = 0; // Timestamp of the last moment the server was in the danger zone
+
+app.use((req, res, next) => {
+    // Bypass preflight — CORS headers already handled
+    if (req.method === 'OPTIONS') return next();
+
+    global.SERVER_HEALTH.activeRequests++;
+    global.SERVER_HEALTH.totalRequests++;
+
+    // Admin panel REST API — never load-shed (ops must work during CPU/lag spikes).
+    // Not related to aipc-live-server; dashboard/users/mongo/redis all stay on this process.
+    const pathOnlyEarly = req.originalUrl.split("?")[0];
+    const bypassLoadShedAdmin =
+        pathOnlyEarly === "/api/v1/admin" ||
+        pathOnlyEarly.startsWith("/api/v1/admin/") ||
+        pathOnlyEarly === "/api/admin" ||
+        pathOnlyEarly.startsWith("/api/admin/");
+    if (bypassLoadShedAdmin) {
+        req.priority = "CRITICAL";
+        return next();
+    }
+
+    const lag      = parseFloat(global.SERVER_HEALTH.cachedLag) || 0;
+    const cpu      = global.SERVER_HEALTH.cpuUsage || 0;
+    const now      = Date.now();
+    const priority = getPriority(req.originalUrl);
+
+    // Auth endpoints must never get the immediate 503 under stress (admins / users must log in).
+    const pathOnly = pathOnlyEarly;
+    const isAuthLoginBypass =
+        /^\/auth\/(login|admin-login)$/.test(pathOnly) ||
+        /^\/api\/v1\/auth\/(login|admin-login)$/.test(pathOnly) ||
+        /^\/api\/auth\/(login|admin-login)$/.test(pathOnly);
+
+    // Trigger: CPU > 80% OR event-loop lag > 100ms → shed the request.
+    // NOTE: isOverloaded and lastOverloadTime are ONLY mutated by systemWatchdog (the 5s timer),
+    // never here — so incoming requests cannot reset the stabilization countdown.
+    const isUnderStress = cpu > CPU_OVERLOAD_THRESHOLD || lag > LAG_OVERLOAD_THRESHOLD;
+
+    if (isUnderStress && !isAuthLoginBypass) {
+        isOverloaded = true; // mirror state for shed decision (watchdog owns lastOverloadTime)
+        // Let HIGH/CRITICAL through under stress (admin panel, health, core flows); shed LOW only.
+        if (priority === 'CRITICAL' || priority === 'HIGH') {
+            req.priority = priority;
+            return next();
+        }
+        const jitter = Math.floor(Math.random() * 6) + 2;
+        res.setHeader('Retry-After', jitter);
+        res.setHeader('X-Load-Shed', 'Active');
+        res.setHeader('X-Shed-Reason', cpu > CPU_OVERLOAD_THRESHOLD ? `CPU:${cpu}%` : `Lag:${lag}ms`);
+        global.SERVER_HEALTH.activeRequests--;
+        return res.status(503).json({ success: false, error: "⚠️ High Traffic. Request queued." });
+    }
+
+    // Recovery with stabilization timer: only exit overloaded state when ALL three conditions hold:
+    //   1. CPU has dropped below calm threshold (< 60%)
+    //   2. Event-loop lag has dropped below calm threshold (< 50ms)
+    //   3. At least STABILIZATION_TIME_MS (20s) have passed since systemWatchdog last stamped danger
+    if (isOverloaded) {
+        const isFullyStabilized =
+            cpu < CPU_CALM_THRESHOLD &&
+            lag < LAG_CALM_THRESHOLD &&
+            (now - lastOverloadTime) > STABILIZATION_TIME_MS;
+
+        if (!isFullyStabilized) {
+            // Still within the stabilization window — let critical/high traffic through
+            if (priority === 'CRITICAL' || priority === 'HIGH') {
+                req.priority = priority;
+                return next();
+            }
+            res.setHeader('Retry-After', 2);
+            res.setHeader('X-Server-Status', 'Stabilizing');
+            global.SERVER_HEALTH.activeRequests--;
+            return res.status(503).json({ success: false, error: "🔥 Server Recovering. Please wait..." });
+        }
+
+        isOverloaded = false; // All conditions met — server is truly stable again
+    }
+
+    req.priority = priority;
+    next();
+});
+
+// ========================================================================================================
+// 🛡️ PHASE 9: SECURITY & MIDDLEWARE (BOT ARMOR)
+// ========================================================================================================
+
+// 9.1 Network Hardening
+app.disable("x-powered-by");
+
+// 9.2 WAF: Anti-Bot & Scanner Blocker (optional; probe middleware currently disabled)
+
+// 9.3 Header Security
+app.use(helmet({
+    crossOriginResourcePolicy: false,
+    contentSecurityPolicy: {
+        directives: {
+            defaultSrc: ["'self'"],
+            scriptSrc: [
+                "'self'",
+                "'unsafe-inline'",
+                "'unsafe-eval'",
+                "blob:",
+                "https://*.googlesyndication.com",
+                "https://*.google.com",
+                "https://*.gstatic.com",
+                "https://*.adtrafficquality.google",
+                "https://www.googletagmanager.com",
+                "https://*.googletagmanager.com"
+            ],
+            styleSrc: [
+                "'self'",
+                "'unsafe-inline'",
+                "https://*.google.com",
+                "https://*.gstatic.com"
+            ],
+            imgSrc: [
+                "'self'",
+                "data:",
+                "blob:",
+                "https:",
+                "https://*.google.com",
+                "https://*.gstatic.com",
+                "https://www.googletagmanager.com"
+            ],
+            connectSrc: [
+                "'self'",
+                "https://*.google.com",
+                "https://*.gstatic.com",
+                "https://www.googletagmanager.com",
+                "https://www.google.com"
+            ],
+            fontSrc: [
+                "'self'",
+                "https://*.google.com",
+                "https://*.gstatic.com"
+            ],
+            frameSrc: [
+                "'self'",
+                "https://*.google.com",
+                "https://www.google.com"
+            ]
+        }
+    },
+    crossOriginOpenerPolicy: false // Google Auth Friendly
+}));
+
+// 🚨 CRITICAL ORDERING: PARSERS MUST BE BEFORE SANITIZERS
+// ✅ FIXED: Reduced from 50mb to 2mb to comply with memory budget (1GB VPS)
+// Multipart/File uploads use Multer which bypasses this limit correctly.
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ limit: '2mb', extended: true }));
+// EMERGENCY: commented out global express-mongo-sanitize-style in-place sanitizer (touched req.query).
+// app.use((req, res, next) => { ... });
+
+// 🔬 [ADMIN-XRAY] Debug logger — runs after body parsers, before API routes (mounted in PHASE 14).
+const ADMIN_XRAY_SENSITIVE_KEY_HINTS = [
+    'password',
+    'newpassword',
+    'oldpassword',
+    'token',
+    'accesstoken',
+    'refreshtoken',
+    'secret',
+    'authorization',
+    'apikey',
+    'api_key',
+    'jwt',
+    'cookie',
+    'creditcard',
+    'cvv',
+];
+
+const adminXRayShouldMaskKey = (key) => {
+    const k = String(key).toLowerCase();
+    if (ADMIN_XRAY_SENSITIVE_KEY_HINTS.includes(k)) return true;
+    if (k.includes('password')) return true;
+    if (k === 'token' || k.endsWith('token')) return true;
+    return false;
+};
+
+const adminXRayMaskSecrets = (value, depth = 0) => {
+    if (depth > 10) return '[TruncatedDepth]';
+    if (value === undefined || value === null) return value;
+    if (typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        return value.map((item) => adminXRayMaskSecrets(item, depth + 1));
+    }
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+        if (adminXRayShouldMaskKey(key)) {
+            out[key] = '***';
+        } else if (val !== null && typeof val === 'object') {
+            out[key] = adminXRayMaskSecrets(val, depth + 1);
+        } else {
+            out[key] = val;
+        }
+    }
+    return out;
+};
+
+const adminXRaySafeSnapshot = (label, raw) => {
+    try {
+        if (raw === undefined) return `${label}: <undefined>`;
+        const masked = adminXRayMaskSecrets(raw);
+        const s = JSON.stringify(masked);
+        const max = 4096;
+        if (s.length > max) return `${label}: ${s.slice(0, max)}… [truncated ${s.length - max} chars]`;
+        return `${label}: ${s}`;
+    } catch (e) {
+        return `${label}: <unserializable>`;
+    }
+};
+
+const C_XRAY = {
+    reset: '\x1b[0m',
+    bold: '\x1b[1m',
+    dim: '\x1b[2m',
+    line: '\x1b[1;35m',
+    method: '\x1b[1;33m',
+    url: '\x1b[1;36m',
+    meta: '\x1b[1;90m',
+    body: '\x1b[36m',
+};
+
+function adminDebugLogger(req, res, next) {
+    if (!req.originalUrl || !req.originalUrl.includes('/admin')) {
+        return next();
+    }
+    const line = `${C_XRAY.bold}${C_XRAY.line}[ADMIN-XRAY]${C_XRAY.reset} ${C_XRAY.method}${req.method}${C_XRAY.reset} ${C_XRAY.url}${req.originalUrl}${C_XRAY.reset} ${C_XRAY.meta}| IP:${C_XRAY.reset} ${req.ip}`;
+    console.log(line);
+    console.log(
+        `${C_XRAY.dim}       ${adminXRaySafeSnapshot('Query', req.query)}${C_XRAY.reset}`
+    );
+    console.log(
+        `${C_XRAY.dim}       ${adminXRaySafeSnapshot('Body', req.body)}${C_XRAY.reset}`
+    );
+    next();
+}
+
+app.use(adminDebugLogger);
+
+// 🐛 DEV REQUEST LOGGER — only active when NODE_ENV !== "production"
+// EMERGENCY: disabled alongside other request-spy middleware
+// app.use(requestLogger);
+
+// 🛡️ NOTE: Full sanitization (NoSQL injection, XSS, prototype pollution) is handled
+// by securityMiddleware.js (sanitizeData) mounted on each route. No duplicate needed here.
+
+// ========================================================================================================
+// ⏳ PHASE 10: REQUEST CONTEXT & TRACKING
+// ========================================================================================================
+
+app.use((req, res, next) => {
+    req.startTime = performance.now();
+    req.id = crypto.randomUUID(); // Built-in, faster than uuid package
+    res.setHeader('X-Request-ID', req.id);
+
+    let finished = false;
+    const onFinish = () => {
+        if (!finished) {
+            if (req.method !== 'OPTIONS') global.SERVER_HEALTH.activeRequests--;
+            
+            finished = true;
+            const duration = performance.now() - req.startTime;
+            // 404s from bot/scanner probes (e.g. /.git/config, /telescope/requests) must
+            // not flood the ERROR log.  Only genuine server-side faults (5xx) and real
+            // auth/permission failures (401, 403) are treated as errors.
+            const type = res.statusCode >= 500
+                ? 'ERROR'
+                : res.statusCode === 404
+                    ? 'WARN'
+                    : res.statusCode >= 400
+                        ? 'ERROR'
+                        : (duration > 500 ? 'WARN' : 'INFO');
+
+            // Scanner probes that still 404 should not touch access/error log streams.
+            if (res.statusCode === 404 && matchesExploitProbe(req)) return;
+            
+            if (req.method !== 'OPTIONS') safeLog(req, res, type);
+        }
+    };
+
+    res.on('finish', onFinish);
+    res.on('close', onFinish);
+    next();
+});
+
+// ========================================================================================================
+// 🛡️ PHASE 10-B: GLOBAL APP VERSION GATE (CRIT-02)
+// ========================================================================================================
+// Rejects mobile clients on outdated versions with HTTP 426 before any route
+// handler executes. Controlled via MIN_APP_VERSION env var.
+import versionCheck from "./middleware/versionCheck.js";
+app.use(versionCheck);
+
+// ========================================================================================================
+// 🚦 PHASE 11: SECURE USER-AWARE RATE LIMITING
+// ========================================================================================================
+
+const getUserKey = (req, res) => {
+    const ipKey = () => ipKeyGenerator(String(getRealIp(req)));
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        try {
+            const token = req.headers.authorization.split(' ')[1];
+            if (token.length > 2000) return ipKey();
+            const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString());
+            return payload.id || ipKey();
+        } catch (e) {
+            return ipKey();
+        }
+    }
+    return ipKey();
+};
+
+// 🛡️ Build Redis store factory — falls back to memory if Redis is not ready.
+// NOTE: We require status === 'ready' because enableOfflineQueue is false; any
+// command sent before the TCP handshake completes would be rejected immediately
+// and crash the process with an unhandled rejection.
+const makeRedisStore = (prefix) => {
+    if (redisClient && redisClient.status === 'ready') {
+        return new RedisStore({
+            sendCommand: (...args) => redisClient.call(...args),
+            prefix,
+        });
+    }
+    return undefined; // express-rate-limit uses memory store as default fallback
+};
+
+// Public auth surface: tight per-IP ceiling (JWT-based keys let attackers bypass with fresh tokens).
+// 50 req / minute / IP aligns with brute-force mitigation on /auth/login, /auth/register, etc.
+const authLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 50,
+    keyGenerator: (req, res) => ipKeyGenerator(String(getRealIp(req))),
+    skip: (req) => req.method === 'OPTIONS',
+    validate: { trustProxy: false },
+    legacyHeaders: false,
+    standardHeaders: true,
+    store: makeRedisStore('rl:auth:'),
+    message: { success: false, error: "Too many login attempts." }
+});
+
+const apiLimiter = rateLimit({
+    windowMs: 1 * 60 * 1000,
+    max: 3000, 
+    keyGenerator: getUserKey,
+    skip: (req) => req.method === 'OPTIONS',
+    validate: { trustProxy: false },
+    legacyHeaders: false,
+    standardHeaders: true,
+    store: makeRedisStore('rl:api:'),
+    message: { success: false, error: "System Busy. Slow down." }
+});
+
+// ========================================================================================================
+// 🇮🇳 PHASE 12: TIME LOGIC
+// ========================================================================================================
+app.use((req, res, next) => {
+    const date = new Date();
+    const utcHours = date.getUTCHours();
+    const istHours = (utcHours + 5 + (date.getUTCMinutes() + 30 >= 60 ? 1 : 0)) % 24;
+    req.shubhMuhurat = (istHours >= 19 && istHours <= 22);
+    if (req.shubhMuhurat) res.setHeader("X-Bonus-Mode", "ACTIVE");
+    next();
+});
+
+// ========================================================================================================
+// 📂 PHASE 13: STATIC ASSETS
+// ========================================================================================================
+app.use("/uploads", express.static(uploadDir, {
+    maxAge: '7d',
+    immutable: true,
+    setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    }
+}));
+
+// ========================================================================================================
+// 🚀 PHASE 14: ROUTE MOUNTING (The Core - DUAL SUPPORT)
+// ========================================================================================================
+
+// 🚨 Ensure these files exist in ./routes/
+import authRoutes from "./routes/authRoutes.js";
+import examRoutes from "./routes/examRoutes.js";
+import bankRoutes from "./routes/bankRoutes.js"; 
+import walletRoutes from "./routes/wallet.routes.js";
+import * as WalletController from "./controllers/wallet.controller.js";
+import * as WalletMiddleware from "./middleware/wallet.middleware.js";
+import billingRoutes from "./routes/billing.routes.js";
+import featureRoutes from "./routes/featureRoutes.js"; 
+import scrapRoutes from "./routes/scrapRoutes.js"; 
+
+// ✅ NEWLY MOUNTED ROUTES (Critical Missing Links Fixed)
+import studentRoutes from "./routes/studentRoutes.js";
+import resultRoutes from "./routes/resultRoutes.js";
+import spgRoutes from "./routes/spgRoutes.js";
+import systemRoutes from "./routes/systemRoutes.js";
+import adRoutes from "./routes/adRoutes.js";
+import userRoutes from "./routes/userRoutes.js";
+import adminRoutes from "./routes/adminRoutes.js";
+
+// 🔥 RAPID FIRE MULTIPLAYER GAME
+import rapidFireRoutes from "./routes/rapidFireRoutes.js";
+
+// 🌐 SOCIAL ENGINE (Follow, Feed, Notifications, Posts)
+import socialRoutes from "./routes/socialRoutes.js";
+import groupRoutes from "./routes/groupRoutes.js";
+
+// ⚔️ CHALLENGE ENGINE (Share, Compete, Earn)
+import challengeRoutes from "./routes/challengeRoutes.js";
+
+// 🧑‍🏫 AI TUTOR ENGINE (Cache-First Explanation System)
+import tutorRoutes from "./routes/tutorRoutes.js";
+
+// 🔔 USER RETENTION ENGINE (FCM Push Notifications)
+import notificationRoutes from "./routes/notificationRoutes.js";
+import { startRetentionEngine, stopRetentionEngine } from "./services/retentionEngine.js";
+import { startNotificationWorker, stopNotificationWorker } from "./services/notificationBuffer.js";
+import {
+    startDirectMessageQueueWorker,
+    stopDirectMessageQueueWorker,
+} from "./services/directMessageQueue.js";
+
+// 🎙️ DISCORD AUDIO ENGINE LINKER
+import discordRoutes from "./routes/discord.js";
+
+// ⚔️ PK BATTLE ENGINE (1-v-1 student duels)
+import pkBattleRoutes from "./routes/pkBattleRoutes.js";
+import appErrorLogRoutes from "./routes/appErrorLogRoutes.js";
+
+// 🛡️ UGC moderation — reports + block (JWT required)
+import moderationRoutes from "./routes/moderationRoutes.js";
+import storyRoutes from "./routes/storyRoutes.js";
+import hlsSegmentCacheHeaders from "./middleware/cacheHeaders.js";
+import feedRoutes from "./routes/feedRoutes.js";
+import analyticsRoutes from "./routes/analyticsRoutes.js";
+import pollRoutes from "./routes/pollRoutes.js";
+import appGuideRoutes from "./routes/appGuideRoutes.js";
+import guideRoutes from "./routes/guideRoutes.js";
+import aiRoutes from "./routes/aiRoutes.js";
+import jinnRoutes from "./routes/jinnRoutes.js";
+import reportRoutes from "./routes/reportRoutes.js";
+import supportRoutes from "./routes/support.js";
+import placementRoutes from "./routes/placementRoutes.js";
+import kbcRoutes from "./routes/kbc.routes.js";
+import tutorialRoutes from "./routes/tutorialRoutes.js";
+import { startPlacementNudgeScheduler } from "./services/placementNudgeService.js";
+import { startStoryCleanupCron, stopStoryCleanupCron } from "./cron/cleanupCron.js";
+import { startEngagementSyncCron, stopEngagementSyncCron } from "./cron/syncEngagement.js";
+import { startMotivationCron, stopMotivationCron } from "./cron/generateMotivation.js";
+import { startAutoLearnCron, stopAutoLearnCron } from "./cron/autoLearnEngine.js";
+import { startGroupMessageArchiveCron, stopGroupMessageArchiveCron } from "./cron/groupMessageArchiveCron.js";
+
+// ========================================================================================================
+// ⚡ PHASE 14-A: SUPER CACHE — 3-tier read acceleration (L1 Map → L2 Redis → L3 DB/R2)
+// Injected BEFORE route handlers so hot requests never reach the controller.
+// Zero function changes required — pure middleware intercept.
+// ========================================================================================================
+import { cache as superCache } from "./middleware/superCache.js";
+
+const CACHED_PATHS = [
+    // ── Global routes (L1 + L2) ───────────────────────────────────────────────
+    // Bank data (questions + bank list) is the heaviest — R2 fetch = 700-800ms cold.
+    // 5-min L1 cache turns repeat hits into < 1ms.
+    { path: "/api/v1/banks",       ttl: 600,  scope: "global", cacheControl: "public, max-age=60, s-maxage=600, stale-while-revalidate=300", onlyRoot: true },
+    { path: "/api/banks",          ttl: 600,  scope: "global", cacheControl: "public, max-age=60, s-maxage=600, stale-while-revalidate=300", onlyRoot: true },
+
+    // Exam, feature, ad data changes rarely — extended cache to reduce DB load on 1GB VPS.
+    { path: "/api/v1/exams",       ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300", onlyRoot: true },
+    { path: "/api/exams",          ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300", onlyRoot: true },
+    { path: "/api/v1/features",    ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300" },
+    { path: "/api/features",       ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300" },
+    { path: "/api/v1/ads",         ttl: 120,  scope: "global", cacheControl: "public, max-age=30, s-maxage=120, stale-while-revalidate=120" },
+    { path: "/api/ads",            ttl: 120,  scope: "global", cacheControl: "public, max-age=30, s-maxage=120, stale-while-revalidate=120" },
+    { path: "/api/v1/tutorials",  ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=180", onlyRoot: true },
+    { path: "/api/tutorials",     ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=180", onlyRoot: true },
+
+    // ── Per-user routes (L2 Redis only, keyed by JWT suffix) ─────────────────
+    // verify-session is polled every page render — 20-s cache = ~99% fewer DB hits.
+    { path: "/api/v1/auth/verify-session",            ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
+    { path: "/api/auth/verify-session",               ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
+    // Notification badge polled every 60 s — 20-s cache prevents most DB hits.
+    { path: "/api/v1/social/notifications/count",     ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
+    { path: "/api/social/notifications/count",        ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
+    // Wallet status requested on every page mount.
+    { path: "/api/v1/wallet/status",                  ttl: 30, scope: "user", cacheControl: "private, max-age=15, stale-while-revalidate=45" },
+    { path: "/api/wallet/status",                     ttl: 30, scope: "user", cacheControl: "private, max-age=15, stale-while-revalidate=45" },
+];
+
+CACHED_PATHS.forEach(({ path, ttl, scope, cacheControl, onlyRoot }) => {
+    const cacheMw = superCache(ttl, scope);
+    app.use(path, (req, res, next) => {
+        if (req.method !== "GET") return next();
+        if (onlyRoot && req.path !== "/" && req.path !== "") return next();
+        if (cacheControl) {
+            res.setHeader("Cache-Control", cacheControl);
+            // Ensure caches maintain separate variants for gzip/br/etc
+            res.setHeader("Vary", "Accept-Encoding");
+        }
+        return cacheMw(req, res, next);
+    });
+});
+
+console.log(`⚡ [SUPER CACHE] Injected on ${CACHED_PATHS.length} paths — L1 Map + L2 Redis`);
+
+// ── PUBLIC: AdMob SSV (Google server-to-server — no JWT). Registered on `app` BEFORE
+// the wallet router so requests never pass through router.use(protect) in wallet.routes.js.
+app.get(
+    ["/api/v1/wallet/admob/ssv", "/api/wallet/admob/ssv"],
+    WalletMiddleware.secureHeaders,
+    apiLimiter,
+    WalletController.admobSsvWebhook
+);
+
+// ⚠️ MOUNT ROUTES ON BOTH /api AND /api/v1
+const routes = [
+    { path: '/auth', route: authRoutes, limiter: authLimiter },
+    { path: '/exams', route: examRoutes, limiter: apiLimiter },
+    { path: '/banks', route: bankRoutes, limiter: apiLimiter },
+    { path: '/wallet', route: walletRoutes, limiter: apiLimiter },
+    { path: '/billing', route: billingRoutes, limiter: apiLimiter },
+    { path: '/features', route: featureRoutes, limiter: apiLimiter },
+    { path: '/scrap', route: scrapRoutes, limiter: apiLimiter },
+    // ✅ NEW: Previously missing routes now mounted
+    { path: '/student', route: studentRoutes, limiter: apiLimiter },
+    { path: '/results', route: resultRoutes,  limiter: apiLimiter },
+    { path: '/spg',     route: spgRoutes,     limiter: apiLimiter },
+    { path: '/system', route: systemRoutes, limiter: apiLimiter },
+    // ✅ ADDED: adRoutes and userRoutes were orphaned (existed but never mounted)
+    { path: '/ads',   route: adRoutes,   limiter: apiLimiter },
+    { path: '/users', route: userRoutes, limiter: apiLimiter },
+    { path: '/admin', route: adminRoutes, limiter: apiLimiter },
+    // 🔥 RAPID FIRE GAME
+    { path: '/rapid-fire', route: rapidFireRoutes, limiter: apiLimiter },
+    // 🌐 SOCIAL ENGINE
+    { path: '/social', route: socialRoutes, limiter: apiLimiter },
+    { path: '/groups', route: groupRoutes, limiter: apiLimiter },
+    // 🏆 CHALLENGE ENGINE
+    { path: '/challenges', route: challengeRoutes, limiter: apiLimiter },
+    // 🧑‍🏫 AI TUTOR ENGINE
+    { path: '/tutor', route: tutorRoutes, limiter: apiLimiter },
+    // 🔔 RETENTION ENGINE — FCM token save + admin push endpoints
+    { path: '/notifications', route: notificationRoutes, limiter: apiLimiter },
+    // 🎙️ DISCORD AUDIO ENGINE — OAuth2 account linking
+    { path: '/discord', route: discordRoutes, limiter: apiLimiter },
+    // ⚔️ PK BATTLE ENGINE — 1-v-1 student duels
+    { path: '/pk-battles', route: pkBattleRoutes, limiter: apiLimiter },
+    { path: '/logs', route: appErrorLogRoutes, limiter: apiLimiter },
+    { path: '/moderation', route: moderationRoutes, limiter: apiLimiter },
+    { path: '/stories', route: storyRoutes, limiter: apiLimiter },
+    { path: '/feed', route: feedRoutes, limiter: apiLimiter },
+    { path: '/analytics', route: analyticsRoutes, limiter: apiLimiter },
+    { path: '/polls', route: pollRoutes, limiter: apiLimiter },
+    { path: '/app-guide', route: appGuideRoutes, limiter: apiLimiter },
+    { path: '/guide', route: guideRoutes, limiter: apiLimiter },
+    { path: '/ai', route: aiRoutes, limiter: apiLimiter },
+    { path: '/jinn', route: jinnRoutes, limiter: apiLimiter },
+    { path: '/reports', route: reportRoutes, limiter: apiLimiter },
+    // 🛡️ SUPPORT CHAT — Gzip-Mongo cache + env-leak security filter
+    { path: '/support', route: supportRoutes, limiter: apiLimiter },
+    // 🎯 AI PLACEMENT OFFICE — CRM, jobs, missions, dropout recovery
+    { path: '/placement', route: placementRoutes, limiter: apiLimiter },
+    { path: '/kbc', route: kbcRoutes, limiter: apiLimiter },
+    { path: '/tutorials', route: tutorialRoutes, limiter: apiLimiter },
+];
+console.log("\n🛤️  [ROUTE MAP] Registering Endpoints:");
+routes.forEach(({ path, route, limiter }) => {
+    app.use(`/api/v1${path}`, limiter, route); // Primary — canonical path
+    app.use(`/api${path}`, limiter, route);    // Legacy fallback for older clients
+    console.log(`   ✅ Mounted: /api/v1${path} & /api${path}`);
+});
+
+/* Misconfigured admin SPA uses base=https://api… (no /api/v1) + path /auth/admin-login → /auth/admin-login */
+app.use("/auth", authLimiter, authRoutes);
+
+// 🚑 System Health Check (FAIL-SAFE MODE)
+const healthHandler = async (req, res) => {
+    if (req.method === 'HEAD') return res.status(200).end(); 
+
+    try {
+        const uptime = global.SERVER_HEALTH.uptimeStart
+            ? Math.floor((Date.now() - global.SERVER_HEALTH.uptimeStart) / 1000)
+            : 0;
+        
+        // 🔥 Fail-Safe Diagnostic Check (With 2s Timeout)
+        let hybridStats = { version: 'Unknown', mongo: 'Checking...', oracleMode: 'Checking...' };
+        
+        try {
+            hybridStats = await Promise.race([
+                SystemDiagnostics.getHealth(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 2000))
+            ]);
+        } catch (e) {
+            console.warn("⚠️ DB Health Check Timeout/Error:", e.message);
+            hybridStats = { version: 'Degraded', mongo: 'Slow/Down', oracleMode: 'Unknown' };
+        }
+
+        const cacheStats = HybridCache.stats ? HybridCache.stats() : { redis: { status: 'unknown' } };
+
+        res.json({
+            status: global.SERVER_HEALTH.status || 'UNKNOWN',
+            db: {
+                engine: hybridStats.version || 'v3000',
+                mongo: hybridStats.mongo,
+                oracle: hybridStats.oracleMode
+            },
+            redis: cacheStats.redis && cacheStats.redis.status === 'ready' ? 'UP' : 'DOWN',
+            load: {
+                lagP99: `${global.SERVER_HEALTH.cachedLag}ms`,
+                activeReq: global.SERVER_HEALTH.activeRequests || 0
+            },
+            memory: {
+                heapUsed: `${global.SERVER_HEALTH.memoryUsage || 0} MB`,
+                limit: `${MEMORY_LIMIT_MB} MB`
+            },
+            uptime: `${uptime}s`
+        });
+    } catch (error) {
+        console.error("🔥 HEALTH CHECK CRITICAL FAULT:", error);
+        // Fallback response so load balancers don't kill the pod
+        res.status(200).json({ status: "ONLINE (Degraded)", error: "Health Logic Failed" });
+    }
+};
+
+app.all(["/api/v1/system/health", "/api/system/health", "/health", "/api/health"], healthHandler);
+
+// 🧪 MOCK ENDPOINT - Dev only; disabled in production to prevent info disclosure
+if (!IS_PRODUCTION) {
+    app.get(["/api/mock", "/api/v1/mock"], (req, res) => {
+        res.json({ success: true, message: "Backend OK", timestamp: new Date().toISOString(), port: ACTIVE_PORT });
+    });
+}
+
+// 📰 FEED ENDPOINT — returns published question banks as the homepage content feed.
+app.get(["/api/v1/feed", "/api/feed"], async (req, res) => {
+    try {
+        const { default: QuestionBank } = await import("./models/QuestionBank.js");
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(20, parseInt(req.query.limit) || 10);
+        const skip = (page - 1) * limit;
+
+        const [banks, total] = await Promise.all([
+            QuestionBank.find({ isPublished: true })
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .select("_id title subject difficulty totalQuestions coverImage slug")
+                .lean(),
+            QuestionBank.countDocuments({ isPublished: true }),
+        ]);
+
+        res.json({
+            success: true,
+            feed: banks,
+            pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+        });
+    } catch (err) {
+        console.error("🔥 Feed Error:", err.message);
+        res.status(500).json({ success: false, message: "Feed unavailable" });
+    }
+});
+
+// ========================================================================================================
+// 🛑 PHASE 15: FRONTEND SERVING & ERROR HANDLERS (CRITICAL FIX)
+// ========================================================================================================
+
+const frontendDistPath = path.join(__dirname, "../aipc-frontend/dist");
+app.use(express.static(frontendDistPath));
+
+// Cache existsSync result at startup — avoids filesystem call on every SPA request
+const INDEX_HTML_PATH = path.join(frontendDistPath, "index.html");
+const INDEX_HTML_EXISTS = fs.existsSync(INDEX_HTML_PATH);
+
+// SPA fallback — serves index.html for all non-API GET requests
+app.use((req, res, next) => {
+    const apiPrefixes = ['/api', '/uploads', '/socket.io'];
+    if (apiPrefixes.some(prefix => req.originalUrl.startsWith(prefix))) {
+        return next(); 
+    }
+    
+    if (req.method === 'GET') {
+        if (INDEX_HTML_EXISTS) {
+            return res.sendFile(INDEX_HTML_PATH);
+        }
+        return res.status(404).send("Frontend not deployed.");
+    }
+    next();
+});
+
+// API 404 — log real misses; skip noisy bot/scanner fingerprints (see exploitProbe middleware).
+app.use((req, res) => {
+    if (!matchesExploitProbe(req)) {
+        console.warn(`⚠️ [404 MISSING ROUTE] Method: ${req.method} | URL: ${req.originalUrl}`);
+    }
+    res.status(404).json({ success: false, message: "Endpoint not found." });
+});
+
+app.use((err, req, res, next) => {
+    const status = Number(err?.status ?? err?.statusCode) || 500;
+    const safeBody = adminXRayMaskSecrets(req.body ?? {});
+
+    if (status >= 500) {
+        const payload = {
+            requestId: req.id,
+            method: req.method,
+            url: req.originalUrl,
+            body: safeBody,
+            errorName: err?.name,
+            errorMessage: err?.message,
+            stack: err?.stack || String(err),
+        };
+        console.error('[GLOBAL-500] Express error handler', JSON.stringify(payload));
+        console.error('[GLOBAL-500] Stack:\n', err?.stack || err);
+        try {
+            if (errorLogStream?.writable) {
+                errorLogStream.write(
+                    `[${new Date().toISOString()}] [GLOBAL-500] ${req.method} ${req.originalUrl} | ${err?.name}: ${err?.message}\n${err?.stack || ''}\nBody: ${JSON.stringify(safeBody)}\n`
+                );
+            }
+        } catch (_) {
+            /* avoid secondary throw from logging */
+        }
+    } else {
+        console.error('[ExpressError]', req.method, req.originalUrl, err?.message || err);
+    }
+
+    const clientMessage =
+        status >= 500 && IS_PRODUCTION ? 'Server Error' : (err?.message || 'Server Error');
+    res.status(status).json({ success: false, message: clientMessage });
+});
+
+// ========================================================================================================
+// 🏁 PHASE 16: SERVER IGNITION & LIFECYCLE MANAGEMENT
+// ========================================================================================================
+
+const startServer = async () => {
+    console.log("⚙️  Igniting Titan Core (Audit Fixes Applied)...");
+
+    try {
+        // 🔥 1. START HYBRID DB ENGINE
+        // This connects Mongo, Sets up Oracle Pool, and Starts Sync Workers
+        await TitanDB.init();
+        global.SERVER_HEALTH.dbConnection = true;
+
+        try {
+            const { seedAiProvidersIfEmpty } = await import("./config/seedAiProviders.js");
+            await seedAiProvidersIfEmpty();
+        } catch (seedErr) {
+            console.warn("⚠️  [seedAiProviders] Non-fatal:", seedErr.message);
+        }
+
+    } catch (err) {
+        console.error("💥 CRITICAL FAILURE: Database Engine Refused to Start.");
+        console.error("   👉 Reason:", err.message);
+        process.exit(1);
+    }
+
+    // 🔥 Create HTTP server so Socket.io can attach
+    const httpServer = http.createServer(app);
+    // Keep connections warm for repeat API clients (reduces TCP/TLS handshakes behind proxies)
+    httpServer.keepAliveTimeout = 65_000;
+    httpServer.headersTimeout = 66_000;
+    const server = httpServer;
+
+    const manualKillHint = (port) =>
+        process.platform === "win32"
+            ? `netstat -ano | findstr :${port}`
+            : `sudo lsof -i :${port}`;
+
+    const listPidsByPort = (port) => {
+        if (process.platform === "win32") {
+            try {
+                const out = execSync(`netstat -ano | findstr :${port}`, { encoding: "utf8" });
+                return Array.from(
+                    new Set(
+                        out
+                            .split("\n")
+                            .map((line) => line.trim())
+                            .filter(Boolean)
+                            .map((line) => line.split(/\s+/).pop())
+                            .filter((pid) => /^\d+$/.test(pid) && pid !== "0")
+                    )
+                );
+            } catch (_) {
+                return [];
+            }
+        }
+
+        try {
+            const out = execSync(`lsof -ti :${port}`, { encoding: "utf8" });
+            return Array.from(new Set(out.split("\n").map((s) => s.trim()).filter(Boolean)));
+        } catch (_) {
+            return [];
+        }
+    };
+
+    const tryFreePort = (port) => {
+        const pids = listPidsByPort(port);
+        if (!pids.length) return false;
+
+        let killed = 0;
+        for (const pid of pids) {
+            try {
+                if (process.platform === "win32") {
+                    execSync(`taskkill /PID ${pid} /F`, { stdio: "ignore" });
+                } else {
+                    execSync(`kill -9 ${pid}`, { stdio: "ignore" });
+                }
+                killed += 1;
+            } catch (_) {}
+        }
+
+        if (killed > 0) {
+            console.log(`✅ Freed port ${port} by stopping ${killed} process(es).`);
+            return true;
+        }
+        return false;
+    };
+
+    const listenOnPort = (port) =>
+        new Promise((resolve, reject) => {
+            const onError = (err) => {
+                server.off("listening", onListening);
+                reject(err);
+            };
+            const onListening = () => {
+                server.off("error", onError);
+                resolve(port);
+            };
+
+            server.once("error", onError);
+            server.once("listening", onListening);
+            server.listen(port, "0.0.0.0");
+        });
+
+    const startListeningWithFallback = async () => {
+        const portsToTry = Array.from(new Set([PRIMARY_PORT, FALLBACK_PORT]));
+
+        for (let i = 0; i < portsToTry.length; i += 1) {
+            const port = portsToTry[i];
+
+            try {
+                return await listenOnPort(port);
+            } catch (err) {
+                if (err?.code !== "EADDRINUSE") throw err;
+
+                console.warn(`\n⚠️  Port ${port} is already in use. Attempting to free it...`);
+                const freed = tryFreePort(port);
+
+                if (freed) {
+                    try {
+                        await new Promise((r) => setTimeout(r, 1200));
+                        return await listenOnPort(port);
+                    } catch (retryErr) {
+                        if (retryErr?.code !== "EADDRINUSE") throw retryErr;
+                    }
+                }
+
+                const hasNext = i < portsToTry.length - 1;
+                if (hasNext) {
+                    console.warn(`🔄 Retrying on fallback port ${portsToTry[i + 1]}...`);
+                    continue;
+                }
+
+                console.error(`❌ Could not auto-free port ${port}.`);
+                console.error(`💡 Kill manually: ${manualKillHint(port)}`);
+                throw err;
+            }
+        }
+
+        throw new Error("No available port found");
+    };
+
+    // 🔥 RAPID FIRE: Initialize Socket.io (memory-safe config for 1GB VPS)
+    const { Server: SocketIOServer } = await import("socket.io");
+    const socketOrigins = process.env.ALLOWED_ORIGINS
+        ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim())
+        : ["https://aipcportal.in", "https://www.aipcportal.in", "http://localhost:5173", "http://localhost:4173", "http://127.0.0.1:5173", "http://127.0.0.1:4173"];
+    const io = new SocketIOServer(httpServer, {
+        cors: {
+            origin: socketOrigins,
+            credentials: true,
+        },
+        transports: ["websocket", "polling"],
+        pingTimeout: 20000,
+        pingInterval: 25000,
+        maxHttpBufferSize: 1e4,
+        connectTimeout: 15000,
+        perMessageDeflate: false,
+    });
+
+    // ⚡ STEP 1: WhatsApp Architecture — Redis Adapter for Socket.io
+    // Offloads room membership and socket state from the Node.js heap into Redis.
+    // Critical for 50K concurrent users on a 1GB VPS: prevents OOM crashes caused
+    // by in-memory socket rooms growing unbounded with connected user count.
+    try {
+        const { createAdapter } = await import("@socket.io/redis-adapter");
+        // Dedicated pub/sub connections (a subscribed connection cannot run normal commands).
+        // createAdapter() issues SUBSCRIBE immediately; with enableOfflineQueue:false that throws
+        // "Stream isn't writeable" before TCP is up (see createBullMQConnection + liveBridgeSubscriber).
+        const pubClient = createLocalSubscriber({ enableOfflineQueue: true });
+        const subClient = createLocalSubscriber({ enableOfflineQueue: true });
+        if (pubClient && subClient) {
+            io.adapter(createAdapter(pubClient, subClient));
+            console.log("⚡ [SOCKET.IO] Redis Adapter ACTIVE — room/socket state offloaded to Redis (OOM protection ON).");
+        } else {
+            console.warn("⚠️ [SOCKET.IO] Redis adapter skipped — no Redis nodes (degraded mode, in-memory fallback).");
+        }
+    } catch (adapterErr) {
+        console.warn("⚠️ [SOCKET.IO] Redis adapter init failed (non-fatal — falling back to in-memory):", adapterErr.message);
+    }
+
+    // Mount Rapid Fire namespace
+    const { initRapidFireSocket } = await import("./socket/rapidFireSocket.js");
+    initRapidFireSocket(io);
+
+    const { initPollSocket } = await import("./socket/pollSocket.js");
+    initPollSocket(io);
+
+    const { initSocialMessagingSocket } = await import("./socket/socialMessagingSocket.js");
+    initSocialMessagingSocket(io);
+
+    // 🌉 Start the live-server → backend event subscriber.
+    // Listens on Redis "aipc:live:events" for events published by aipc-live-server
+    // (e.g. quiz round ended → update question stats, room analytics, XP persistence).
+    try {
+        const { startLiveBridgeSubscriber } = await import("./services/liveBridgeSubscriber.js");
+        await startLiveBridgeSubscriber();
+    } catch (bridgeErr) {
+        console.warn("⚠️ [Server] liveBridgeSubscriber failed to start (non-fatal):", bridgeErr.message);
+    }
+
+    // ⚡ STEP 2: WhatsApp Architecture — Notification Buffer Worker
+    // Flushes Redis-buffered SocialNotifications to MongoDB every 30s using insertMany().
+    // Eliminates N+1 write-lock bombs from per-event SocialNotification.create() calls.
+    try {
+        startNotificationWorker();
+    } catch (notifWorkerErr) {
+        console.warn("⚠️ [Server] NotificationWorker failed to start (non-fatal):", notifWorkerErr.message);
+    }
+
+    try {
+        startDirectMessageQueueWorker();
+    } catch (dmQueueErr) {
+        console.warn("⚠️ [Server] DirectMessageQueue worker failed to start (non-fatal):", dmQueueErr.message);
+    }
+
+    // 🧠 Start the User Retention Engine (FCM cron jobs).
+    // Schedules: inactivity check (every 2h) + daily reward reminder (8 AM IST).
+    try {
+        startRetentionEngine();
+    } catch (retentionErr) {
+        console.warn("⚠️ [Server] RetentionEngine failed to start (non-fatal):", retentionErr.message);
+    }
+
+    // 🎯 Start the AI Placement Nudge Scheduler (placement-specific push notifications).
+    try {
+        startPlacementNudgeScheduler();
+    } catch (nudgeErr) {
+        console.warn("⚠️ [Server] PlacementNudgeScheduler failed to start (non-fatal):", nudgeErr.message);
+    }
+
+    // Defer cron jobs 45s after boot to avoid CPU starvation during startup storm
+    setTimeout(() => {
+        console.log("⏰ [Server] Starting deferred cron jobs (45s post-boot)...");
+        try {
+            startStoryCleanupCron();
+        } catch (storyCronErr) {
+            console.warn("⚠️ [Server] Story cleanup cron failed to start (non-fatal):", storyCronErr.message);
+        }
+
+        try {
+            startEngagementSyncCron();
+        } catch (engageCronErr) {
+            console.warn("⚠️ [Server] Engagement sync cron failed to start (non-fatal):", engageCronErr.message);
+        }
+
+        try {
+            startMotivationCron();
+        } catch (motivationCronErr) {
+            console.warn("⚠️ [Server] AI motivation cron failed to start (non-fatal):", motivationCronErr.message);
+        }
+
+        try {
+            startAutoLearnCron();
+        } catch (autoLearnCronErr) {
+            console.warn("⚠️ [Server] Auto-learn cron failed to start (non-fatal):", autoLearnCronErr.message);
+        }
+
+        try {
+            startGroupMessageArchiveCron();
+        } catch (groupArchiveCronErr) {
+            console.warn("⚠️ [Server] Group archive cron failed to start (non-fatal):", groupArchiveCronErr.message);
+        }
+    }, 45_000);
+
+    ACTIVE_PORT = await startListeningWithFallback();
+    global.SERVER_HEALTH.status = 'ONLINE';
+    console.log(`
+        =======================================================
+        🚀 TITAN SERVER LIVE (v5000.STABLE_FINAL_PATCHED)
+        🌍 PORT: ${ACTIVE_PORT}
+        🌐 ENV : ${process.env.NODE_ENV}
+        💾 MEM : Limit ${MEMORY_LIMIT_MB}MB
+        🔥 DB  : HYBRID (Mongo + Oracle Sync Active)
+        ⚡ WORKER: Active (Polling mode)
+        🎮 GAME: Rapid Fire Socket.io /rapid-fire
+        =======================================================
+        `);
+
+    // 🔥 FIX: Nginx 502 Bad Gateway Optimizations
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
+
+    const shutdown = (signal) => {
+        global.SERVER_HEALTH.status = 'SHUTTING_DOWN';
+        console.log(`\n🛑 ${signal} RECEIVED. Draining connections...`);
+
+        try {
+            clearInterval(logInterval);
+        } catch (_) {
+            /* ignore */
+        }
+        try {
+            // Stop WorkerService polling interval FIRST so the event loop can drain cleanly.
+            // Without this, the discarded setInterval keeps Node alive past kill_timeout,
+            // forcing PM2 to use SIGKILL instead of graceful SIGTERM.
+            TitanDB.shutdown();
+            stopStoryCleanupCron();
+            stopEngagementSyncCron();
+            stopMotivationCron();
+            stopAutoLearnCron();
+            stopGroupMessageArchiveCron();
+            stopRetentionEngine();
+            stopNotificationWorker().catch(() => {}); // Final drain of notif buffer
+            stopDirectMessageQueueWorker().catch(() => {}); // Final drain of DM write queue
+        } catch (cronStopErr) {
+            console.warn("⚠️ [Server] Cron stop (non-fatal):", cronStopErr?.message || cronStopErr);
+        }
+
+        server.close(async () => {
+            console.log("⚡ HTTP Server Closed.");
+            flushLogs();
+            try {
+                console.log("✅ Titan Shutdown Complete.");
+                process.exit(0);
+            } catch (e) {
+                console.error("Error during shutdown:", e);
+                process.exit(1);
+            }
+        });
+
+        setTimeout(() => {
+            console.error("🔥 Forced Shutdown (Timeout)");
+            process.exit(1);
+        }, 10000);
+    };
+
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    process.on("SIGINT", () => shutdown("SIGINT"));
+};
+
+startServer().catch((err) => {
+    console.error("💥 [FATAL] Startup failed:", err);
+    process.exit(1);
+});
+
+export default app;

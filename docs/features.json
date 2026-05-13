@@ -1,0 +1,12 @@
+[
+  {
+    "feature": "Smart Camera",
+    "description": "720p auto-compression, Instagram-style background uploading.",
+    "status": "Live"
+  },
+  {
+    "feature": "VIP Entry Banner",
+    "description": "Golden welcome animation for VIP users in live rooms.",
+    "status": "Live"
+  }
+]

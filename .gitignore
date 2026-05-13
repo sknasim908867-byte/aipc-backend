@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+!.env.example
+logs/
+*.log
+uploads/
+backups/
+oracle_wallet/
+out.log*
+performance.log
+dist/
+coverage/
+.cursor/
+**/serviceAccountKey.json
+**/google-service-account*.json
+*-firebase-adminsdk-*.json

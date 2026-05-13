@@ -1,0 +1,199 @@
+    const memoryUsage = process.memoryUsage();
+    const rssMB = Math.round(memoryUsage.rss / 1024 / 1024);
+
+    if (rssMB > CONFIG.MEMORY.MAX_RSS_MB) {
+        Logger.error(`CRITICAL MEMORY USAGE: ${rssMB}MB. Rejecting Auth Request.`);
+        // Try to force GC if available
+        if (global.gc) global.gc();
+        return false; // Server is unhealthy
+    }
+
+    if (rssMB > CONFIG.MEMORY.WARNING_MB) {
+        Logger.warn(`High Memory Usage: ${rssMB}MB`);
+    }
+
+    return true; // Server is healthy
+};
+
+// ========================================================================================================
+// 5. 🛡️ PROTECT MIDDLEWARE (THE CORE)
+// ========================================================================================================
+
+const protect = async (req, res, next) => {
+    const start = Date.now();
+    let token;
+
+    try {
+        // --------------------------------------------------------
+        // STEP 1: INFRASTRUCTURE CHECKS
+        // --------------------------------------------------------
+        
+        // 1.1 Panic Mode Check
+        if (SecurityStore.panicMode) {
+            return res.status(503).json({ message: "🔒 System in lockdown. Try again later." });
+        }
+
+        // 1.2 Memory Health Check
+        if (!checkMemoryHealth()) {
+            return res.status(503).json({ message: "Server busy. Please wait a moment." });
+        }
+
+        // --------------------------------------------------------
+        // STEP 2: TOKEN EXTRACTION
+        // --------------------------------------------------------
+        if (req.headers.authorization && req.headers.authorization.startsWith("Bearer")) {
+            token = req.headers.authorization.split(" ")[1];
+        }
+
+        if (!token) {
+            // Logger.warn("No token provided", { ip: req.ip });
+            return res.status(401).json({ message: "Not authorized, no token" });
+        }
+
+        // --------------------------------------------------------
+        // STEP 3: TOKEN VERIFICATION (CPU Intensive)
+        // --------------------------------------------------------
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+        // --------------------------------------------------------
+        // STEP 4: FAST-PATH SECURITY CHECKS (In-Memory)
+        // --------------------------------------------------------
+        
+        // 4.1 Check Ban List (O(1) Lookup)
+        if (SecurityStore.bannedUsers.has(decoded.id)) {
+            Logger.audit("LOGIN_ATTEMPT", decoded.id, req.ip, "DENIED (BANNED)");
+            return res.status(403).json({ message: "Account suspended." });
+        }
+
+        // 4.2 Check Token Version (Instant Revocation)
+        const minVersion = SecurityStore.tokenVersions.get(decoded.id) || 0;
+        if (decoded.v && decoded.v < minVersion) {
+            Logger.audit("TOKEN_USE", decoded.id, req.ip, "DENIED (REVOKED)");
+            return res.status(401).json({ message: "Session expired. Please login again." });
+        }
+
+        // --------------------------------------------------------
+        // STEP 5: DATABASE LOOKUP (Optimized)
+        // --------------------------------------------------------
+        
+        // Use .lean() to return Plain JS Object instead of Mongoose Document.
+        // This saves massive memory (approx 10x less RAM per request).
+        const user = await User.findById(decoded.id)
+            .select("-password -__v") // Exclude heavy fields
+            .lean();
+
+        if (!user) {
+            return res.status(401).json({ message: "User no longer exists" });
+        }
+
+        // --------------------------------------------------------
+        // STEP 6: DATA NORMALIZATION (Fixing the .lean() issue)
+        // --------------------------------------------------------
+        
+        // 🔥 CRITICAL FIX: .lean() removes the virtual 'id' getter.
+        // We manually inject it back to ensure frontend compatibility.
+        user.id = user._id.toString();
+        user._id = user._id.toString(); // Consistency
+
+        // --------------------------------------------------------
+        // STEP 7: FINAL VALIDATION
+        // --------------------------------------------------------
+
+        // Double check DB-level ban status (Sync with memory)
+        if (user.isBanned) {
+            SecurityStore.bannedUsers.add(user.id); // Update memory cache
+            return res.status(403).json({ message: "Account is banned" });
+        }
+
+        // Attach optimized user object to request
+        req.user = user;
+        
+        // Debug Log Performance
+        if (CONFIG.DEBUG) {
+            const duration = Date.now() - start;
+            if (duration > 100) Logger.warn(`Slow Auth: ${duration}ms`, { user: user.id });
+        }
+
+        next();
+
+    } catch (error) {
+        // --------------------------------------------------------
+        // STEP 8: ERROR HANDLING
+        // --------------------------------------------------------
+        Logger.error("Auth Exception", error);
+
+        if (error.name === "TokenExpiredError") {
+            return res.status(401).json({ message: "Session expired. Login again." });
+        }
+        
+        if (error.name === "JsonWebTokenError") {
+            Logger.audit("INVALID_TOKEN", "unknown", req.ip, "DENIED");
+            return res.status(401).json({ message: "Invalid token." });
+        }
+
+        res.status(401).json({ message: "Not authorized." });
+    }
+};
+
+// ========================================================================================================
+// 6. 👑 ROLE BASED ACCESS CONTROL (RBAC)
+// ========================================================================================================
+
+/**
+ * Admin Guard - Case Insensitive & Robust
+ */
+const admin = (req, res, next) => {
+    // Safely check role existence and value
+    const role = req.user?.role?.toLowerCase() || "";
+    
+    if (role === "admin" || role === "superadmin") {
+        next();
+    } else {
+        Logger.audit("ADMIN_ACCESS", req.user?.id, req.ip, "DENIED");
+        res.status(403).json({ message: "Admin privileges required." });
+    }
+};
+
+/**
+ * Dynamic Role Guard
+ * Usage: restrictTo('admin', 'editor')
+ */
+const restrictTo = (...roles) => {
+    return (req, res, next) => {
+        const userRole = req.user?.role?.toLowerCase() || "";
+        // Normalize allowed roles to lowercase for comparison
+        const allowedRoles = roles.map(r => r.toLowerCase());
+
+        if (!allowedRoles.includes(userRole)) {
+            return res.status(403).json({ message: "Permission denied." });
+        }
+        next();
+    };
+};
+
+// ========================================================================================================
+// 7. 🔌 SECURITY CONTROL API (For Admin Dashboard)
+// ========================================================================================================
+
+const SecurityController = {
+    banUser: (id) => SecurityStore.bannedUsers.add(id.toString()),
+    unbanUser: (id) => SecurityStore.bannedUsers.delete(id.toString()),
+    revokeUserTokens: (id, version) => SecurityStore.tokenVersions.set(id.toString(), version),
+    getMetrics: () => ({
+        bannedCount: SecurityStore.bannedUsers.size,
+        activeRevocations: SecurityStore.tokenVersions.size,
+        memoryHealth: process.memoryUsage().rss / 1024 / 1024
+    })
+};
+
+// ========================================================================================================
+// 8. EXPORTS
+// ========================================================================================================
+
+export { 
+    protect, 
+    admin, 
+    restrictTo,
+    SecurityController, // Export controller for Admin Routes
+    SecurityStore       // Export store for testing
+};
