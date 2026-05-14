@@ -585,8 +585,12 @@ const userSchema = new mongoose.Schema(
         browserVersion: { type: String, maxlength: 20, default: '' },
         // Screen resolution
         screenResolution: { type: String, maxlength: 20, default: '' },
-        // Device model (if available from UA)
+        // Device model (if available from UA or expo-device)
         model: { type: String, maxlength: 100, default: '' },
+        // Device brand (Samsung, Google, OnePlus, Apple — from expo-device)
+        brand: { type: String, maxlength: 60, default: '' },
+        // App version at time of last fingerprint send
+        appVersion: { type: String, maxlength: 20, default: '' },
         // Last IP address
         lastIp: { type: String, maxlength: 45, default: '' },
         // ISP / Carrier (from IP geolocation — geoip-lite)

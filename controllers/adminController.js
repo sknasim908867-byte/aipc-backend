@@ -111,6 +111,14 @@ const __adminFilename = fileURLToPath(import.meta.url);
 const __adminDirname = path.dirname(__adminFilename);
 const BACKEND_ROOT_FOR_LOGS = path.resolve(__adminDirname, '..');
 
+/** Mongo filter for /admin/users/:id — ObjectId or public `userId` (e.g. user_abc). */
+function adminTargetUserFilter(param) {
+    const raw = String(param ?? '').trim();
+    if (!raw) return null;
+    if (mongoose.isValidObjectId(raw)) return { _id: raw };
+    return { userId: raw };
+}
+
 /** Absolute log paths allowed for GET /admin/server-logs (avoid arbitrary file read). */
 function isAllowedServerLogPath(absPath) {
     const norm = path.resolve(absPath);
@@ -242,6 +250,7 @@ function inferClientChannel(deviceFingerprint) {
  */
 export const getDashboard = async (req, res) => {
     try {
+        const activeOnly = { accountDeletedAt: null };
         const [
             totalUsers,
             premiumUsers,
@@ -249,11 +258,12 @@ export const getDashboard = async (req, res) => {
             todayUsers,
             redisStats,
         ] = await Promise.all([
-            User.countDocuments(),
-            User.countDocuments({ isPremium: true }),
-            User.countDocuments({ isBanned: true }),
+            User.countDocuments(activeOnly),
+            User.countDocuments({ ...activeOnly, isPremium: true }),
+            User.countDocuments({ ...activeOnly, isBanned: true }),
             User.countDocuments({
-                createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+                ...activeOnly,
+                createdAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
             }),
             getGlobalStats(),
         ]);
@@ -749,7 +759,10 @@ export const getUsers = async (req, res) => {
  */
 export const getUserDetail = async (req, res) => {
     try {
-        const user = await User.findById(req.params.id)
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOne(filter)
             .select('-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v +fcmTokens')
             .lean();
 
@@ -816,21 +829,25 @@ export const updateUser = async (req, res) => {
         if (!Object.keys(updates).length)
             return res.status(400).json({ success: false, message: 'No valid fields to update.' });
 
-        const user = await User.findByIdAndUpdate(
-            req.params.id,
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOneAndUpdate(
+            filter,
             { $set: updates },
             { new: true, runValidators: true }
         ).select('-password -googleId -__v').lean();
 
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
+        const mongoId = user._id.toString();
         // Log admin action
-        logActivity(req.params.id, ACT.PROFILE_UPDATE, {
+        logActivity(mongoId, ACT.PROFILE_UPDATE, {
             changedBy: req.user.id,
             fields: Object.keys(updates),
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_UPDATE', { targetUserId: req.params.id, fields: Object.keys(updates) });
+        logAdminAction(req, 'USER_UPDATE', { targetUserId: mongoId, fields: Object.keys(updates) });
 
         // Invalidate meta cache
         cacheUserMeta(user._id.toString(), user).catch(() => {});
@@ -857,14 +874,19 @@ export const resetUserPassword = async (req, res) => {
         if (!newPassword || newPassword.length < 6)
             return res.status(400).json({ success: false, message: 'Password must be at least 6 characters.' });
 
-        const user = await User.findById(req.params.id).select('name email');
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOne(filter).select('name email');
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+        const mongoId = user._id.toString();
 
         // Hash the new password directly
         const salt = await bcrypt.genSalt(12);
         const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-        await User.findByIdAndUpdate(req.params.id, {
+        await User.findOneAndUpdate(filter, {
             $set: {
                 password: hashedPassword,
                 resetPasswordToken: null,
@@ -873,12 +895,12 @@ export const resetUserPassword = async (req, res) => {
             },
         });
 
-        logActivity(req.params.id, ACT.PROFILE_UPDATE, {
+        logActivity(mongoId, ACT.PROFILE_UPDATE, {
             action: 'ADMIN_PASSWORD_RESET',
             resetBy: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_PASSWORD_RESET', { targetUserId: req.params.id });
+        logAdminAction(req, 'USER_PASSWORD_RESET', { targetUserId: mongoId });
 
         res.json({ success: true, message: `Password reset successfully for ${user.name}.` });
     } catch (err) {
@@ -899,20 +921,25 @@ export const setUserVerified = async (req, res) => {
     try {
         const verified = req.body.verified !== false; // default true
 
-        const user = await User.findByIdAndUpdate(
-            req.params.id,
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOneAndUpdate(
+            filter,
             { $set: { isVerified: verified } },
             { new: true }
         ).select('name email isVerified').lean();
 
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        logActivity(req.params.id, ACT.PROFILE_UPDATE, {
+        const mongoId = user._id.toString();
+
+        logActivity(mongoId, ACT.PROFILE_UPDATE, {
             action: verified ? 'ADMIN_VERIFIED' : 'ADMIN_UNVERIFIED',
             changedBy: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, verified ? 'USER_VERIFY' : 'USER_UNVERIFY', { targetUserId: req.params.id });
+        logAdminAction(req, verified ? 'USER_VERIFY' : 'USER_UNVERIFY', { targetUserId: mongoId });
 
         cacheUserMeta(user._id.toString(), user).catch(() => {});
 
@@ -936,29 +963,34 @@ export const setUserVerified = async (req, res) => {
  */
 export const banUser = async (req, res) => {
     try {
-        const cur = await User.findById(req.params.id).select('accountDeletedAt').lean();
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const cur = await User.findOne(filter).select('accountDeletedAt').lean();
         if (!cur) return res.status(404).json({ success: false, message: 'User not found.' });
         if (cur.accountDeletedAt) {
             return res.status(400).json({ success: false, message: 'This account was already removed.' });
         }
 
-        const user = await User.findByIdAndUpdate(
-            req.params.id,
+        const user = await User.findOneAndUpdate(
+            filter,
             { $set: { isBanned: true, banReason: req.body.reason || 'Admin action' } },
             { new: true }
         ).lean();
 
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        // Sync to in-memory security store (instant effect on all active tokens)
-        SecurityController.banUser(req.params.id);
+        const mongoId = user._id.toString();
 
-        logActivity(req.params.id, ACT.BAN, {
+        // Sync to in-memory security store (instant effect on all active tokens)
+        SecurityController.banUser(mongoId);
+
+        logActivity(mongoId, ACT.BAN, {
             reason:    req.body.reason || 'Admin action',
             bannedBy:  req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_BAN', { targetUserId: req.params.id, reason: req.body.reason || 'Admin action' });
+        logAdminAction(req, 'USER_BAN', { targetUserId: mongoId, reason: req.body.reason || 'Admin action' });
 
         cacheUserMeta(user._id.toString(), user).catch(() => {});
 
@@ -986,24 +1018,29 @@ export const banUser = async (req, res) => {
  */
 export const unbanUser = async (req, res) => {
     try {
-        const existing = await User.findById(req.params.id).select('accountDeletedAt').lean();
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const existing = await User.findOne(filter).select('accountDeletedAt').lean();
         if (!existing) return res.status(404).json({ success: false, message: 'User not found.' });
         if (existing.accountDeletedAt) {
             return res.status(400).json({ success: false, message: 'This account was removed and cannot be unbanned.' });
         }
 
-        const user = await User.findByIdAndUpdate(
-            req.params.id,
+        const user = await User.findOneAndUpdate(
+            filter,
             { $set: { isBanned: false, banReason: null } },
             { new: true }
         ).lean();
 
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        SecurityController.unbanUser(req.params.id);
+        const mongoId = user._id.toString();
 
-        logActivity(req.params.id, ACT.UNBAN, { unbannedBy: req.user.id }).catch(() => {});
-        logAdminAction(req, 'USER_UNBAN', { targetUserId: req.params.id });
+        SecurityController.unbanUser(mongoId);
+
+        logActivity(mongoId, ACT.UNBAN, { unbannedBy: req.user.id }).catch(() => {});
+        logAdminAction(req, 'USER_UNBAN', { targetUserId: mongoId });
         cacheUserMeta(user._id.toString(), user).catch(() => {});
 
         res.json({ success: true, message: `User ${user.name} has been unbanned.` });
@@ -1021,25 +1058,30 @@ export const blockUserDevice = async (req, res) => {
         const safe = sanitizeAdminDeviceId(req.body.deviceId);
         if (!safe) return res.status(400).json({ success: false, message: 'deviceId is required.' });
 
-        const user = await User.findById(req.params.id).select('name').lean();
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOne(filter).select('name').lean();
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        await User.findByIdAndUpdate(req.params.id, {
+        const mongoId = user._id.toString();
+
+        await User.findOneAndUpdate(filter, {
             $addToSet: { blockedDeviceIds: safe },
             $unset: { [`fcmTokens.${safe}`]: '' },
         });
 
-        SecurityController.revokeUserTokens(req.params.id.toString(), 999);
+        SecurityController.revokeUserTokens(mongoId, 999);
 
-        logActivity(req.params.id, ACT.PROFILE_UPDATE, {
+        logActivity(mongoId, ACT.PROFILE_UPDATE, {
             action: 'ADMIN_DEVICE_BLOCKED',
             deviceId: safe,
             by: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_DEVICE_BLOCK', { targetUserId: req.params.id, deviceId: safe });
+        logAdminAction(req, 'USER_DEVICE_BLOCK', { targetUserId: mongoId, deviceId: safe });
 
-        const fresh = await User.findById(req.params.id).select('blockedDeviceIds').lean();
+        const fresh = await User.findById(mongoId).select('blockedDeviceIds').lean();
         res.json({
             success: true,
             message: `Device blocked for ${user.name}.`,
@@ -1059,20 +1101,25 @@ export const unblockUserDevice = async (req, res) => {
         const safe = sanitizeAdminDeviceId(req.body.deviceId);
         if (!safe) return res.status(400).json({ success: false, message: 'deviceId is required.' });
 
-        const user = await User.findById(req.params.id).select('name').lean();
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOne(filter).select('name').lean();
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        await User.findByIdAndUpdate(req.params.id, { $pull: { blockedDeviceIds: safe } });
+        const mongoId = user._id.toString();
 
-        logActivity(req.params.id, ACT.PROFILE_UPDATE, {
+        await User.findOneAndUpdate(filter, { $pull: { blockedDeviceIds: safe } });
+
+        logActivity(mongoId, ACT.PROFILE_UPDATE, {
             action: 'ADMIN_DEVICE_UNBLOCKED',
             deviceId: safe,
             by: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_DEVICE_UNBLOCK', { targetUserId: req.params.id, deviceId: safe });
+        logAdminAction(req, 'USER_DEVICE_UNBLOCK', { targetUserId: mongoId, deviceId: safe });
 
-        const fresh = await User.findById(req.params.id).select('blockedDeviceIds').lean();
+        const fresh = await User.findById(mongoId).select('blockedDeviceIds').lean();
         res.json({
             success: true,
             message: `Device unblocked for ${user.name}.`,
@@ -1090,12 +1137,17 @@ export const unblockUserDevice = async (req, res) => {
 export const deleteUserAdmin = async (req, res) => {
     try {
         const actorId = (req.user._id || req.user.id).toString();
-        if (actorId === req.params.id) {
+
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const target = await User.findOne(filter).select('role name email').lean();
+        if (!target) return res.status(404).json({ success: false, message: 'User not found.' });
+
+        const targetMongoId = target._id.toString();
+        if (actorId === targetMongoId) {
             return res.status(400).json({ success: false, message: 'Cannot delete your own account from here.' });
         }
-
-        const target = await User.findById(req.params.id).select('role name email').lean();
-        if (!target) return res.status(404).json({ success: false, message: 'User not found.' });
 
         if (isStaffAdmin(target)) {
             return res.status(403).json({ success: false, message: 'Staff admin accounts cannot be deleted this way.' });
@@ -1103,10 +1155,10 @@ export const deleteUserAdmin = async (req, res) => {
 
         const random = crypto.randomBytes(32).toString('hex');
         const hashed = await bcrypt.hash(random, 10);
-        const idPart = String(req.params.id).replace(/[^a-f0-9]/gi, '');
+        const idPart = targetMongoId.replace(/[^a-f0-9]/gi, '');
         const deletedEmail = `del_${idPart}_${Date.now()}@invalid.co`;
 
-        await User.findByIdAndUpdate(req.params.id, {
+        await User.findOneAndUpdate(filter, {
             $set: {
                 isBanned: true,
                 accountDeletedAt: new Date(),
@@ -1119,17 +1171,17 @@ export const deleteUserAdmin = async (req, res) => {
             $unset: { phone: '', fcmToken: '', fcmTokens: '', googleId: '' },
         });
 
-        SecurityController.banUser(req.params.id);
-        SecurityController.revokeUserTokens(req.params.id.toString(), 999);
+        SecurityController.banUser(targetMongoId);
+        SecurityController.revokeUserTokens(targetMongoId, 999);
 
-        logActivity(req.params.id, ACT.PROFILE_UPDATE, {
+        logActivity(targetMongoId, ACT.PROFILE_UPDATE, {
             action: 'ADMIN_USER_DELETE',
             by: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_DELETE', { targetUserId: req.params.id });
+        logAdminAction(req, 'USER_DELETE', { targetUserId: targetMongoId });
 
-        invalidateWallet(req.params.id).catch(() => {});
+        invalidateWallet(targetMongoId).catch(() => {});
 
         res.json({ success: true, message: 'User account removed from the directory.' });
     } catch (err) {
@@ -1171,32 +1223,37 @@ export const editWallet = async (req, res) => {
         if (gold !== 0) inc.goldBalance = gold;
         if (silver !== 0) inc.silverBalance = silver;
 
-        const user = await User.findByIdAndUpdate(
-            req.params.id,
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+
+        const user = await User.findOneAndUpdate(
+            filter,
             { $inc: inc },
             { new: true }
         ).select('name goldBalance silverBalance adsWatchedToday lastDailyCheckin').lean();
 
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
+        const mongoId = user._id.toString();
+
         // Ensure balances don't go below 0
         const safeUpdates = {};
         if (user.goldBalance   < 0) safeUpdates.goldBalance   = 0;
         if (user.silverBalance < 0) safeUpdates.silverBalance = 0;
         if (Object.keys(safeUpdates).length) {
-            await User.findByIdAndUpdate(req.params.id, { $set: safeUpdates });
+            await User.findByIdAndUpdate(mongoId, { $set: safeUpdates });
             Object.assign(user, safeUpdates);
         }
 
         // Update Redis wallet cache
-        await cacheWallet(req.params.id, user);
+        await cacheWallet(mongoId, user);
 
         // Log admin action
-        logActivity(req.params.id, ACT.WALLET_EDIT, {
+        logActivity(mongoId, ACT.WALLET_EDIT, {
             gold, silver, note, changedBy: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_WALLET_EDIT', { targetUserId: req.params.id, gold, silver, note });
+        logAdminAction(req, 'USER_WALLET_EDIT', { targetUserId: mongoId, gold, silver, note });
 
         res.json({
             success: true,
@@ -1220,12 +1277,18 @@ export const editWallet = async (req, res) => {
  */
 export const getUserActivity = async (req, res) => {
     try {
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+        const row = await User.findOne(filter).select('_id').lean();
+        if (!row) return res.status(404).json({ success: false, message: 'User not found.' });
+        const mongoId = row._id.toString();
+
         const limit  = Math.min(safeInt(req.query.limit,  50), 200);
         const offset = safeInt(req.query.offset, 0) - 1 < 0 ? 0 : safeInt(req.query.offset, 0);
 
         const [activities, total] = await Promise.all([
-            getActivity(req.params.id, limit, offset),
-            countActivity(req.params.id),
+            getActivity(mongoId, limit, offset),
+            countActivity(mongoId),
         ]);
 
         res.json({ success: true, activities, total, limit, offset });
@@ -1239,8 +1302,14 @@ export const getUserActivity = async (req, res) => {
  */
 export const deleteUserActivity = async (req, res) => {
     try {
-        await clearActivity(req.params.id);
-        logAdminAction(req, 'USER_ACTIVITY_CLEAR', { targetUserId: req.params.id });
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+        const row = await User.findOne(filter).select('_id').lean();
+        if (!row) return res.status(404).json({ success: false, message: 'User not found.' });
+        const mongoId = row._id.toString();
+
+        await clearActivity(mongoId);
+        logAdminAction(req, 'USER_ACTIVITY_CLEAR', { targetUserId: mongoId });
         res.json({ success: true, message: 'Activity log cleared.' });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
@@ -1253,11 +1322,15 @@ export const deleteUserActivity = async (req, res) => {
  */
 export const getUserResults = async (req, res) => {
     try {
-        const uid = req.params.id;
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+        const row = await User.findOne(filter).select('_id').lean();
+        if (!row) return res.status(404).json({ success: false, message: 'User not found.' });
+        const mongoId = row._id.toString();
+
         const limit = Math.min(safeInt(req.query.limit, 40), 100);
-        const studentKey = String(uid);
         const results = await Result.find({
-            $or: [{ studentId: studentKey }, { studentId: uid }],
+            $or: [{ studentId: mongoId }, { studentId: row._id }],
         })
             .select(
                 'examTitle score.percentage score.total stats submittedAt bankId examId fullReportUrl integrity.status integrity.signals meta.totalQuestions timeTakenSeconds isHeavyDataOnCloud',
@@ -1278,25 +1351,30 @@ export const getUserResults = async (req, res) => {
  */
 export const getUserAudit = async (req, res) => {
     try {
-        const uid = req.params.id;
-        if (!mongoose.Types.ObjectId.isValid(uid)) {
-            return res.status(400).json({ success: false, message: 'Invalid user id.' });
-        }
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
+        const row = await User.findOne(filter).select('_id').lean();
+        if (!row) return res.status(404).json({ success: false, message: 'User not found.' });
+        const oid = row._id;
+
         const page = safeInt(req.query.page, 1);
         const limit = Math.min(safeInt(req.query.limit, 50), 200);
         const skip = (page - 1) * limit;
 
-        const filter = { userId: new mongoose.Types.ObjectId(uid) };
+        const activityFilter = { userId: oid };
 
         const full = req.query.full === '1' || req.query.full === 'true';
-        const q = UserActivity.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit);
+        const q = UserActivity.find(activityFilter).sort({ createdAt: -1 }).skip(skip).limit(limit);
         if (!full) {
             q.select(
                 'type action severity riskScore security.ip security.sessionId device.type geo.country meta createdAt',
             );
         }
 
-        const [activities, total] = await Promise.all([q.lean(), UserActivity.countDocuments(filter)]);
+        const [activities, total] = await Promise.all([
+            q.lean(),
+            UserActivity.countDocuments(activityFilter),
+        ]);
 
         res.json({
             success: true,
@@ -1317,13 +1395,10 @@ export const getUserAudit = async (req, res) => {
  */
 export const getStudentAudit = async (req, res) => {
     try {
-        const uid = req.params.id;
-        if (!mongoose.Types.ObjectId.isValid(uid)) {
-            return res.status(400).json({ success: false, message: 'Invalid user id.' });
-        }
-        const oid = new mongoose.Types.ObjectId(uid);
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
 
-        const user = await User.findById(uid)
+        const user = await User.findOne(filter)
             .select(
                 '+loginHistory -password -googleId -resetPasswordToken -resetPasswordExpire -__v',
             )
@@ -1335,6 +1410,8 @@ export const getStudentAudit = async (req, res) => {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
+        const oid = user._id;
+        const mongoId = oid.toString();
         const thirtyAgo = new Date(Date.now() - 30 * 86400000);
         const sevenAgo = new Date(Date.now() - 7 * 86400000);
 
@@ -1390,8 +1467,8 @@ export const getStudentAudit = async (req, res) => {
                 .sort({ createdAt: -1 })
                 .limit(80)
                 .lean(),
-            countActivity(uid),
-            getActivity(uid, 8, 0),
+            countActivity(mongoId),
+            getActivity(mongoId, 8, 0),
         ]);
 
         const byType = {};
@@ -1466,16 +1543,14 @@ export const getStudentAudit = async (req, res) => {
  */
 export const getUserPsychProfile = async (req, res) => {
     try {
-        const uid = req.params.id;
-        if (!mongoose.Types.ObjectId.isValid(uid)) {
-            return res.status(400).json({ success: false, message: 'Invalid user id.' });
-        }
+        const filter = adminTargetUserFilter(req.params.id);
+        if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
 
-        const u = await User.findById(uid).select('accountDeletedAt').lean();
+        const u = await User.findOne(filter).select('accountDeletedAt').lean();
         if (!u) return res.status(404).json({ success: false, message: 'User not found.' });
         if (u.accountDeletedAt) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        const result = await getAdminPsychProfile(uid);
+        const result = await getAdminPsychProfile(u._id.toString());
 
         res.json({
             success: true,
@@ -1497,22 +1572,47 @@ export const getOnline = async (req, res) => {
     try {
         const minutes = Math.min(safeInt(req.query.minutes, 5), 60);
         const result  = await getOnlineUsers(minutes);
+
         // Enrich each online user with cached meta (name, premium flag)
         const metaResults = await Promise.allSettled(
             (result.userIds || []).map((id) => getCachedMeta(id))
         );
+
         let premiumCount = 0;
-        const users = (result.userIds || []).map((userId, i) => {
+        const usersBase = (result.userIds || []).map((userId, i) => {
             const meta = metaResults[i].status === 'fulfilled' ? metaResults[i].value : null;
             const isPremium = meta?.premium === 'true';
             if (isPremium) premiumCount++;
             return {
                 userId,
+                _id: meta?._id || null,
                 name: meta?.name || null,
                 email: meta?.email || null,
                 isPremium,
             };
         });
+
+        // Pull deviceFingerprint for each online user (city, network, GPS, model, brand)
+        // so the admin "Live Users Right Now" card can display real device + location data.
+        const mongoIds = usersBase
+            .map(u => u._id)
+            .filter(id => id && mongoose.isValidObjectId(id));
+
+        let fpMap = {};
+        if (mongoIds.length > 0) {
+            const docs = await User.find({ _id: { $in: mongoIds }, accountDeletedAt: null })
+                .select('_id deviceFingerprint')
+                .lean();
+            for (const doc of docs) {
+                fpMap[doc._id.toString()] = doc.deviceFingerprint || {};
+            }
+        }
+
+        const users = usersBase.map(u => ({
+            ...u,
+            deviceFingerprint: u._id ? (fpMap[u._id.toString()] || null) : null,
+        }));
+
         res.json({ success: true, count: result.count, premiumCount, users, window_minutes: minutes });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });

@@ -178,6 +178,7 @@ export async function cacheUserMeta(userId, user) {
     const key = `user:${userId}:meta`;
     return await safeRedis(async () => {
         await redis.hset(key, {
+            _id:      String(user._id || ''),
             name:     user.name          || '',
             email:    user.email         || '',
             plan:     user.subscriptionPlan || 'free',
