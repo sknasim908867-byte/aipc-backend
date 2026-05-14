@@ -12,7 +12,7 @@
  * ========================================================================================================
  * * 👤 Author              : Nasim Bhay
  * * 🎯 Hardware            : 1GB RAM / 1 vCPU (Oracle Cloud Free Tier Optimized)
- * * 🚦 Capacity            : 50,000+ Concurrent Users (With Hysteresis Load Shedding)
+ * * 🚦 Capacity            : Many registered users; hot reads served from L1/L2 cache. One small VPS cannot hold 50k *concurrent* interactive users — scale horizontally when you outgrow CPU/RAM.
  * * 🏛️ Architecture        : Monolithic Async Event-Driven Architecture
  * * 🔧 Optimization        : Gzip, Aggressive GC, Connection Pooling, Buffer Logging
  * * 🐛 FIXED               : REMOVED 'hpp' & 'xss-clean'; Express 5–safe mongo sanitize (no req.query =).
@@ -295,8 +295,10 @@ app.set("trust proxy", 2);
 app.use(exploitDropMiddleware);
 
 // CORS — early so preflight (OPTIONS) completes before heavier middleware.
-const DEFAULT_ORIGINS = "https://aipcportal.in,https://www.aipcportal.in,https://aipc-admin.sknasim908867.workers.dev,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:4173";
-const CORS_ORIGINS_RAW = process.env.ALLOWED_ORIGINS || DEFAULT_ORIGINS;
+const DEFAULT_ORIGINS = "https://aipcportal.in,https://www.aipcportal.in,https://admin.aipcportal.in,https://aipc-admin.sknasim908867.workers.dev,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:4173";
+// Union env with defaults: if ALLOWED_ORIGINS is set on the VPS it used to *replace* the whole list,
+// which dropped admin.aipcportal.in and broke CORS preflight for the admin SPA.
+const CORS_ORIGINS_RAW = [DEFAULT_ORIGINS, process.env.ALLOWED_ORIGINS].filter(Boolean).join(",");
 const CORS_WHITELIST = new Set(
     CORS_ORIGINS_RAW
         .split(",")
@@ -304,26 +306,47 @@ const CORS_WHITELIST = new Set(
         .filter(Boolean)
 );
 
+/** Same rules as Express CORS — reused for Socket.IO (static origin lists miss *.workers.dev patterns). */
+function isBrowserOriginAllowed(origin) {
+    if (!origin) return true;
+
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+        return true;
+    }
+
+    if (/^https?:\/\/(144\.24\.105\.231|80\.225\.228\.188)(:\d+)?$/i.test(origin)) {
+        return true;
+    }
+
+    if (/^https:\/\/[a-z0-9.-]+\.workers\.dev$/i.test(origin)) {
+        return true;
+    }
+
+    const normalizedOrigin = origin.replace(/\/+$/, "");
+    return CORS_WHITELIST.has(origin) || CORS_WHITELIST.has(normalizedOrigin);
+}
+
+/** Memoize CORS decisions — same mobile/web Origin header on every request; avoids repeat regex + Set work. */
+const CORS_ALLOW_MEMO = new Map();
+const CORS_MEMO_CAP = 512;
+function isBrowserOriginAllowedCached(origin) {
+    if (!origin) return true;
+    const hit = CORS_ALLOW_MEMO.get(origin);
+    if (hit !== undefined) return hit;
+    const ok = isBrowserOriginAllowed(origin);
+    if (CORS_ALLOW_MEMO.size >= CORS_MEMO_CAP) {
+        const first = CORS_ALLOW_MEMO.keys().next().value;
+        CORS_ALLOW_MEMO.delete(first);
+    }
+    CORS_ALLOW_MEMO.set(origin, ok);
+    return ok;
+}
+
 const corsOptions = {
     origin: function (origin, callback) {
         if (!origin) return callback(null, true);
 
-        if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
-            return callback(null, true);
-        }
-
-        // Admin / tooling served from VPS IPs (any port, e.g. Vite :5174 or static :80)
-        if (/^https?:\/\/(144\.24\.105\.231|80\.225\.228\.188)(:\d+)?$/i.test(origin)) {
-            return callback(null, true);
-        }
-
-        // Cloudflare Workers (*.workers.dev) — admin SPA + preview deploys (any subdomain depth)
-        if (/^https:\/\/[a-z0-9.-]+\.workers\.dev$/i.test(origin)) {
-            return callback(null, true);
-        }
-
-        const normalizedOrigin = origin.replace(/\/+$/, "");
-        if (CORS_WHITELIST.has(origin) || CORS_WHITELIST.has(normalizedOrigin)) {
+        if (isBrowserOriginAllowedCached(origin)) {
             return callback(null, true);
         }
 
@@ -441,8 +464,8 @@ setInterval(systemWatchdog, 5000).unref();
 
 const getPriority = (url) => {
     if (/^\/auth\/(login|admin-login)(\?|$)/.test(url)) return 'CRITICAL';
-    if (/^\/api\/v1\/(exam\/submit|auth\/(login|admin-login)|results\/create|wallet\/(transaction|unlock-exam|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)|billing\/(verify|recover-purchases))/.test(url)) return 'CRITICAL';
-    if (/^\/api\/wallet\/(transaction|unlock-exam|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)/.test(url)) return 'CRITICAL';
+    if (/^\/api\/v1\/(exam\/submit|auth\/(login|admin-login)|results\/create|wallet\/(transaction|unlock-exam|spend-silver|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)|billing\/(verify|recover-purchases))/.test(url)) return 'CRITICAL';
+    if (/^\/api\/wallet\/(transaction|unlock-exam|spend-silver|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)/.test(url)) return 'CRITICAL';
     if (/^\/api\/billing\/(verify|recover-purchases)/.test(url)) return 'CRITICAL';
     // Lightweight static endpoints: zero DB cost, must never be shed
     if (/^\/api\/v1\/social\/notifications\/count/.test(url)) return 'CRITICAL';
@@ -922,6 +945,7 @@ import { startEngagementSyncCron, stopEngagementSyncCron } from "./cron/syncEnga
 import { startMotivationCron, stopMotivationCron } from "./cron/generateMotivation.js";
 import { startAutoLearnCron, stopAutoLearnCron } from "./cron/autoLearnEngine.js";
 import { startGroupMessageArchiveCron, stopGroupMessageArchiveCron } from "./cron/groupMessageArchiveCron.js";
+import { startAutoPilotFomoCron, stopAutoPilotFomoCron } from "./cron/autoPilotFomoCron.js";
 
 // ========================================================================================================
 // ⚡ PHASE 14-A: SUPER CACHE — 3-tier read acceleration (L1 Map → L2 Redis → L3 DB/R2)
@@ -1047,7 +1071,19 @@ app.use("/auth", authLimiter, authRoutes);
 
 // 🚑 System Health Check (FAIL-SAFE MODE)
 const healthHandler = async (req, res) => {
-    if (req.method === 'HEAD') return res.status(200).end(); 
+    if (req.method === 'HEAD') return res.status(200).end();
+
+    // Optional: instant probe for UptimeRobot / LB (no Mongo/Redis — does not replace deep checks).
+    const q = req.query?.quick;
+    if (q === '1' || q === 'true') {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(200).json({
+            ok: true,
+            quick: true,
+            t: Date.now(),
+            status: global.SERVER_HEALTH?.status || 'UNKNOWN',
+        });
+    }
 
     try {
         const uptime = global.SERVER_HEALTH.uptimeStart
@@ -1345,12 +1381,13 @@ const startServer = async () => {
 
     // 🔥 RAPID FIRE: Initialize Socket.io (memory-safe config for 1GB VPS)
     const { Server: SocketIOServer } = await import("socket.io");
-    const socketOrigins = process.env.ALLOWED_ORIGINS
-        ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim())
-        : ["https://aipcportal.in", "https://www.aipcportal.in", "http://localhost:5173", "http://localhost:4173", "http://127.0.0.1:5173", "http://127.0.0.1:4173"];
     const io = new SocketIOServer(httpServer, {
         cors: {
-            origin: socketOrigins,
+            origin: (origin, callback) => {
+                if (!origin) return callback(null, true);
+                if (isBrowserOriginAllowedCached(origin)) return callback(null, true);
+                return callback(null, false);
+            },
             credentials: true,
         },
         transports: ["websocket", "polling"],
@@ -1363,8 +1400,8 @@ const startServer = async () => {
 
     // ⚡ STEP 1: WhatsApp Architecture — Redis Adapter for Socket.io
     // Offloads room membership and socket state from the Node.js heap into Redis.
-    // Critical for 50K concurrent users on a 1GB VPS: prevents OOM crashes caused
-    // by in-memory socket rooms growing unbounded with connected user count.
+    // Offloads room membership and socket state from the Node.js heap into Redis.
+    // Helps horizontal scale and keeps RAM predictable; pair with multiple app instances + sticky sessions when you outgrow one VM.
     try {
         const { createAdapter } = await import("@socket.io/redis-adapter");
         // Dedicated pub/sub connections (a subscribed connection cannot run normal commands).
@@ -1423,6 +1460,12 @@ const startServer = async () => {
         startRetentionEngine();
     } catch (retentionErr) {
         console.warn("⚠️ [Server] RetentionEngine failed to start (non-fatal):", retentionErr.message);
+    }
+
+    try {
+        startAutoPilotFomoCron();
+    } catch (fomoErr) {
+        console.warn("⚠️ [Server] AutoPilot FOMO cron failed to start (non-fatal):", fomoErr.message);
     }
 
     // 🎯 Start the AI Placement Nudge Scheduler (placement-specific push notifications).
@@ -1504,6 +1547,7 @@ const startServer = async () => {
             stopAutoLearnCron();
             stopGroupMessageArchiveCron();
             stopRetentionEngine();
+            stopAutoPilotFomoCron();
             stopNotificationWorker().catch(() => {}); // Final drain of notif buffer
             stopDirectMessageQueueWorker().catch(() => {}); // Final drain of DM write queue
         } catch (cronStopErr) {

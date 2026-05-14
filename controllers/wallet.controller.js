@@ -1826,6 +1826,98 @@ export const spendAdFallback = async (req, res) => {
 };
 
 /**
+ * Whitelisted `reason` → exact Silver amount (must match aipc-app KBC constants).
+ * Prevents arbitrary debits from a generic endpoint.
+ */
+const SPEND_SILVER_REASON_AMOUNTS = Object.freeze({
+    kbc_replay_entry:  10,
+    kbc_second_chance: 10,
+});
+
+/**
+ * POST /api/v1/wallet/spend-silver
+ * Body: { amount: number, reason: string }
+ * Silver-only atomic debit for trusted app flows (Quiz Ladder / KBC).
+ */
+export const spendSilver = async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const reasonRaw = req.body?.reason;
+        const reason = typeof reasonRaw === 'string' ? reasonRaw.trim() : '';
+        const expected = SPEND_SILVER_REASON_AMOUNTS[reason];
+        const rawAmt = Number(req.body?.amount);
+        const amount = Number.isFinite(rawAmt) ? Math.trunc(rawAmt) : NaN;
+
+        if (!reason || expected == null) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid or unsupported spend reason.',
+            });
+        }
+        if (!Number.isFinite(amount) || amount !== expected || amount < 1) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid amount for this action.',
+            });
+        }
+
+        const updatedUser = await User.findOneAndUpdate(
+            { _id: userId, silverBalance: { $gte: amount } },
+            { $inc: { silverBalance: -amount } },
+            { new: true, select: 'silverBalance adsWatchedToday lastDailyCheckin' }
+        );
+
+        if (!updatedUser) {
+            const u = await User.findById(userId).select('silverBalance').lean();
+            if (!u) {
+                return res.status(404).json({ success: false, message: 'User not found.' });
+            }
+            return res.status(400).json({
+                success: false,
+                errorType: 'INSUFFICIENT_SILVER',
+                message: 'Insufficient Silver',
+                silver: Number(u.silverBalance ?? 0),
+            });
+        }
+
+        const newSilverBalance = Number(updatedUser.silverBalance) ?? 0;
+        const description = reason === 'kbc_replay_entry'
+            ? 'KBC Quiz Ladder — replay entry'
+            : 'KBC Quiz Ladder — second chance';
+
+        Promise.allSettled([
+            cacheWallet(userId, updatedUser),
+            logWalletTransaction(userId, {
+                type: 'debit',
+                amount,
+                unit: 'Silver',
+                description,
+                meta: { reason },
+            }),
+            logActivity(userId, ACT.COIN_SPEND, {
+                silver: amount,
+                newTotal: newSilverBalance,
+                reason,
+                ip: req.ip,
+            }),
+        ]).catch(() => {});
+
+        Logger.push('info', 'spendSilver', { uid: String(userId), reason, amount });
+
+        return res.status(200).json({
+            success: true,
+            newSilverBalance,
+            silver: newSilverBalance,
+            message: 'Payment applied.',
+        });
+    } catch (error) {
+        serror('wallet.controller', 'spendSilver', error, { userId: req.user?.id });
+        Logger.push('error', 'spendSilver error', { err: error.message });
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+};
+
+/**
  * POST /api/v1/wallet/unlock-exam
  * Body: { examId: string }
  * Idempotent: already-unlocked examId returns success without charging.

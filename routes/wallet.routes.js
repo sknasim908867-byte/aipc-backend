@@ -78,6 +78,13 @@ router.post(
     WalletController.spendAdFallback
 );
 
+// POST /api/v1/wallet/spend-silver — whitelisted Silver debits (e.g. KBC replay / second chance)
+router.post(
+    '/spend-silver',
+    Middleware.throttle(20),
+    WalletController.spendSilver
+);
+
 // POST /api/v1/wallet/unlock-exam  — −5 Silver for premium mock test unlock
 router.post(
     '/unlock-exam',
