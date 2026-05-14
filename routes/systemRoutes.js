@@ -11,7 +11,11 @@
 
 import express from "express";
 import rateLimit from "express-rate-limit"; // 📦 Third-party middleware
-import { getPublicConfig, updateSystemConfig } from "../controllers/configController.js";
+import {
+    getPublicConfig,
+    getAdminSystemConfig,
+    updateSystemConfig,
+} from "../controllers/configController.js";
 import { getPublicPrivacyLegal, getPublicTermsLegal } from "../controllers/legalPublicController.js";
 import { protect, adminPanel, requireAdminPermission } from "../middleware/authMiddleware.js";
 
@@ -49,6 +53,13 @@ router.get("/legal/terms", bootstrapLimiter, getPublicTermsLegal);
 // ======================================================================================
 
 // 🛡️ Protected by JWT + Admin Role
+router.get(
+    "/admin-detail",
+    protect,
+    adminPanel,
+    requireAdminPermission("settings"),
+    getAdminSystemConfig
+);
 router.put("/update", protect, adminPanel, requireAdminPermission("settings"), updateSystemConfig);
 
 export default router;

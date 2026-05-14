@@ -35,6 +35,7 @@ function productionBootstrapFallback(env) {
             },
         },
         maintenance: { isActive: false, message: '' },
+        metaFacebook: { appId: '', clientToken: '' },
         ads: {
             isEnabled: false,
             provider: 'admob',

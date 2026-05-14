@@ -61,6 +61,18 @@ const systemConfigSchema = new mongoose.Schema({
         allowedIPs: [{ type: String }] 
     },
 
+    // 📣 Meta (Facebook) — mobile SDK + server-side secret (secret never sent to apps)
+    metaFacebook: {
+        appId: { type: String, default: '', trim: true },
+        clientToken: { type: String, default: '', trim: true },
+        appSecret: {
+            type: String,
+            default: '',
+            trim: true,
+            select: false,
+        },
+    },
+
     // 💰 MONETIZATION (Revenue Protection)
     ads: {
         isEnabled: { type: Boolean, default: true },
