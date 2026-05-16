@@ -9,7 +9,7 @@
  */
 
 import axios from 'axios';
-import { openRouterDefaultModel, sambaNovaDefaultModel } from '../config/aiConfig.js';
+import { defaultTutorModelForProviderKey, geminiDefaultModel, openRouterDefaultModel, sambaNovaDefaultModel } from '../config/aiConfig.js';
 import AiProviderConfig from '../models/AiProviderConfig.js';
 import { collectEnvKeys, tryKeys, ALL_KEYS_EXHAUSTED } from './ApiKeyRotator.js';
 import { logAiTutorUsageSafe } from './aiTutorUsageLogger.js';
@@ -50,13 +50,14 @@ const buildPrompt = (questionText, correctOption, userOption) => {
 
 // ── Low-level HTTP: one key per call ─────────────────────────────────────────
 
-const groqRequest = async (prompt, apiKey) => {
+const groqRequest = async (prompt, apiKey, modelId) => {
+    const mid = modelId || 'llama-3.1-8b-instant';
     console.log('  📡 [Groq] Sending request to api.groq.com...');
     const t0 = Date.now();
     const { data } = await axios.post(
         'https://api.groq.com/openai/v1/chat/completions',
         {
-            model: 'llama-3.1-8b-instant',
+            model: mid,
             messages: [{ role: 'user', content: prompt }],
             max_tokens: 350,
             temperature: 0.65,
@@ -90,11 +91,12 @@ const groqRequest = async (prompt, apiKey) => {
     };
 };
 
-const geminiRequest = async (prompt, apiKey) => {
+const geminiRequest = async (prompt, apiKey, modelId) => {
+    const mid = modelId || geminiDefaultModel;
     console.log('  📡 [Gemini] Sending request to generativelanguage.googleapis.com...');
     const t0 = Date.now();
     const { data } = await axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mid)}:generateContent?key=${apiKey}`,
         {
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
@@ -128,13 +130,14 @@ const geminiRequest = async (prompt, apiKey) => {
     };
 };
 
-const openRouterRequest = async (prompt, apiKey) => {
+const openRouterRequest = async (prompt, apiKey, modelId) => {
+    const mid = modelId || openRouterDefaultModel;
     console.log('  📡 [OpenRouter] Sending request to openrouter.ai...');
     const t0 = Date.now();
     const { data } = await axios.post(
         'https://openrouter.ai/api/v1/chat/completions',
         {
-            model: process.env.OPENROUTER_TUTOR_MODEL || openRouterDefaultModel,
+            model: mid,
             messages: [{ role: 'user', content: prompt }],
             max_tokens: 350,
         },
@@ -169,13 +172,14 @@ const openRouterRequest = async (prompt, apiKey) => {
     };
 };
 
-const sambaNovaRequest = async (prompt, apiKey) => {
+const sambaNovaRequest = async (prompt, apiKey, modelId) => {
+    const mid = modelId || sambaNovaDefaultModel;
     console.log('  📡 [SambaNova] Sending request to api.sambanova.ai...');
     const t0 = Date.now();
     const { data } = await axios.post(
         'https://api.sambanova.ai/v1/chat/completions',
         {
-            model: process.env.SAMBANOVA_TUTOR_MODEL || sambaNovaDefaultModel,
+            model: mid,
             messages: [{ role: 'user', content: prompt }],
             max_tokens: 350,
             temperature: 0.65,
@@ -209,28 +213,6 @@ const sambaNovaRequest = async (prompt, apiKey) => {
     };
 };
 
-// ── Per-provider: rotate keys inside tier ────────────────────────────────────
-
-const runGroq = (prompt) =>
-    tryKeys(collectEnvKeys(ENV_GROQ), (key) => groqRequest(prompt, key));
-
-const runGemini = (prompt) =>
-    tryKeys(collectEnvKeys(ENV_GEMINI), (key) => geminiRequest(prompt, key));
-
-const runOpenRouter = (prompt) =>
-    tryKeys(collectEnvKeys(ENV_OPENROUTER), (key) => openRouterRequest(prompt, key));
-
-const runSambaNova = (prompt) =>
-    tryKeys(collectEnvKeys(ENV_SAMBANOVA), (key) => sambaNovaRequest(prompt, key));
-
-/** @type {Record<string, (prompt: string) => Promise<{ text: string, usage: object|null, latencyMs: number }>>} */
-const PROVIDER_RUNNERS = {
-    groq: runGroq,
-    gemini: runGemini,
-    openrouter: runOpenRouter,
-    sambanova: runSambaNova,
-};
-
 /** Env root per normalized provider id (for collectEnvKeys). */
 const PROVIDER_ENV_ROOT = {
     groq: ENV_GROQ,
@@ -239,10 +221,57 @@ const PROVIDER_ENV_ROOT = {
     sambanova: ENV_SAMBANOVA,
 };
 
+/**
+ * @param {string} normId normalized provider key (groq, gemini, …)
+ * @param {string} prompt
+ * @param {string} [tutorModelOverride] Mongo per-row override; empty → env/code default
+ * @returns {Promise<{ text: string, usage: object|null, latencyMs: number, keySlot: number, model: string }>}
+ */
+function runTutorProvider(normId, prompt, tutorModelOverride) {
+    const modelId =
+        (tutorModelOverride || '').trim() || defaultTutorModelForProviderKey(normId);
+    switch (normId) {
+        case 'groq':
+            return tryKeys(collectEnvKeys(ENV_GROQ), (key, i) =>
+                groqRequest(prompt, key, modelId).then((r) => ({
+                    ...r,
+                    keySlot: i + 1,
+                    model: modelId,
+                }))
+            );
+        case 'gemini':
+            return tryKeys(collectEnvKeys(ENV_GEMINI), (key, i) =>
+                geminiRequest(prompt, key, modelId).then((r) => ({
+                    ...r,
+                    keySlot: i + 1,
+                    model: modelId,
+                }))
+            );
+        case 'openrouter':
+            return tryKeys(collectEnvKeys(ENV_OPENROUTER), (key, i) =>
+                openRouterRequest(prompt, key, modelId).then((r) => ({
+                    ...r,
+                    keySlot: i + 1,
+                    model: modelId,
+                }))
+            );
+        case 'sambanova':
+            return tryKeys(collectEnvKeys(ENV_SAMBANOVA), (key, i) =>
+                sambaNovaRequest(prompt, key, modelId).then((r) => ({
+                    ...r,
+                    keySlot: i + 1,
+                    model: modelId,
+                }))
+            );
+        default:
+            return Promise.reject(new Error(`Unknown tutor provider: ${normId}`));
+    }
+}
+
 function resolveProviderSlot(providerName) {
     const id = normalizeProviderKey(providerName);
     return {
-        runner: PROVIDER_RUNNERS[id] ?? null,
+        normId: id,
         envRoot: PROVIDER_ENV_ROOT[id] ?? null,
     };
 }
@@ -278,10 +307,10 @@ export const getAIExplanation = async ({ questionText, correctOption, userOption
 
     for (let i = 0; i < providers.length; i += 1) {
         const row = providers[i];
-        const { providerName, _id } = row;
-        const { runner, envRoot } = resolveProviderSlot(providerName);
+        const { providerName, _id, tutorModel } = row;
+        const { normId, envRoot } = resolveProviderSlot(providerName);
 
-        if (!runner || !envRoot) {
+        if (!envRoot) {
             console.warn(`⏭️  [Gateway ${i + 1}/${providers.length}] Unknown provider "${providerName}" — skipped.`);
             continue;
         }
@@ -295,7 +324,7 @@ export const getAIExplanation = async ({ questionText, correctOption, userOption
 
         try {
             console.log(`🔷 [Gateway ${i + 1}/${providers.length}] ${providerName} (${keys.length} key(s))...`);
-            const result = await runner(prompt);
+            const result = await runTutorProvider(normId, prompt, tutorModel);
             const explanationText = result.text;
             logAiTutorUsageSafe({
                 provider: providerName,
@@ -304,6 +333,8 @@ export const getAIExplanation = async ({ questionText, correctOption, userOption
                 latencyMs: result.latencyMs,
                 promptLen: prompt.length,
                 completionLen: explanationText.length,
+                keySlot: result.keySlot,
+                model: result.model,
             });
             console.log(`🏆 [Gateway] Success: ${providerName}\n`);
             return { explanationText, generatedBy: providerName };
