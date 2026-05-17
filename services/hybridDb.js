@@ -23,6 +23,34 @@ import PracticeProgress from "../models/StudentProgress.js";
  */
 
 // --- ⚙️ HIGH PERFORMANCE CONFIGURATION ---
+
+/**
+ * Resolve KMS_SECRET_KEY to exactly 32 bytes for AES-256-GCM.
+ * Accepts: 32 ASCII chars, 64 hex chars (32 bytes), or base64 decoding to 32 bytes.
+ */
+function resolveKmsKeyBytes() {
+    const raw = process.env.KMS_SECRET_KEY?.trim();
+    if (!raw) return null;
+
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+        return Buffer.from(raw, "hex");
+    }
+
+    if (raw.length === 32) {
+        const buf = Buffer.from(raw, "utf8");
+        if (buf.length === 32) return buf;
+    }
+
+    try {
+        const b64 = Buffer.from(raw, "base64");
+        if (b64.length === 32) return b64;
+    } catch {
+        /* ignore */
+    }
+
+    return null;
+}
+
 const loadConfig = () => {
     // Safety-net load: if PM2's env_file (or import 'dotenv/config') missed any
     // variables (e.g. wrong CWD at startup), this catches them.
@@ -30,6 +58,7 @@ const loadConfig = () => {
     const prodEnv = "/var/www/aipc/.env";
     const selfDir = path.dirname(fileURLToPath(import.meta.url));
     const projectEnv = path.resolve(selfDir, "../.env");
+    const projectEnvProd = path.resolve(selfDir, "../.env.production");
     const devEnv = path.join(process.cwd(), ".env");
     const envPath = fs.existsSync(prodEnv)
         ? prodEnv
@@ -37,11 +66,19 @@ const loadConfig = () => {
         ? projectEnv
         : devEnv;
     dotenv.config({ path: envPath, override: false });
+    // Fill gaps from .env.production (KMS and other secrets often live here only)
+    if (fs.existsSync(projectEnvProd)) {
+        dotenv.config({ path: projectEnvProd, override: false });
+    }
 
-    const key = process.env.KMS_SECRET_KEY;
-    if (!key || key.length !== 32) {
-        console.warn("⚠️ KMS_KEY missing/invalid. Using DEV key (NOT SAFE FOR PRODUCTION).");
-        process.env.KMS_SECRET_KEY = "12345678901234567890123456789012";
+    let kmsKeyBuf = resolveKmsKeyBytes();
+    if (!kmsKeyBuf) {
+        console.warn(
+            "⚠️ KMS_SECRET_KEY missing/invalid (need 32 UTF-8 chars, 64 hex, or base64→32 bytes). Using DEV key (NOT SAFE FOR PRODUCTION)."
+        );
+        const devFallback = "12345678901234567890123456789012";
+        process.env.KMS_SECRET_KEY = devFallback;
+        kmsKeyBuf = Buffer.from(devFallback, "utf8");
     }
 
     return {
@@ -51,7 +88,7 @@ const loadConfig = () => {
             password: process.env.ORACLE_PASSWORD,
             connectString: process.env.ORACLE_CONN
         },
-        KMS_KEY: process.env.KMS_SECRET_KEY,
+        KMS_KEY: kmsKeyBuf,
         KMS_VERSION: "v1",
         
         // 🚀 SPEED TUNING FOR 50K USERS — 1GB VPS Balanced

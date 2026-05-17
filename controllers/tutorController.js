@@ -5,7 +5,8 @@
  * Author     : Nasim Bhay
  * Endpoint   : POST /api/v1/tutor/explain
  * Strategy   : MongoDB cache check → AI Cascade (if miss) → Save & Return
- * Cost Model : Cache hits = free. Fresh AI generation = 1 Silver Coin (deducted only on success).
+ * Cost Model : Cache hits = free. Daily free quota (see tutorExplainRateLimit) = no coin charge.
+ *   After quota: 1 Silver, or 0.2 Gold if Silver is insufficient (deducted only on successful generation).
  * ========================================================================================================
  */
 
@@ -13,6 +14,11 @@ import Explanation from '../models/Explanation.js';
 import User from '../models/User.js';
 import SupportTicket from '../models/SupportTicket.js';
 import { sendWhatsAppAdminAlert } from '../services/whatsappAlert.js';
+import {
+    initialSupportTicketPayload,
+    SUPPORT_CUSTOMER_VISIBLE_EMAIL,
+    SUPPORT_TICKET_SLA_DAYS,
+} from '../utils/supportTicketConstants.js';
 import AiProviderConfig from '../models/AiProviderConfig.js';
 import { getAIExplanation } from '../services/AITutorManager.js';
 import {
@@ -24,7 +30,9 @@ import {
 import { getRedisClient, REDIS_CONFIG } from '../config/redis.js';
 import {
     JinnEconomyError,
-    reserveFlatSilverCharge,
+    reserveTutorExplainPaidCharge,
+    TUTOR_EXPLAIN_GOLD_FALLBACK,
+    TUTOR_EXPLAIN_SILVER_COST,
 } from '../services/jinnEconomyService.js';
 
 /** L2 cache key for tutor explanations (must match report-explanation DEL). */
@@ -115,17 +123,22 @@ export const explainQuestion = async (req, res) => {
         const usingFreeSlot = freeSlot.free;
 
         if (!usingFreeSlot) {
-            // Free quota exhausted — require silver balance
-            const payerPreview = await User.findById(payerId).select('silverBalance').lean();
+            const payerPreview = await User.findById(payerId)
+                .select('silverBalance goldBalance')
+                .lean();
             const silverPreview = Number(payerPreview?.silverBalance ?? 0);
-            if (silverPreview < 1) {
-                console.warn(`⚠️  [AITutor] 402 — insufficient silver for user ${payerId}`);
+            const goldPreview = Number(payerPreview?.goldBalance ?? 0);
+            const canPay =
+                silverPreview >= TUTOR_EXPLAIN_SILVER_COST ||
+                goldPreview + Number.EPSILON >= TUTOR_EXPLAIN_GOLD_FALLBACK;
+            if (!canPay) {
+                console.warn(`⚠️  [AITutor] 402 — insufficient silver/gold for user ${payerId}`);
                 return res.status(402).json({
                     success:             false,
                     errorType:           'INSUFFICIENT_SILVER',
                     freeExplainRemaining: 0,
                     message:
-                        'Insufficient Silver Coins! 🪙 Kindly convert Gold to Silver to get AI Explanations.',
+                        'You need at least 1 Silver or 0.2 Gold for an AI explanation. Watch a reward ad to earn Silver, or try again tomorrow.',
                 });
             }
         } else {
@@ -159,30 +172,28 @@ export const explainQuestion = async (req, res) => {
             throw aiErr;
         }
 
-        let newSilverBalance = null;
+        let paidCharge = null;
         if (!usingFreeSlot) {
-            // Free quota exhausted — deduct 1 silver atomically
-            let chargeResult;
             try {
-                chargeResult = await reserveFlatSilverCharge(
+                paidCharge = await reserveTutorExplainPaidCharge(
                     String(payerId),
                     'tutor_explain',
-                    1,
                     'AI tutor explanation'
                 );
             } catch (chargeErr) {
                 if (chargeErr instanceof JinnEconomyError) {
-                    console.warn(`⚠️  [AITutor] 400 — atomic silver deduct failed for user ${payerId}`);
-                    return res.status(chargeErr.statusCode || 400).json({
+                    await releaseTutorAiSlot(String(payerId));
+                    console.warn(`⚠️  [AITutor] wallet charge failed for user ${payerId}`);
+                    return res.status(chargeErr.statusCode || 402).json({
                         success:             false,
-                        message:             chargeErr.message || 'Insufficient Silver',
-                        errorType:           chargeErr.code   || 'INSUFFICIENT_SILVER',
+                        message:             chargeErr.message || 'Insufficient coins',
+                        errorType:           'INSUFFICIENT_SILVER',
                         freeExplainRemaining: 0,
                     });
                 }
+                await releaseTutorAiSlot(String(payerId));
                 throw chargeErr;
             }
-            newSilverBalance = chargeResult?.wallet?.silver ?? 0;
         }
 
         // ── Step 3: Persist to MongoDB for future zero-cost lookups ───────
@@ -204,7 +215,9 @@ export const explainQuestion = async (req, res) => {
         const totalMs = Date.now() - reqStart;
         const chargeInfo = usingFreeSlot
             ? `free (${freeSlot.remaining} left today)`
-            : `silver→${newSilverBalance}`;
+            : paidCharge
+              ? `${paidCharge.chargeType}→${paidCharge.chargeType === 'gold' ? paidCharge.wallet.gold : paidCharge.wallet.silver}`
+              : 'n/a';
         console.log(`🎉 [AITutor] Done ✦ total: ${totalMs}ms ✦ generatedBy: ${generatedBy} ✦ text: ${explanationText.length}c ✦ ${chargeInfo}`);
         console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
 
@@ -215,7 +228,12 @@ export const explainQuestion = async (req, res) => {
             cached:              false,
             freeExplainRemaining: freeSlot.remaining,
         };
-        if (newSilverBalance !== null) responseBody.newSilverBalance = newSilverBalance;
+        if (paidCharge?.chargeType === 'silver' && paidCharge.wallet) {
+            responseBody.newSilverBalance = paidCharge.wallet.silver;
+        }
+        if (paidCharge?.chargeType === 'gold' && paidCharge.wallet) {
+            responseBody.newGoldBalance = paidCharge.wallet.gold;
+        }
 
         return res.status(201).json(responseBody);
 
@@ -350,12 +368,13 @@ export const raiseSupportTicket = async (req, res) => {
             });
         }
 
-        await SupportTicket.create({
-            userId: uid,
-            userMessage: combined.slice(0, 8000),
-            status: 'Open',
-            source: 'ai_tutor',
-        });
+        await SupportTicket.create(
+            initialSupportTicketPayload({
+                userId: uid,
+                userMessage: combined.slice(0, 8000),
+                source: 'ai_tutor',
+            })
+        );
 
         const u = await User.findById(uid).select('name phone').lean();
         sendWhatsAppAdminAlert(
@@ -365,7 +384,8 @@ export const raiseSupportTicket = async (req, res) => {
 
         return res.status(201).json({
             success: true,
-            message: 'Support ticket created. Our team will review your issue.',
+            message:
+                `Support ticket created. Our team will review your issue — we aim to resolve within ${SUPPORT_TICKET_SLA_DAYS} days. You can email ${SUPPORT_CUSTOMER_VISIBLE_EMAIL} anytime.`,
         });
     } catch (err) {
         console.error('[AITutor] raise-support-ticket failed:', err?.message || err);

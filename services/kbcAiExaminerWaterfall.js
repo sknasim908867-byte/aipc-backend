@@ -3,7 +3,7 @@
  * tuned for long JSON MCQ arrays.
  */
 import axios from 'axios';
-import { openRouterDefaultModel, sambaNovaDefaultModel } from '../config/aiConfig.js';
+import { openRouterDefaultModel, sambaNovaDefaultModel, geminiDefaultModel } from '../config/aiConfig.js';
 import AiProviderConfig from '../models/AiProviderConfig.js';
 import { collectEnvKeys, tryKeys, ALL_KEYS_EXHAUSTED } from './ApiKeyRotator.js';
 import { normalizeProviderKey, sortAiProvidersByDbOrder } from './aiProviderCascadeSort.js';
@@ -13,17 +13,80 @@ const ENV_GEMINI = 'GEMINI_KEY';
 const ENV_OPENROUTER = 'OPENROUTER_KEY';
 const ENV_SAMBANOVA = 'SAMBANOVA_KEY';
 
-const KBC_SYSTEM_PROMPT = `Act as a strict, expert examiner for the year 2026. Generate highly relevant, 100% exam-oriented MCQs. No repeats. Output strictly in our KBC JSON format: a JSON array only, no markdown, like [{"question":"...","options":["A","B","C","D"],"correctAnswer":0}] where correctAnswer is 0-3.`;
+const EXAM_SIGNATURES = [
+    { label: 'SSC (CGL/CHSL/GD/MTS/JE)', keys: ['SSC', 'CGL', 'CHSL', 'MTS', 'GD', 'JE', 'SSC JE', 'DELHI POLICE'] },
+    { label: 'Railway (RRB NTPC/Group D/ALP/JE)', keys: ['RRB', 'RAILWAY', 'NTPC', 'GROUP D', 'ALP', 'JE'] },
+    { label: 'UPSC / State PSC (CSE pattern)', keys: ['UPSC', 'CIVIL SERVICE', 'PSC', 'STATE PSC', 'PRELIMS', 'MAINS', 'CSAT'] },
+    { label: 'NEET / medical entrance', keys: ['NEET', 'NMC', 'AIIMS', 'MBBS', 'NURSING ENTRANCE'] },
+];
+
+function normalizeFocusBlob(syllabusText = '', bankTitle = '') {
+    return `${String(syllabusText || '')}\n${String(bankTitle || '')}`.toUpperCase();
+}
+
+/**
+ * Derives exam-flavour lines from syllabus + bank title so prompts stay specific (not generic GK).
+ * @param {{ syllabusText?: string, bankTitle?: string }} ctx
+ */
+export function inferKbcExamFocusLines(ctx = {}) {
+    const blob = normalizeFocusBlob(ctx.syllabusText, ctx.bankTitle);
+    const matched = [];
+    for (const row of EXAM_SIGNATURES) {
+        if (row.keys.some((k) => blob.includes(String(k).toUpperCase()))) matched.push(row.label);
+    }
+    if (!matched.length) {
+        return [
+            'Indian competitive exams (SSC / Railway / UPSC-style aptitude & GK / NEET-style STEM) as implied by the syllabus below.',
+            'If the syllabus is vague, still anchor stems to formal exam grammar (statements, assertions, odd-one-out, numerical traps) — never café-quiz trivia.',
+        ];
+    }
+    return matched.map((label) => `Prioritize ${label} — vocabulary, traps, and difficulty must match real shifts.`);
+}
+
+/**
+ * Full system prompt for KBC / Quiz Ladder AI generation (PYQ-flavoured, exam-specific).
+ * @param {{ syllabusText?: string, bankTitle?: string }} ctx
+ */
+export function buildKbcSystemPrompt(ctx = {}) {
+    const focusLines = inferKbcExamFocusLines(ctx);
+    const focusBlock = focusLines.map((l) => `- ${l}`).join('\n');
+
+    return `You are a senior Indian competitive examination setter and item writer with deep familiarity with SSC (CGL/CHSL/etc.), UPSC CSE (Prelims + CSAT tone), Railway (RRB NTPC / Group D / ALP), and NEET (Physics/Chemistry/Biology).
+
+Mission: produce ORIGINAL practice MCQs that feel indistinguishable from tough Previous Year Question (PYQ) papers — multi-step reasoning, close distractors, syllabus-bound stems, and NO fluffy general-knowledge riddles.
+
+Exam focus (derived from the user's syllabus / bank — obey strictly):
+${focusBlock}
+
+Style rules:
+- Difficulty: real exam "medium–hard" mix; avoid giveaways and pattern-of-three gimmicks.
+- Each stem must test one clear concept or integrated trap (numerical, factual, or comprehension) appropriate to the exams above.
+- Options: exactly four strings in order A–D; exactly one correct; distractors must be plausible for someone who almost knows the topic.
+- Mirror PYQ voice: crisp assertions, exam-like qualifiers ("Consider...", "Which of the following..."), and ZERO storytelling filler.
+
+Trust / authenticity (mandatory):
+- For EVERY question include field "explanation" (string, 1–3 sentences). In that explanation you MUST naturally cite at least one calendar year (1995–2025) as a PYQ-style anchor, e.g. "Similar reasoning tested in SSC CGL Tier-I PYQs around 2019 & 2023 shifts" or "NEET-style application akin to 2022–2024 papers". Years must sound plausible for the exam family — do not invent fake notification names or fake papers.
+- Optionally add "hint" (string, one short sentence, NO direct answer leak) when helpful.
+
+Avoid:
+- Generic GK unrelated to the syllabus blob the user will supply.
+- Repeated stems or template phrases across items in the same batch.
+- Markdown, code fences, commentary outside JSON.
+
+Output contract — respond with ONLY a JSON array (no wrapping object), each element shaped exactly like:
+{"question":"...","options":["A text","B text","C text","D text"],"correctAnswer":0,"explanation":"... PYQ anchor with specific years ...","hint":"optional"}
+where correctAnswer is 0–3 indexing into options.`;
+}
 
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 
-const groqReq = async (userContent, apiKey, maxTokens) => {
+const groqReq = async (systemPrompt, userContent, apiKey, maxTokens) => {
     const { data } = await axios.post(
         'https://api.groq.com/openai/v1/chat/completions',
         {
             model: GROQ_MODEL,
             messages: [
-                { role: 'system', content: KBC_SYSTEM_PROMPT },
+                { role: 'system', content: systemPrompt },
                 { role: 'user', content: userContent },
             ],
             max_tokens: maxTokens,
@@ -39,11 +102,11 @@ const groqReq = async (userContent, apiKey, maxTokens) => {
     return text;
 };
 
-const geminiReq = async (userContent, apiKey, maxTokens) => {
+const geminiReq = async (systemPrompt, userContent, apiKey, maxTokens) => {
     const { data } = await axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${geminiDefaultModel}:generateContent?key=${apiKey}`,
         {
-            contents: [{ parts: [{ text: `${KBC_SYSTEM_PROMPT}\n\n${userContent}` }] }],
+            contents: [{ parts: [{ text: `${systemPrompt}\n\n${userContent}` }] }],
             generationConfig: { maxOutputTokens: maxTokens, temperature: 0.45 },
         },
         { headers: { 'Content-Type': 'application/json' }, timeout: 60000 }
@@ -53,13 +116,13 @@ const geminiReq = async (userContent, apiKey, maxTokens) => {
     return text;
 };
 
-const openRouterReq = async (userContent, apiKey, maxTokens) => {
+const openRouterReq = async (systemPrompt, userContent, apiKey, maxTokens) => {
     const { data } = await axios.post(
         'https://openrouter.ai/api/v1/chat/completions',
         {
             model: process.env.KBC_OPENROUTER_MODEL || openRouterDefaultModel,
             messages: [
-                { role: 'system', content: KBC_SYSTEM_PROMPT },
+                { role: 'system', content: systemPrompt },
                 { role: 'user', content: userContent },
             ],
             max_tokens: maxTokens,
@@ -80,13 +143,13 @@ const openRouterReq = async (userContent, apiKey, maxTokens) => {
     return text;
 };
 
-const sambaNovaReq = async (userContent, apiKey, maxTokens) => {
+const sambaNovaReq = async (systemPrompt, userContent, apiKey, maxTokens) => {
     const { data } = await axios.post(
         'https://api.sambanova.ai/v1/chat/completions',
         {
             model: process.env.KBC_SAMBANOVA_MODEL || sambaNovaDefaultModel,
             messages: [
-                { role: 'system', content: KBC_SYSTEM_PROMPT },
+                { role: 'system', content: systemPrompt },
                 { role: 'user', content: userContent },
             ],
             max_tokens: maxTokens,
@@ -103,10 +166,10 @@ const sambaNovaReq = async (userContent, apiKey, maxTokens) => {
 };
 
 const PROVIDER_RUNNERS = {
-    groq: (uc, k, m) => groqReq(uc, k, m),
-    gemini: (uc, k, m) => geminiReq(uc, k, m),
-    openrouter: (uc, k, m) => openRouterReq(uc, k, m),
-    sambanova: (uc, k, m) => sambaNovaReq(uc, k, m),
+    groq: (sp, uc, k, m) => groqReq(sp, uc, k, m),
+    gemini: (sp, uc, k, m) => geminiReq(sp, uc, k, m),
+    openrouter: (sp, uc, k, m) => openRouterReq(sp, uc, k, m),
+    sambanova: (sp, uc, k, m) => sambaNovaReq(sp, uc, k, m),
 };
 
 const PROVIDER_ENV_ROOT = {
@@ -154,9 +217,11 @@ export function parseKbcJsonArray(rawText) {
  * @returns {Promise<string>} raw model text (caller parses)
  */
 export async function runKbcAiExaminerWaterfall({ syllabusText, count, bankTitle = '' }) {
+    const ctx = { syllabusText, bankTitle };
+    const systemPrompt = buildKbcSystemPrompt(ctx);
     const userContent = `Syllabus / focus:\n${String(syllabusText || '').trim()}\n\nGenerate EXACTLY ${count} MCQs.${bankTitle ? `\nQuestion bank context title: ${bankTitle}.` : ''}\nReturn ONLY the JSON array.`;
 
-    const maxTokens = Math.min(8192, 800 + count * 220);
+    const maxTokens = Math.min(8192, 800 + count * 280);
 
     const providersRaw = await AiProviderConfig.find({ isActive: true }).sort({ order: 1 }).lean();
     const providers = sortAiProvidersByDbOrder(providersRaw);
@@ -174,7 +239,7 @@ export async function runKbcAiExaminerWaterfall({ syllabusText, count, bankTitle
         if (!keys.length) continue;
 
         try {
-            const text = await tryKeys(keys, (key) => runner(userContent, key, maxTokens));
+            const text = await tryKeys(keys, (key) => runner(systemPrompt, userContent, key, maxTokens));
             if (text && String(text).includes('[')) return String(text);
         } catch (err) {
             if (err.code === ALL_KEYS_EXHAUSTED) {

@@ -9,13 +9,54 @@
 
 import geoip from 'geoip-lite';
 
+/** Allowed keys from mobile/web clients before merge with IP + User-Agent. */
+const FINGERPRINT_CLIENT_KEYS = [
+    'deviceType', 'os', 'osVersion', 'browser', 'browserVersion',
+    'screenResolution', 'model', 'brand', 'appVersion',
+    'networkType', 'effectiveType', 'isp', 'carrier',
+    'gpsLat', 'gpsLng', 'city', 'country',
+];
+
+function sanitizeFingerprintPayload(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const key of FINGERPRINT_CLIENT_KEYS) {
+        if (raw[key] === undefined || raw[key] === null) continue;
+        if (key === 'deviceType') {
+            const v = String(raw[key]).trim().toLowerCase();
+            if (['mobile', 'tablet', 'desktop', 'tv', 'unknown'].includes(v)) out[key] = v;
+            continue;
+        }
+        if (key === 'gpsLat' || key === 'gpsLng') {
+            const n = Number(raw[key]);
+            if (Number.isFinite(n)) out[key] = n;
+            continue;
+        }
+        if (typeof raw[key] === 'string') {
+            const t = raw[key].trim();
+            if (!t) continue;
+            const max =
+                key === 'model' ? 100
+                : key === 'brand' ? 60
+                : key === 'country' ? 60
+                : key === 'screenResolution' ? 20
+                : 80;
+            out[key] = t.slice(0, max);
+            continue;
+        }
+        out[key] = raw[key];
+    }
+    return out;
+}
+
 // ─── UA Pattern Matchers ─────────────────────────────────────────────────────
 
 const UA_PATTERNS = {
     // Device Type
     tv: /SmartTV|SMART-TV|HbbTV|NetCast|DLNA|GoogleTV|AppleTV|boxee|Kylo|Roku|DTV|AndroidTV|AFTB|AFTT|AFTS|Fire TV/i,
     tablet: /iPad|Android(?!.*Mobile)|Tablet|PlayBook|Silk/i,
-    mobile: /Mobile|iPhone|iPod|BlackBerry|IEMobile|Opera Mini|Android.*Mobile|webOS/i,
+    /** RN / native stacks often omit "Mobile" in UA; okhttp / WebView markers are common on Android. */
+    mobile: /Mobile|iPhone|iPod|BlackBerry|IEMobile|Opera Mini|Android.*Mobile|webOS|; wv\)|okhttp|ReactNative/i,
 
     // Operating System
     android: /Android\s([\d.]+)/i,
@@ -44,9 +85,10 @@ export function parseUserAgent(ua = '') {
     if (!ua) return { deviceType: 'unknown', os: '', osVersion: '', browser: '', browserVersion: '', model: '' };
 
     let deviceType = 'desktop';
-    if (UA_PATTERNS.tv.test(ua))      deviceType = 'tv';
-    else if (UA_PATTERNS.tablet.test(ua)) deviceType = 'tablet';
+    if (UA_PATTERNS.tv.test(ua)) deviceType = 'tv';
+    // Phones without "Mobile" in UA can match tablet regex — classify phones/webviews before tablet.
     else if (UA_PATTERNS.mobile.test(ua)) deviceType = 'mobile';
+    else if (UA_PATTERNS.tablet.test(ua)) deviceType = 'tablet';
 
     let os = '', osVersion = '';
     const androidMatch = ua.match(UA_PATTERNS.android);
@@ -82,6 +124,11 @@ export function parseUserAgent(ua = '') {
     if (os === 'Android') {
         const modelMatch = ua.match(UA_PATTERNS.androidModel);
         if (modelMatch) model = modelMatch[1].trim().substring(0, 80);
+    }
+
+    const uaLooksNativeHttp = /okhttp|ReactNative/i.test(ua);
+    if (deviceType === 'desktop' && uaLooksNativeHttp) {
+        deviceType = 'mobile';
     }
 
     return {
@@ -126,32 +173,73 @@ export function resolveGeo(ip) {
  * @param {object} clientData — Body field `deviceInfo` sent by frontend
  */
 export function buildDeviceFingerprint(req, clientData = {}) {
-    const ua      = req.headers['user-agent'] || '';
-    const ip      = req.headers['x-forwarded-for']?.split(',')[0]?.trim()
-                 || req.headers['x-real-ip']
-                 || req.socket?.remoteAddress
-                 || '';
+    const ua = req.headers['user-agent'] || '';
+    const ip =
+        req.headers['x-forwarded-for']?.split(',')[0]?.trim()
+        || req.headers['x-real-ip']
+        || req.socket?.remoteAddress
+        || '';
 
-    const parsed  = parseUserAgent(ua);
-    const geo     = resolveGeo(ip);
+    /** Sent only by AIPC Expo/React Native client — never by the web SPA (prevents misclassification). */
+    const hdrPlatform = String(req.headers['x-aipc-platform'] || req.headers['x-aipc-client'] || '')
+        .trim()
+        .toLowerCase();
+    const nativeSurface = ['expo', 'react-native', 'native'].includes(hdrPlatform);
+
+    const safeClient = sanitizeFingerprintPayload(clientData);
+    const parsed = parseUserAgent(ua);
+    const geo = resolveGeo(ip);
+
+    const headerAppVer = String(req.headers['x-app-version'] || '').trim().slice(0, 20);
+    const resolvedAppVersion = String(safeClient.appVersion || headerAppVer || '').trim().slice(0, 20);
+
+    const trustClientHardware =
+        nativeSurface
+        || !!(safeClient.model || safeClient.brand || safeClient.os || safeClient.screenResolution || safeClient.networkType);
+
+    let deviceType = safeClient.deviceType || parsed.deviceType;
+
+    if (nativeSurface && (deviceType === 'desktop' || deviceType === 'unknown')) {
+        if (safeClient.deviceType && safeClient.deviceType !== 'unknown') {
+            deviceType = safeClient.deviceType;
+        } else {
+            deviceType = 'mobile';
+        }
+    }
+
+    const os = trustClientHardware ? (safeClient.os || parsed.os || '') : (parsed.os || safeClient.os || '');
+    const osVersion = trustClientHardware
+        ? (safeClient.osVersion || parsed.osVersion || '')
+        : (parsed.osVersion || safeClient.osVersion || '');
+
+    let mergedBrowser = trustClientHardware
+        ? (String(safeClient.browser || '').trim() || parsed.browser || '')
+        : (parsed.browser || String(safeClient.browser || '').trim());
+    if (!mergedBrowser && nativeSurface) mergedBrowser = 'Native app';
+
+    const model = trustClientHardware ? (safeClient.model || parsed.model || '') : (parsed.model || safeClient.model || '');
+
+    const browserVersion = trustClientHardware
+        ? (String(safeClient.browserVersion || '').trim() || parsed.browserVersion || '')
+        : (parsed.browserVersion || String(safeClient.browserVersion || '').trim());
 
     return {
-        deviceType:       clientData.deviceType      || parsed.deviceType,
-        os:               parsed.os                  || clientData.os || '',
-        osVersion:        parsed.osVersion           || clientData.osVersion || '',
-        browser:          parsed.browser             || '',
-        browserVersion:   parsed.browserVersion      || '',
-        screenResolution: clientData.screenResolution || '',
-        model:            parsed.model               || clientData.model || '',
-        brand:            clientData.brand           || '',
-        appVersion:       clientData.appVersion      || (req.headers['x-app-version'] || ''),
-        lastIp:           ip.substring(0, 45),
-        isp:              clientData.isp             || clientData.carrier || geo.isp || '',
-        networkType:      clientData.networkType     || clientData.effectiveType || '',
-        gpsLat:           typeof clientData.gpsLat === 'number' ? clientData.gpsLat : null,
-        gpsLng:           typeof clientData.gpsLng === 'number' ? clientData.gpsLng : null,
-        city:             geo.city                   || clientData.city || '',
-        country:          geo.country               || clientData.country || 'IN',
-        updatedAt:        new Date(),
+        deviceType,
+        os: os.substring(0, 50),
+        osVersion: osVersion.substring(0, 30),
+        browser: String(mergedBrowser || '').substring(0, 50),
+        browserVersion: browserVersion.substring(0, 20),
+        screenResolution: safeClient.screenResolution || '',
+        model: model.substring(0, 100),
+        brand: safeClient.brand || '',
+        appVersion: resolvedAppVersion,
+        lastIp: ip.substring(0, 45),
+        isp: safeClient.isp || safeClient.carrier || geo.isp || '',
+        networkType: safeClient.networkType || safeClient.effectiveType || '',
+        gpsLat: typeof safeClient.gpsLat === 'number' ? safeClient.gpsLat : null,
+        gpsLng: typeof safeClient.gpsLng === 'number' ? safeClient.gpsLng : null,
+        city: geo.city || safeClient.city || '',
+        country: geo.country || safeClient.country || 'IN',
+        updatedAt: new Date(),
     };
 }

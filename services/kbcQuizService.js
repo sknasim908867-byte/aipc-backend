@@ -214,8 +214,15 @@ function parsedRowsToQuestions(parsedRows, seen, startIdx) {
         const row = parsedRows[i];
         const opts = Array.isArray(row.options) ? row.options.map((x) => String(x || '').trim()).filter(Boolean) : [];
         if (opts.length < 4) continue;
+        let stem = String(row.question || row.text || '').trim();
+        const note = String(row.explanation || row.pyqNote || '').trim();
+        const hint = String(row.hint || '').trim();
+        const metaParts = [];
+        if (hint) metaParts.push(`💡 Hint: ${hint.length > 200 ? `${hint.slice(0, 197)}...` : hint}`);
+        if (note) metaParts.push(`📚 ${note.length > 400 ? `${note.slice(0, 397)}...` : note}`);
+        if (metaParts.length) stem = `${stem}\n\n${metaParts.join('\n')}`;
         const q = {
-            text: String(row.question || row.text || '').trim(),
+            text: stem,
             options: opts.slice(0, 4).map((t) => ({ text: t, isCorrect: false })),
             difficulty: 'Moderate',
         };

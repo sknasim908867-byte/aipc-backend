@@ -11,13 +11,14 @@ import { collectEnvKeys } from "./ApiKeyRotator.js";
 import { isGuideWaterfallConfigured, runGuideWaterfall } from "./aipcGuideWaterfall.js";
 import { isSupportChatConfigured, runSupportChatWaterfall } from "./supportChatWaterfall.js";
 import { getAppSettingsLeanCached } from "./appSettingsCache.js";
+import { geminiDefaultModel } from "../config/aiConfig.js";
 
 function primaryGeminiKey() {
     return collectEnvKeys("GEMINI_KEY")[0] || process.env.GEMINI_API_KEY || "";
 }
 
 const GEMINI_API_KEY = primaryGeminiKey();
-const GEMINI_MODEL = process.env.GEMINI_GUIDE_MODEL || "gemini-2.5-flash";
+const GEMINI_MODEL = process.env.GEMINI_GUIDE_MODEL || geminiDefaultModel;
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
 const CACHE_PREFIX = "guide_cache:";

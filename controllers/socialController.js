@@ -503,7 +503,8 @@ export const getFriendSuggestions = async (req, res) => {
             const examMatches = await User.find({
                 _id: { $nin: excludeIds.map(id => toObjectId(id)).filter(Boolean) },
                 targetExams: { $in: targetExams },
-                isBanned: false
+                isBanned: false,
+                accountDeletedAt: null,
             })
             .select("_id")
             .limit(50)
@@ -520,6 +521,7 @@ export const getFriendSuggestions = async (req, res) => {
             const recentUsers = await User.find({
                 _id: { $nin: excludeIds.map(id => toObjectId(id)).filter(Boolean) },
                 isBanned: false,
+                accountDeletedAt: null,
                 isProfileComplete: true
             })
             .select("_id")
@@ -535,29 +537,50 @@ export const getFriendSuggestions = async (req, res) => {
             }
         }
 
-        // Sort by score, take top N
-        const sortedIds = [...suggestions.entries()]
+        // Sort by score, then drop banned/deleted IDs (tier 1–2 may still cite stale follower edges).
+        const rankedCandidates = [...suggestions.entries()]
             .sort((a, b) => b[1] - a[1])
-            .slice(0, limit * 2)
             .map(([id]) => id);
 
-        if (sortedIds.length === 0) {
+        const rankedOids = rankedCandidates.map((id) => toObjectId(id)).filter(Boolean);
+        let eligibleSorted = rankedCandidates;
+        if (rankedOids.length) {
+            const activeRows = await User.find({
+                _id: { $in: rankedOids },
+                isBanned: false,
+                accountDeletedAt: null,
+            })
+                .select("_id")
+                .lean();
+            const active = new Set(activeRows.map((u) => u._id.toString()));
+            eligibleSorted = rankedCandidates.filter((id) => active.has(id)).slice(0, limit * 2);
+        } else {
+            eligibleSorted = [];
+        }
+
+        if (eligibleSorted.length === 0) {
             return res.json({ success: true, data: [] });
         }
 
-        // Fetch user details
+        const topIds = eligibleSorted.slice(0, limit);
+        const topOids = topIds.map((id) => toObjectId(id)).filter(Boolean);
         const suggestedUsers = await User.find({
-            _id: { $in: sortedIds.map(id => toObjectId(id)).filter(Boolean) }
+            _id: { $in: topOids },
+            isBanned: false,
+            accountDeletedAt: null,
         })
-        .select("name photoUrl userId targetExams bio followers followersCount role")
-        .limit(limit)
-        .lean();
+            .select("name photoUrl userId targetExams bio followers followersCount role")
+            .lean();
+
+        const rowsById = new Map(suggestedUsers.map((u) => [u._id.toString(), u]));
+        const orderedUsers = topIds.map((id) => rowsById.get(id)).filter(Boolean);
 
         // Enrich with follow-back flag
-        const enriched = suggestedUsers.map(u => ({
+        const enriched = orderedUsers.map(u => ({
             ...u,
             followersCount: u.followers?.length || 0,
             followers: undefined, // Don't send full array
+            followsYou: followers.includes(u._id.toString()),
             mutualReason: followers.includes(u._id.toString()) ? "Follows you" :
                 targetExams.some(e => (u.targetExams || []).includes(e)) ? `Studies ${targetExams[0]}` :
                 "Suggested for you"

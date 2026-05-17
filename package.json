@@ -32,6 +32,7 @@
     "@aws-sdk/s3-request-presigner": "^3.975.0",
     "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "@ffprobe-installer/ffprobe": "^2.1.2",
+    "@google-cloud/bigquery": "^7.9.4",
     "@google/generative-ai": "^0.24.1",
     "@socket.io/redis-adapter": "^8.3.0",
     "adm-zip": "^0.5.17",

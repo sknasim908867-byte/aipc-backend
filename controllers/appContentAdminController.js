@@ -2,6 +2,8 @@
  * Admin: AppSettings copy — AI support tuning + privacy/terms HTML for mobile CMS.
  */
 import AppSettings from "../models/AppSettings.js";
+import { SUPPORT_CMS_SNAPSHOT_KEY } from "../config/supportCmsRedisKey.js";
+import redis from "../config/redis.js";
 import { invalidateAppSettingsCache } from "../services/appSettingsCache.js";
 
 const FIELDS =
@@ -60,6 +62,14 @@ export const putAdminAppContent = async (req, res) => {
         }
 
         invalidateAppSettingsCache();
+
+        try {
+            if (redis?.status === "ready") {
+                await redis.del(SUPPORT_CMS_SNAPSHOT_KEY);
+            }
+        } catch (e) {
+            console.warn("[admin] support CMS snapshot invalidate:", e?.message || e);
+        }
 
         const lean = await AppSettings.findById(doc._id).select(FIELDS).lean();
         return res.json({ success: true, doc: lean });

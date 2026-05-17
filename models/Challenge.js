@@ -173,6 +173,14 @@ const challengeSchema = new mongoose.Schema({
         questionCount: { type: Number, default: 0 },
         subject:       { type: String, default: "" },
         thumbnailUrl:  { type: String, default: "" }
+    },
+
+    // ── FIXED PAPER (optional) ─────────────────────────────────────────────────
+    // When set (e.g. from creator's result when the challenge is created), every
+    // entrant receives the same ordered QuestionBank _ids — fair comparison.
+    paperQuestionIds: {
+        type: [mongoose.Schema.Types.ObjectId],
+        default: undefined
     }
 
 }, {

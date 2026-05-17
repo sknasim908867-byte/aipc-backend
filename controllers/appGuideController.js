@@ -13,6 +13,9 @@ import {
 import { sendWhatsAppAdminAlert } from "../services/whatsappAlert.js";
 import SupportTicket from "../models/SupportTicket.js";
 import {
+    initialSupportTicketPayload,
+} from "../utils/supportTicketConstants.js";
+import {
     findSupportCacheMatch,
     incrementSupportCacheFrequency,
     applySupportCacheFeedback,
@@ -512,12 +515,13 @@ export const askAppGuide = async (req, res) => {
             const tuid = req.user._id || req.user.id;
             if (tuid) {
                 try {
-                    await SupportTicket.create({
-                        userId: tuid,
-                        userMessage: intentSafe,
-                        status: "Open",
-                        source: "app_guide",
-                    });
+                    await SupportTicket.create(
+                        initialSupportTicketPayload({
+                            userId: tuid,
+                            userMessage: intentSafe.slice(0, 8000),
+                            source: "app_guide",
+                        })
+                    );
                 } catch (ticketErr) {
                     console.error("[appGuide] SupportTicket create failed:", ticketErr?.message || ticketErr);
                 }

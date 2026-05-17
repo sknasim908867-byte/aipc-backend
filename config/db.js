@@ -21,6 +21,9 @@ function envInt(key, fallback) {
 /**
  * Shared driver knobs: slower heartbeats + zlib on the wire save Atlas ops/socket chatter
  * and egress toward free-tier quotas — no behavioral change to app queries.
+ *
+ * Production: autoIndex=false skips per-model index builds at boot (major CPU + tail latency
+ * savings). Run `npm run db:index` after schema changes / new deploys.
  */
 const SHARED_MONGO_OPTS = {
     serverSelectionTimeoutMS: 15000,
@@ -30,6 +33,7 @@ const SHARED_MONGO_OPTS = {
     maxIdleTimeMS: 30000,
     compressors: ["zlib"],
     zlibCompressionLevel: 3,
+    ...(process.env.NODE_ENV === "production" ? { autoIndex: false } : {}),
 };
 
 const mainMax = envInt("MONGO_MAX_POOL_SIZE", 10);

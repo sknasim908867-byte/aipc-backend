@@ -130,6 +130,40 @@ function degradedLiveRoomsPayload(reason) {
     };
 }
 
+/** Keep Admin UI usable even if live-server is temporarily unreachable. */
+function degradedLiveAppSettingsPayload(reason) {
+    return {
+        success: true,
+        showOverlay: false,
+        title: '',
+        message: '',
+        bannerImageUrl: null,
+        bannerVideoUrl: null,
+        features: {
+            pkBattlesEnabled: true,
+            classroomEnabled: true,
+            yoloRoomCreationEnabled: true,
+        },
+        settings: {
+            workInProgress: {
+                isActive: false,
+                title: '',
+                message: '',
+                bannerImageUrl: '',
+                bannerVideoUrl: '',
+            },
+            features: {
+                pkBattlesEnabled: true,
+                classroomEnabled: true,
+                yoloRoomCreationEnabled: true,
+            },
+        },
+        timestamp: new Date().toISOString(),
+        degraded: true,
+        ...(reason ? { degradedReason: String(reason).slice(0, 500) } : {}),
+    };
+}
+
 /** God-mode radar: prefer live-server snapshot; never return HTTP 502 here — avoids CDN/nginx error pages without CORS. */
 export async function proxyGetLiveRooms(req, res) {
     const key = adminKey();
@@ -182,7 +216,55 @@ export async function proxyGetLiveRooms(req, res) {
 export const proxyPostModerateRoom = (req, res) => forwardAdminPost(req, res, '/moderate-room');
 
 /** Mobile app live overlay + PK/classroom/YOLO gates (proxied to live-server Mongo). */
-export const proxyGetLiveAppPublicSettings = (req, res) => forwardAdminGet(req, res, '/app-live-settings');
+export async function proxyGetLiveAppPublicSettings(req, res) {
+    const key = adminKey();
+    if (!key) {
+        return res.status(200).json(
+            degradedLiveAppSettingsPayload('ADMIN_SECRET is not set; cannot call live-server admin API.'),
+        );
+    }
+    const qs = new URLSearchParams(req.query || {}).toString();
+    const q = qs ? `?${qs}` : '';
+    const url = `${liveBase}/admin/app-live-settings${q}`;
+    try {
+        const r = await axios({
+            method: 'GET',
+            url,
+            headers: {
+                'X-Admin-Key': key,
+                Accept: 'application/json',
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+            responseType: 'json',
+        });
+        const data = r.data;
+        const shapeOk =
+            data &&
+            typeof data === 'object' &&
+            !Buffer.isBuffer(data) &&
+            typeof data.settings === 'object' &&
+            typeof data.features === 'object';
+
+        if (r.status === 200 && shapeOk) {
+            return res.status(200).json(data);
+        }
+
+        const upstreamMsg =
+            typeof data?.message === 'string'
+                ? data.message
+                : `Live server HTTP ${r.status}`;
+        return res.status(200).json(degradedLiveAppSettingsPayload(upstreamMsg));
+    } catch (err) {
+        const msg =
+            err.code === 'ECONNREFUSED'
+                ? `Live server unreachable (${liveBase}). Set AIPC_LIVE_SERVER_URL or start live-server.`
+                : err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT'
+                  ? 'Live server request timed out.'
+                  : err.message || 'Proxy request failed';
+        return res.status(200).json(degradedLiveAppSettingsPayload(msg));
+    }
+}
 
 export const proxyPutLiveAppPublicSettings = (req, res) => forwardAdminPut(req, res, '/app-live-settings');
 
@@ -198,19 +280,22 @@ export const proxyLiveServerHealth = async (req, res) => {
             method: 'GET',
             url,
             headers: { Accept: 'application/json' },
-            timeout: 15000,
+            timeout: 12000,
             validateStatus: () => true,
         });
+        // Always HTTP 200 so browsers keep CORS headers and admin SPA sees JSON (not nginx 502 HTML).
         if (r.status !== 200) {
-            return res.status(502).json({
+            const message =
+                typeof r.data === 'object' && r.data?.message
+                    ? r.data.message
+                    : `Live server /health returned HTTP ${r.status}`;
+            return res.status(200).json({
                 success: false,
-                message:
-                    typeof r.data === 'object' && r.data?.message
-                        ? r.data.message
-                        : `Live server /health returned HTTP ${r.status}`,
+                proxiedFrom: liveBase,
+                message,
             });
         }
-        return res.json({
+        return res.status(200).json({
             success: true,
             proxiedFrom: liveBase,
             live: r.data,
@@ -220,7 +305,7 @@ export const proxyLiveServerHealth = async (req, res) => {
             err.code === 'ECONNREFUSED'
                 ? `Live server unreachable at ${liveBase}. Set AIPC_LIVE_SERVER_URL.`
                 : err.message || 'Proxy request failed';
-        return res.status(502).json({ success: false, message: msg });
+        return res.status(200).json({ success: false, proxiedFrom: liveBase, message: msg });
     }
 };
 

@@ -17,7 +17,7 @@
 const MIN_APP_VERSION = process.env.MIN_APP_VERSION || '1.0.0';
 const PLAY_STORE_URL =
   process.env.PLAY_STORE_URL ||
-  'market://details?id=com.aipc.app';
+  'market://details?id=in.aipcportal.app';
 
 function parseSemver(version) {
   const parts = String(version || '0.0.0')

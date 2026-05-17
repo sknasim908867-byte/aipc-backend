@@ -1923,6 +1923,7 @@ export const spendSilver = async (req, res) => {
  * Idempotent: already-unlocked examId returns success without charging.
  * Atomic: $inc + $addToSet with $gte silver and $nin examId prevents double-charge races.
  */
+
 export const unlockExam = async (req, res) => {
     try {
         const userIdRaw = req.user?._id ?? req.user?.id;

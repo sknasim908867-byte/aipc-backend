@@ -19,6 +19,8 @@ export function logAiTutorUsageSafe({
     latencyMs,
     promptLen,
     completionLen,
+    keySlot,
+    model,
 }) {
     let promptTokens = usage?.promptTokens ?? usage?.prompt_tokens ?? null;
     let completionTokens = usage?.completionTokens ?? usage?.completion_tokens ?? null;
@@ -39,9 +41,14 @@ export function logAiTutorUsageSafe({
         totalTokens = promptTokens + completionTokens;
     }
 
+    let slot = keySlot != null ? Number(keySlot) : null;
+    if (slot != null && (!Number.isFinite(slot) || slot < 1)) slot = null;
+
     setImmediate(() => {
         AiTutorUsageLog.create({
             provider: String(provider || 'unknown').slice(0, 64),
+            keySlot: slot,
+            model: String(model || '').trim().slice(0, 120),
             userId: userId || null,
             promptTokens,
             completionTokens,

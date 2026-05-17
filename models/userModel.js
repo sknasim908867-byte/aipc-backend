@@ -40,6 +40,8 @@ const AUTH_SOURCES = {
     LOCAL: 'local',
     EMAIL: 'email',
     GOOGLE: 'google',
+    FACEBOOK: 'facebook',
+    INSTAGRAM: 'instagram',
     HYBRID: 'hybrid'
 };
 
@@ -200,6 +202,18 @@ const userSchema = new mongoose.Schema(
 
     googleId: { 
         type: String, 
+        select: false,
+        index: { unique: true, sparse: true }
+    },
+
+    facebookId: {
+        type: String,
+        select: false,
+        index: { unique: true, sparse: true }
+    },
+
+    instagramId: {
+        type: String,
         select: false,
         index: { unique: true, sparse: true }
     },
@@ -625,6 +639,8 @@ const userSchema = new mongoose.Schema(
             browser: { type: String, maxlength: 50 },
             city: { type: String, maxlength: 80 },
             isp: { type: String, maxlength: 100 },
+            /** e.g. email_password · firebase:google.com */
+            loginVia: { type: String, maxlength: 120, default: '' },
             timestamp: { type: Date, default: Date.now }
         }],
         select: false 
@@ -777,7 +793,7 @@ userSchema.methods.toPublicProfile = function() {
     const userObj = this.toObject();
     const sensitive = [
         'password', 'loginHistory', 'resetPasswordToken', 
-        'resetPasswordExpire', 'googleId', '__v', 
+        'resetPasswordExpire', 'googleId', 'facebookId', 'instagramId', '__v', 
         'authSource'
     ];
     sensitive.forEach(field => delete userObj[field]);

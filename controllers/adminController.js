@@ -68,6 +68,7 @@ import { getRedisClient } from '../config/redis.js';
 import { adminGenerateKbcAiPreview } from '../services/kbcQuizService.js';
 import { getAdminPsychProfile } from '../services/PsychProfilerService.js';
 import { logAdminAction } from '../services/adminAuditLog.js';
+import { detachUserFromSocialGraph } from '../utils/socialGraphCleanup.js';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
 import zlib from 'zlib';
 
@@ -213,10 +214,17 @@ function inferClientChannel(deviceFingerprint) {
     const model = String(fp.model || '').trim();
 
     if (dt === 'mobile' || dt === 'tablet') {
+        const ver = fp.appVersion ? ` · v${fp.appVersion}` : '';
+        const brandModel = [fp.brand, model].filter(Boolean).join(' ').trim();
+        const nativeLabel = /native app/i.test(browser);
         return {
-            summary: 'Phone or tablet — mobile app or mobile web (WebView can look like an app)',
+            summary: nativeLabel
+                ? `AIPC native app (mobile)${ver}`
+                : `Phone or tablet — app or mobile browser${ver}`,
             deviceType: dt,
-            likelySurface: model ? `${model} (${browser || 'app/WebView'})` : browser || 'Mobile client',
+            likelySurface: brandModel
+                ? `${brandModel} · ${browser || 'Client'}${ver}`
+                : `${browser || 'Mobile client'}${ver}`,
         };
     }
     if (dt === 'desktop') {
@@ -762,9 +770,18 @@ export const getUserDetail = async (req, res) => {
         const filter = adminTargetUserFilter(req.params.id);
         if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
 
-        const user = await User.findOne(filter)
-            .select('-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v +fcmTokens')
-            .lean();
+        const selectWithFcm =
+            '-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v +fcmTokens';
+        let user;
+        try {
+            user = await User.findOne(filter).select(selectWithFcm).lean();
+        } catch (inner) {
+            // Rare: legacy/corrupt fcmTokens shape can break Map casting — still return the user without devices.
+            console.warn('[getUserDetail] Query with fcmTokens failed:', inner?.message);
+            user = await User.findOne(filter)
+                .select('-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v')
+                .lean();
+        }
 
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
@@ -772,9 +789,18 @@ export const getUserDetail = async (req, res) => {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
-        const fcmTok = user.fcmTokens;
-        const registeredDeviceIds =
-            fcmTok instanceof Map ? [...fcmTok.keys()] : Object.keys(fcmTok && typeof fcmTok === 'object' ? fcmTok : {});
+        let registeredDeviceIds = [];
+        try {
+            const fcmTok = user.fcmTokens;
+            if (fcmTok != null && typeof fcmTok === 'object') {
+                registeredDeviceIds =
+                    fcmTok instanceof Map
+                        ? [...fcmTok.keys()]
+                        : Object.keys(fcmTok);
+            }
+        } catch (_) {
+            /* ignore corrupt token map */
+        }
         delete user.fcmTokens;
 
         // Fetch Redis data in parallel
@@ -1167,9 +1193,14 @@ export const deleteUserAdmin = async (req, res) => {
                 password: hashed,
                 banReason: 'Admin deleted account',
                 authSource: 'local',
+                followers: [],
+                following: [],
+                blockedUsers: [],
             },
             $unset: { phone: '', fcmToken: '', fcmTokens: '', googleId: '' },
         });
+
+        detachUserFromSocialGraph(targetMongoId).catch(() => {});
 
         SecurityController.banUser(targetMongoId);
         SecurityController.revokeUserTokens(targetMongoId, 999);

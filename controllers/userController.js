@@ -25,6 +25,7 @@ import TitanCache, { REDIS_CONFIG, getRedisClient } from "../config/redis.js";
 import { isStaffAdmin } from "../middleware/authMiddleware.js";
 import AdmZip from "adm-zip";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { applyNewUserFollowsOfficialAccount } from "../services/officialAutoFollow.js";
 
 // ======================================================================================
 // 0. CONFIGURATION & UTILITIES
@@ -222,6 +223,8 @@ export const registerUser = async (req, res) => {
         tokenVersion: 0 // Initialize versioning
     });
 
+    await applyNewUserFollowsOfficialAccount(user._id);
+
     // 🚀 Audit Log
     logAsync(req, {
         userId: user._id, type: "AUTH", action: "REGISTER", severity: "INFO",
@@ -369,6 +372,7 @@ export const googleLogin = async (req, res) => {
         isGoogleAuth: true,
         tokenVersion: 0
       });
+      await applyNewUserFollowsOfficialAccount(user._id);
     } else {
         if (user.isBanned) {
             return res.status(403).json({ success: false, message: "Account Suspended." });

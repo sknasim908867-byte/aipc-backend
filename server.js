@@ -54,7 +54,7 @@ import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import net from "net"; 
 import compression from "compression"; // 🔥 PERFORMANCE BOOSTER
-import exploitDropMiddleware, { matchesExploitProbe } from "./middleware/exploitProbe.js";
+import exploitDropMiddleware, { matchesExploitProbe, shouldSilence404Log } from "./middleware/exploitProbe.js";
 
 // ❌ REMOVED CRASHING LIBS: hpp, xss-clean are GONE.
 
@@ -463,18 +463,24 @@ setInterval(systemWatchdog, 5000).unref();
 // ========================================================================================================
 
 const getPriority = (url) => {
-    if (/^\/auth\/(login|admin-login)(\?|$)/.test(url)) return 'CRITICAL';
-    if (/^\/api\/v1\/(exam\/submit|auth\/(login|admin-login)|results\/create|wallet\/(transaction|unlock-exam|spend-silver|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)|billing\/(verify|recover-purchases))/.test(url)) return 'CRITICAL';
-    if (/^\/api\/wallet\/(transaction|unlock-exam|spend-silver|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)/.test(url)) return 'CRITICAL';
-    if (/^\/api\/billing\/(verify|recover-purchases)/.test(url)) return 'CRITICAL';
+    const pathOnly = String(url).split('?')[0];
+
+    if (/^\/auth\/(login|admin-login)$/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/v1\/(exam\/submit|auth\/(login|admin-login)|results\/create|wallet\/(transaction|unlock-exam|spend-silver|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)|billing\/(verify|recover-purchases))/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/wallet\/(transaction|unlock-exam|spend-silver|ad-fallback-spend|reward-ad|verify-purchase|verify-play-purchase|google-play\/verify|recover-purchases|admob\/ssv)/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/billing\/(verify|recover-purchases)/.test(pathOnly)) return 'CRITICAL';
     // Lightweight static endpoints: zero DB cost, must never be shed
-    if (/^\/api\/v1\/social\/notifications\/count/.test(url)) return 'CRITICAL';
-    if (/^\/api\/v1\/(auth\/verify|auth\/refresh|system\/health|health)/.test(url)) return 'CRITICAL';
+    if (/^\/api\/v1\/social\/notifications\/count/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/v1\/(auth\/verify|auth\/refresh|system\/health|health)/.test(pathOnly)) return 'CRITICAL';
     // Admin panel APIs — must not get 503 from load shedder (same class as HIGH traffic triage)
-    if (/^\/api\/v1\/admin\//.test(url)) return 'HIGH';
-    if (/^\/api\/admin\//.test(url)) return 'HIGH';
-    if (/^\/api\/v1\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold|social\/notifications)/.test(url)) return 'HIGH';
-    if (/^\/api\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold)/.test(url)) return 'HIGH';
+    if (/^\/api\/v1\/admin\//.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/admin\//.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/v1\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold|social\/notifications)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold)/.test(pathOnly)) return 'HIGH';
+    // Mobile/web auth — register, sync, OAuth, etc. must not be shed as LOW (503 looks like "offline")
+    if (/^\/api\/v1\/auth\//.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/auth\//.test(pathOnly)) return 'HIGH';
+    if (/^\/auth\//.test(pathOnly)) return 'HIGH';
     return 'LOW';
 };
 
@@ -518,19 +524,18 @@ app.use((req, res, next) => {
     const now      = Date.now();
     const priority = getPriority(req.originalUrl);
 
-    // Auth endpoints must never get the immediate 503 under stress (admins / users must log in).
-    const pathOnly = pathOnlyEarly;
-    const isAuthLoginBypass =
-        /^\/auth\/(login|admin-login)$/.test(pathOnly) ||
-        /^\/api\/v1\/auth\/(login|admin-login)$/.test(pathOnly) ||
-        /^\/api\/auth\/(login|admin-login)$/.test(pathOnly);
+    // Under CPU/lag stress, never shed auth traffic (login/signup/sync feel like "offline" / Play errors).
+    const isAuthTraffic =
+        /^\/auth\//.test(pathOnlyEarly) ||
+        /^\/api\/v1\/auth\//.test(pathOnlyEarly) ||
+        /^\/api\/auth\//.test(pathOnlyEarly);
 
     // Trigger: CPU > 80% OR event-loop lag > 100ms → shed the request.
     // NOTE: isOverloaded and lastOverloadTime are ONLY mutated by systemWatchdog (the 5s timer),
     // never here — so incoming requests cannot reset the stabilization countdown.
     const isUnderStress = cpu > CPU_OVERLOAD_THRESHOLD || lag > LAG_OVERLOAD_THRESHOLD;
 
-    if (isUnderStress && !isAuthLoginBypass) {
+    if (isUnderStress && !isAuthTraffic) {
         isOverloaded = true; // mirror state for shed decision (watchdog owns lastOverloadTime)
         // Let HIGH/CRITICAL through under stress (admin panel, health, core flows); shed LOW only.
         if (priority === 'CRITICAL' || priority === 'HIGH') {
@@ -643,6 +648,23 @@ app.use(helmet({
 // Multipart/File uploads use Multer which bypasses this limit correctly.
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ limit: '2mb', extended: true }));
+
+// One-line inbound log for mutating auth calls — Play Store debugging (disable: AUTH_INBOUND_LOG=0)
+app.use((req, res, next) => {
+    const disabled = process.env.AUTH_INBOUND_LOG === '0' || process.env.AUTH_INBOUND_LOG === 'false';
+    if (disabled) return next();
+    const m = req.method;
+    if (m === 'OPTIONS' || m === 'HEAD' || m === 'GET') return next();
+    const pathOnly = String(req.originalUrl || req.url || '').split('?')[0];
+    const isAuth =
+        /^\/auth\//.test(pathOnly) ||
+        /^\/api\/v1\/auth\//.test(pathOnly) ||
+        /^\/api\/auth\//.test(pathOnly);
+    if (!isAuth) return next();
+    const ip = getRealIp(req);
+    console.log(`[AUTH-IN] ${m} ${pathOnly} ip=${ip}`);
+    next();
+});
 // EMERGENCY: commented out global express-mongo-sanitize-style in-place sanitizer (touched req.query).
 // app.use((req, res, next) => { ... });
 
@@ -886,7 +908,8 @@ import featureRoutes from "./routes/featureRoutes.js";
 import scrapRoutes from "./routes/scrapRoutes.js"; 
 
 // ✅ NEWLY MOUNTED ROUTES (Critical Missing Links Fixed)
-import studentRoutes from "./routes/studentRoutes.js";
+import studentRoutes, { putStudentProfile } from "./routes/studentRoutes.js";
+import { protect } from "./middleware/authMiddleware.js";
 import resultRoutes from "./routes/resultRoutes.js";
 import spgRoutes from "./routes/spgRoutes.js";
 import systemRoutes from "./routes/systemRoutes.js";
@@ -1066,6 +1089,9 @@ routes.forEach(({ path, route, limiter }) => {
     console.log(`   ✅ Mounted: /api/v1${path} & /api${path}`);
 });
 
+// Some older clients call PUT /api/v1/profile — canonical route is PUT /api/v1/student/profile
+app.put(["/api/v1/profile", "/api/profile"], apiLimiter, protect, putStudentProfile);
+
 /* Misconfigured admin SPA uses base=https://api… (no /api/v1) + path /auth/admin-login → /auth/admin-login */
 app.use("/auth", authLimiter, authRoutes);
 
@@ -1197,7 +1223,7 @@ app.use((req, res, next) => {
 
 // API 404 — log real misses; skip noisy bot/scanner fingerprints (see exploitProbe middleware).
 app.use((req, res) => {
-    if (!matchesExploitProbe(req)) {
+    if (!shouldSilence404Log(req)) {
         console.warn(`⚠️ [404 MISSING ROUTE] Method: ${req.method} | URL: ${req.originalUrl}`);
     }
     res.status(404).json({ success: false, message: "Endpoint not found." });
@@ -1206,6 +1232,15 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
     const status = Number(err?.status ?? err?.statusCode) || 500;
     const safeBody = adminXRayMaskSecrets(req.body ?? {});
+
+    // If the `cors` package rejected the origin it calls next(err) without setting ACAO — browsers show a misleading
+    // "no Access-Control-Allow-Origin" message. Mirror successful CORS for allowed origins on error responses.
+    const origin = req.headers.origin;
+    if (origin && isBrowserOriginAllowedCached(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.append('Vary', 'Origin');
+    }
 
     if (status >= 500) {
         const payload = {
@@ -1255,6 +1290,13 @@ const startServer = async () => {
             await seedAiProvidersIfEmpty();
         } catch (seedErr) {
             console.warn("⚠️  [seedAiProviders] Non-fatal:", seedErr.message);
+        }
+
+        try {
+            const { loadAiKeysFromRedis } = await import("./services/aiKeyManager.js");
+            await loadAiKeysFromRedis();
+        } catch (keyErr) {
+            console.warn("⚠️  [AIKeyManager] Non-fatal:", keyErr.message);
         }
 
     } catch (err) {

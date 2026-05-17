@@ -3,6 +3,8 @@
  * Actual API keys live in environment variables only — never returned by API.
  */
 
+import { geminiDefaultModel } from './aiConfig.js';
+
 export function normProviderKey(name) {
     return String(name || '')
         .trim()
@@ -18,10 +20,11 @@ const META = {
         keyPattern: 'GROQ_KEY, GROQ_KEY_2, GROQ_KEY_3, … (numeric suffix rotation)',
     },
     gemini: {
-        model: 'gemini-2.5-flash',
+        model: geminiDefaultModel,
         apiHost: 'generativelanguage.googleapis.com',
         envKeyPrefix: 'GEMINI_KEY',
-        keyPattern: 'GEMINI_KEY, GEMINI_KEY_2, …',
+        keyPattern:
+            'GEMINI_KEY_1…4 (rotation). Default model: GEMINI_DEFAULT_MODEL → gemini-2.0-flash. Google AI may bill after free quota.',
     },
     openrouter: {
         model: 'meta-llama/llama-3.1-8b-instruct',

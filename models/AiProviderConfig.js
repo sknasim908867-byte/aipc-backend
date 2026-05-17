@@ -23,6 +23,16 @@ const aiProviderConfigSchema = new mongoose.Schema(
             type: Number,
             default: 0,
         },
+        /**
+         * Optional per-provider model id for the AI Tutor cascade only.
+         * Empty = use env/code defaults (`GROQ_TUTOR_MODEL`, `GEMINI_TUTOR_MODEL`, etc.).
+         */
+        tutorModel: {
+            type: String,
+            default: '',
+            trim: true,
+            maxlength: 120,
+        },
     },
     { timestamps: true }
 );

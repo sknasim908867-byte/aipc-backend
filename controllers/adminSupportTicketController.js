@@ -75,7 +75,19 @@ export const patchSupportTicket = async (req, res) => {
             ticket.status = s;
         }
         if (adminNote !== undefined) {
-            ticket.adminNote = String(adminNote).trim().slice(0, 2000);
+            const trimmed = String(adminNote).trim().slice(0, 2000);
+            ticket.adminNote = trimmed;
+            if (trimmed.length > 0 && trimmed !== prevNote) {
+                if (!Array.isArray(ticket.replyThread)) {
+                    ticket.replyThread = [];
+                }
+                ticket.replyThread.push({
+                    role: "staff",
+                    body: trimmed,
+                    createdAt: new Date(),
+                });
+                ticket.markModified("replyThread");
+            }
         }
 
         await ticket.save();

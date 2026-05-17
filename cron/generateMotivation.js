@@ -5,6 +5,7 @@ import cron from "node-cron";
 import axios from "axios";
 import redis from "../config/redis.js";
 import { collectEnvKeys } from "../services/ApiKeyRotator.js";
+import { geminiDefaultModel } from "../config/aiConfig.js";
 
 const GEMINI_API_KEY =
     collectEnvKeys("GEMINI_KEY")[0] || process.env.GEMINI_API_KEY || "";
@@ -69,7 +70,7 @@ export async function runGenerateMotivationJob() {
 
     const t0 = Date.now();
     const { data } = await axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${geminiDefaultModel}:generateContent?key=${GEMINI_API_KEY}`,
         {
             contents: [{ parts: [{ text: MOTIVATION_PROMPT }] }],
             generationConfig: {

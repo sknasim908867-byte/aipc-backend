@@ -50,6 +50,51 @@ function productionBootstrapFallback(env) {
     };
 }
 
+/** Persistable seed — must pass SystemConfig schema validators (unlike ephemeral fallback). */
+function buildProductionSystemConfigSeed(env) {
+    const apiBase = String(
+        process.env.PUBLIC_API_BASE_URL ||
+            process.env.BOOTSTRAP_API_BASE_URL ||
+            'https://api.aipcportal.in'
+    ).replace(/\/+$/, '');
+    const supportEmail = String(
+        process.env.BOOTSTRAP_SUPPORT_EMAIL || 'support@aipcportal.in'
+    ).trim();
+    const av = process.env.BOOTSTRAP_ANDROID_LATEST_VERSION || '1.0.0';
+    const amin = process.env.BOOTSTRAP_ANDROID_MIN_VERSION || '1.0.0';
+    const updateUrl =
+        process.env.BOOTSTRAP_ANDROID_UPDATE_URL ||
+        'https://play.google.com/store/apps/details?id=in.aipcportal.app';
+    return {
+        environment: env,
+        versionControl: {
+            android: {
+                latestVersion: av,
+                minUsableVersion: amin,
+                updateUrl,
+            },
+            ios: {
+                latestVersion: process.env.BOOTSTRAP_IOS_LATEST_VERSION || '1.0.0',
+                minUsableVersion: process.env.BOOTSTRAP_IOS_MIN_VERSION || '1.0.0',
+            },
+        },
+        maintenance: { isActive: false, message: '' },
+        metaFacebook: { appId: '', clientToken: '' },
+        ads: {
+            isEnabled: false,
+            provider: 'admob',
+            android: {
+                bannerId: null,
+                interstitialId: null,
+                rewardedId: null,
+            },
+            ios: {},
+        },
+        apiConfig: { baseUrl: apiBase, timeout: 5000, retryCount: 3 },
+        support: { email: supportEmail },
+    };
+}
+
 class ConfigCacheService {
     constructor() {
         // 🧠 In-Memory Storage (Map for O(1) access per env)
@@ -134,15 +179,31 @@ class ConfigCacheService {
                         support: { email: "admin@aipc.in" }
                     });
                 } else {
-                    // Production: missing SystemConfig breaks the app's first GET /system/bootstrap (HTTP 500).
-                    // Serve safe defaults until an admin seeds Mongo — app gets success + no false maintenance lock.
-                    console.warn(
-                        `⚠️ [ConfigCache] No SystemConfig document for "${env}". ` +
-                            'Serving ephemeral defaults — seed DB via admin or mongo for real version/ad settings.'
-                    );
-                    const fb = productionBootstrapFallback(env);
-                    this.cache.set(env, { data: fb, timestamp: Date.now() });
-                    return fb;
+                    const seed = buildProductionSystemConfigSeed(env);
+                    try {
+                        config = await SystemConfig.create(seed);
+                        console.log(
+                            `✅ [ConfigCache] Seeded SystemConfig for "${env}" from bootstrap env defaults. ` +
+                                'Adjust app versions, ads, and Meta in admin when ready.'
+                        );
+                    } catch (e) {
+                        if (e.code === 11000) {
+                            config = await SystemConfig.findOne({ environment: env });
+                        } else {
+                            console.error(
+                                `⚠️ [ConfigCache] SystemConfig seed failed for "${env}":`,
+                                e.message
+                            );
+                            const fb = productionBootstrapFallback(env);
+                            this.cache.set(env, { data: fb, timestamp: Date.now() });
+                            return fb;
+                        }
+                    }
+                    if (!config) {
+                        const fb = productionBootstrapFallback(env);
+                        this.cache.set(env, { data: fb, timestamp: Date.now() });
+                        return fb;
+                    }
                 }
             }
 

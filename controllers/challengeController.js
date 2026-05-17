@@ -204,12 +204,37 @@ export const createChallenge = async (req, res) => {
 
         // Validate bank exists
         const bank = await QuestionBank.findById(bankId)
-            .select("title questionCount subject thumbnailUrl isPublished")
+            .select("title subject thumbnailUrl isPublished config")
             .lean();
         if (!bank) return res.status(404).json({ success: false, message: "Question bank not found." });
         if (!bank.isPublished) {
             return res.status(400).json({ success: false, message: "Bank must be published before creating a challenge." });
         }
+
+        // Optional: same ordered paper as an existing result (creator's attempt)
+        let paperQuestionIds = [];
+        const resultIdForPaper = req.body.resultId;
+        if (resultIdForPaper && mongoose.isValidObjectId(String(resultIdForPaper).trim())) {
+            const rid = String(resultIdForPaper).trim();
+            const resDoc = await Result.findById(rid).select("answers bankId isHeavyDataOnCloud").lean();
+            if (
+                resDoc
+                && String(resDoc.bankId) === String(bankId)
+                && !resDoc.isHeavyDataOnCloud
+                && Array.isArray(resDoc.answers)
+                && resDoc.answers.length
+            ) {
+                paperQuestionIds = resDoc.answers
+                    .map((a) => a.questionId)
+                    .filter(Boolean)
+                    .filter((id) => mongoose.isValidObjectId(String(id)))
+                    .map((id) => new mongoose.Types.ObjectId(String(id)));
+            }
+        }
+
+        const configuredQCount = Number(bank.config?.totalQuestions) || 0;
+        const bankMetaQuestionCount =
+            paperQuestionIds.length > 0 ? paperQuestionIds.length : configuredQCount;
 
         // Validate paid challenge fields
         if (type === "paid") {
@@ -316,10 +341,11 @@ export const createChallenge = async (req, res) => {
             },
             bankMeta: {
                 title:         bank.title || "",
-                questionCount: bank.questionCount || 0,
+                questionCount: bankMetaQuestionCount,
                 subject:       bank.subject || "",
                 thumbnailUrl:  bank.thumbnailUrl || ""
             },
+            ...(paperQuestionIds.length ? { paperQuestionIds } : {}),
             ...(creatorScore && {
                 creatorScore: {
                     score:            Number(creatorScore.score) || 0,

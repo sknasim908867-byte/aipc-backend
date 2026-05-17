@@ -2,6 +2,9 @@
  * ============================================================
  * 🚀 PM2 ECOSYSTEM CONFIG — AIPC TITAN (1GB VPS Optimized)
  * ============================================================
+ * IMPORTANT (PM2): Use ONLY this `.cjs` file. Do not pass `ecosystem.config.js`
+ * to PM2 — with `"type":"module"` PM2 tries require() and fails (ERR_REQUIRE_ESM).
+ *
  * Usage:
  *   pm2 start ecosystem.config.cjs
  *   pm2 reload ecosystem.config.cjs --update-env

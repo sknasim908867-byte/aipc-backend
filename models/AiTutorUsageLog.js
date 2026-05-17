@@ -6,6 +6,10 @@ import mongoose from 'mongoose';
 const aiTutorUsageLogSchema = new mongoose.Schema(
     {
         provider: { type: String, required: true, index: true },
+        /** 1-based index in env key rotation for this provider (e.g. GEMINI_KEY_1 → 1). */
+        keySlot: { type: Number, default: null, min: 1, max: 32, index: true },
+        /** Model id used for this call (e.g. gemini-2.0-flash). */
+        model: { type: String, default: '', trim: true, maxlength: 120 },
         userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true, default: null },
         promptTokens: { type: Number, default: null },
         completionTokens: { type: Number, default: null },

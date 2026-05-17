@@ -12,7 +12,8 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import mongoose from 'mongoose';
-import { protect } from '../middleware/authMiddleware.js';
+import { protect, optionalAuth } from '../middleware/authMiddleware.js';
+import KbcLadderWinner from '../models/kbcLadderWinnerModel.js';
 import User from '../models/userModel.js';
 import WalletTransaction from '../models/transactionModel.js';
 import { cacheWallet, logActivity, ACT } from '../services/activityTracker.js';
@@ -265,8 +266,51 @@ router.post('/reset-progress', protect, writeLimiter, async (req, res) => {
 });
 
 /**
- * GET /kbc/tournament/live — latest hosted live KBC (for feed banner)
+ * GET /kbc/winners — verified full ladder (Q15) completions; profile + optional isFollowing.
  */
+router.get('/winners', optionalAuth, readLimiter, async (req, res) => {
+    try {
+        const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+        const rows = await KbcLadderWinner.find({ verificationStatus: 'verified' })
+            .sort({ verifiedAt: -1, createdAt: -1 })
+            .limit(limit)
+            .populate('userId', 'name photoUrl userId')
+            .lean();
+
+        let followingSet = new Set();
+        const viewerId = req.user?._id || req.user?.id;
+        if (viewerId) {
+            const u = await User.findById(viewerId).select('following').lean();
+            followingSet = new Set((u?.following || []).map((id) => id.toString()));
+        }
+
+        const winners = rows.map((r) => {
+            const pu = r.userId;
+            const uid = pu?._id?.toString?.() || '';
+            return {
+                id: r._id,
+                wonAt: r.verifiedAt || r.createdAt,
+                category: r.category || '',
+                pointsWon: r.pointsWon,
+                user: pu
+                    ? {
+                          _id: pu._id,
+                          name: pu.name,
+                          photoUrl: pu.photoUrl,
+                          userId: pu.userId,
+                      }
+                    : null,
+                isFollowing: uid ? followingSet.has(uid) : false,
+            };
+        });
+
+        return res.status(200).json({ success: true, winners });
+    } catch (err) {
+        console.error('[kbc/winners]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
 router.get('/tournament/live', readLimiter, async (req, res) => {
     try {
         const redis = getRedisClient('critical');
@@ -599,6 +643,23 @@ router.post('/complete', protect, writeLimiter, async (req, res) => {
             won: !!won,
             goldCapped,
         });
+
+        if (won) {
+            try {
+                await KbcLadderWinner.create({
+                    userId,
+                    gameSessionId: sid,
+                    pointsWon: points,
+                    category: typeof category === 'string' ? category.slice(0, 64) : '',
+                    bankId: bankId ? String(bankId).slice(0, 64) : '',
+                    questionReached: Number(questionReached) || 15,
+                });
+            } catch (e) {
+                if (e?.code !== 11000) {
+                    console.warn('[kbc/complete] KbcLadderWinner create', e?.message);
+                }
+            }
+        }
 
         try {
             await redis.set(dayKey, 'done', 'EX', 48 * 3600);

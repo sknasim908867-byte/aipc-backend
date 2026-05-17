@@ -47,6 +47,7 @@ import { populateMainUser } from "../utils/crossDbPopulate.js";
 import ActivityService from "../services/UserActivityService.js";
 import { cacheWallet } from "../services/activityTracker.js";
 import redis from "../config/redis.js";
+import { invalidate as invalidateSuperCache } from "../middleware/superCache.js";
 import { notifyBankImport, notifyBankPublish, notifyBankPurchase, notifyBankFlagged, notifyBankBanned } from "../services/pushNotification.js";
 import { trackEvent } from "../services/PsychProfilerService.js";
 import { isStaffAdmin, canStaffModerate } from "../middleware/authMiddleware.js";
@@ -225,7 +226,10 @@ const decompressFromCache = async (str) => {
 // ========================================================================================================
 
 const invalidateBankCache = async (bankId) => {
-    if (!redis || redis.status !== 'ready') return;
+    if (!redis || redis.status !== 'ready') {
+        invalidateSuperCache("/banks").catch(() => {});
+        return;
+    }
     try {
         if (bankId) {
             // Fetch the current detail version so we can construct the exact versioned key
@@ -252,6 +256,7 @@ const invalidateBankCache = async (bankId) => {
     } catch (e) {
         log.warn("⚠️ Cache Invalidation Error:", e.message);
     }
+    invalidateSuperCache("/banks").catch(() => {});
 };
 
 /**
@@ -310,6 +315,62 @@ const sanitizeBankResponse = (bank) => {
     bankObj.config.totalQuestions = allQuestions.length;
     return bankObj;
 };
+
+/** Deterministic 32-bit seed for challenge papers (all students get the same subset). */
+function challengePaperSeed(challengeId, bankId) {
+    const h = crypto.createHash("sha256").update(`CH_PAPER:${String(challengeId)}:${String(bankId)}`).digest();
+    return h.readUInt32BE(0);
+}
+
+function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function next() {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+/**
+ * Same fixed list for every participant: sort by id (fair baseline), then
+ * Fisher–Yates with a seeded RNG so order is stable across devices.
+ */
+function deriveChallengePaperQuestions(questions, challengeId, bankId, limit) {
+    if (!Array.isArray(questions) || questions.length === 0) return questions;
+    const L = typeof limit === "number" && limit > 0 ? Math.min(limit, questions.length) : questions.length;
+    if (L >= questions.length) return questions;
+    const sorted = [...questions].sort((a, b) => {
+        const ka = String(a?._id ?? a?.id ?? "");
+        const kb = String(b?._id ?? b?.id ?? "");
+        return ka.localeCompare(kb);
+    });
+    const rand = mulberry32(challengePaperSeed(challengeId, bankId));
+    const idx = sorted.map((_, i) => i);
+    for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [idx[i], idx[j]] = [idx[j], idx[i]];
+    }
+    return idx.slice(0, L).map((i) => sorted[i]);
+}
+
+function orderQuestionsByChallengePaper(questions, idList) {
+    const map = new Map();
+    for (const q of questions) {
+        const k = String(q?._id ?? q?.id ?? "");
+        if (k && !map.has(k)) map.set(k, q);
+    }
+    const out = [];
+    for (const raw of idList || []) {
+        const q = map.get(String(raw));
+        if (q) out.push(q);
+    }
+    return out;
+}
+
+/** Default cap when legacy challenges have bankMeta.questionCount = 0 but the bank is huge. */
+const CHALLENGE_FALLBACK_QUESTION_CAP = 90;
 
 /**
  * ☁️ R2 HYDRATION HELPER (v2200 — supports gzip + legacy plain JSON)
@@ -832,6 +893,50 @@ export const getBankById = async (req, res) => {
 
         // --- 4. Sanitize & Flatten ---
         const safeBank = sanitizeBankResponse(bank);
+
+        // --- 4b. Challenge: serve one fixed paper (fair comparison), not the entire bank ---
+        if (challengeId && mongoose.isValidObjectId(challengeId) && safeBank?.questions?.length) {
+            try {
+                const ch = await Challenge.findById(challengeId)
+                    .select("bankId paperQuestionIds bankMeta")
+                    .lean();
+                if (ch && String(ch.bankId) === String(bank._id)) {
+                    const qs = safeBank.questions;
+                    let next = qs;
+
+                    const idList = ch.paperQuestionIds || [];
+                    const fromPaper = idList.length
+                        ? orderQuestionsByChallengePaper(qs, idList)
+                        : [];
+
+                    if (fromPaper.length > 0) {
+                        next = fromPaper;
+                    } else {
+                        const metaN = Number(ch.bankMeta?.questionCount) || 0;
+                        if (metaN > 0 && metaN < qs.length) {
+                            next = deriveChallengePaperQuestions(qs, challengeId, bank._id, metaN);
+                        } else if (metaN === 0 && qs.length > CHALLENGE_FALLBACK_QUESTION_CAP) {
+                            next = deriveChallengePaperQuestions(
+                                qs,
+                                challengeId,
+                                bank._id,
+                                CHALLENGE_FALLBACK_QUESTION_CAP,
+                            );
+                        }
+                    }
+
+                    if (next !== qs) {
+                        safeBank.questions = next;
+                        safeBank.totalQuestions = next.length;
+                        if (!safeBank.config) safeBank.config = {};
+                        safeBank.config.totalQuestions = next.length;
+                    }
+                }
+            } catch (chErr) {
+                log.warn("⚠️ Challenge paper filter skipped:", chErr.message);
+            }
+        }
+
         const responsePayload = { success: true, bank: safeBank, ...paidMeta };
 
         // --- 4. Cache (compressed) ---
@@ -1220,7 +1325,7 @@ export const updateStatus = async (req, res) => {
         const bank = await QuestionBank.findById(req.params.id).select("createdBy").lean();
         if (!bank) return res.status(404).json({ error: "Not Found" });
 
-        const isAdmin = req.user?.isAdmin === true || req.user?.role === "admin";
+        const isAdmin = isStaffAdmin(req.user);
         const isOwner = bank.createdBy?.toString() === req.user._id?.toString();
         if (!isAdmin && !isOwner) {
             return res.status(403).json({ success: false, error: "Forbidden: Only the owner or an admin can modify this bank." });
@@ -1629,8 +1734,7 @@ export const bulkBankActions      = async (req, res) => { res.json({ success: tr
 export const getSystemStats       = async (req, res) => { res.json({ success: true }); };
 export const repairBankData = async (req, res) => {
     try {
-        const isAdmin = req.user?.isAdmin === true || req.user?.role === "admin";
-        if (!isAdmin) {
+        if (!isStaffAdmin(req.user)) {
             return res.status(403).json({ success: false, error: "Forbidden: Admin access required." });
         }
 

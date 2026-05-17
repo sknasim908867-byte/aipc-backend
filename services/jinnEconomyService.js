@@ -95,14 +95,22 @@ function buildWalletSnapshot(userLike) {
     };
 }
 
-async function logJinnTransaction(userId, featureKey, amount, description, meta = null) {
+async function logJinnTransaction(
+    userId,
+    featureKey,
+    amount,
+    description,
+    meta = null,
+    unit = "Silver"
+) {
     if (!userId || !amount || !mongoose.isValidObjectId(String(userId))) return;
+    const u = unit === "Gold" ? "Gold" : "Silver";
     try {
         await WalletTransaction.create({
             userId: new mongoose.Types.ObjectId(String(userId)),
             type: featureKey,
             amount,
-            unit: "Silver",
+            unit: u,
             description,
             source: "jinn",
             productId: featureKey,
@@ -111,6 +119,88 @@ async function logJinnTransaction(userId, featureKey, amount, description, meta 
     } catch (error) {
         console.warn("[JinnEconomy] WalletTransaction create failed:", error?.message || error);
     }
+}
+
+/** Paid AI tutor explanation (after free daily quota): 1 Silver, or 0.2 Gold if Silver is insufficient. */
+export const TUTOR_EXPLAIN_SILVER_COST = 1;
+export const TUTOR_EXPLAIN_GOLD_FALLBACK = 0.2;
+
+/**
+ * For tutor/explain cache misses beyond the free daily quota.
+ * Tries silver first, then gold. Throws JinnEconomyError code INSUFFICIENT_SILVER (402) if neither covers the cost.
+ */
+export async function reserveTutorExplainPaidCharge(
+    userId,
+    featureKey = "tutor_explain",
+    description = "AI tutor explanation"
+) {
+    const uid = String(userId || "").trim();
+    if (!uid) {
+        throw new JinnEconomyError("Authentication required.", {
+            code: "INSUFFICIENT_SILVER",
+            statusCode: 402,
+        });
+    }
+
+    const silverCharged = await User.findOneAndUpdate(
+        {
+            _id: uid,
+            $expr: { $gte: [{ $ifNull: ["$silverBalance", 0] }, TUTOR_EXPLAIN_SILVER_COST] },
+        },
+        { $inc: { silverBalance: -TUTOR_EXPLAIN_SILVER_COST } },
+        { new: true, select: JINN_PROFILE_FIELDS }
+    ).lean();
+
+    if (silverCharged) {
+        await logJinnTransaction(uid, featureKey, -TUTOR_EXPLAIN_SILVER_COST, description, {
+            featureKey,
+            channel: "tutor_explain_silver",
+        });
+        console.log(
+            `[GLOBAL-SILVER-AUDIT] Context: JINN_TUTOR (${featureKey}) | User: ${uid} | Deducted: ${TUTOR_EXPLAIN_SILVER_COST} | Remaining: ${getSilver(silverCharged)}`
+        );
+        return {
+            chargeType: "silver",
+            wallet: buildWalletSnapshot(silverCharged),
+            user: silverCharged,
+        };
+    }
+
+    const goldCharged = await User.findOneAndUpdate(
+        {
+            _id: uid,
+            $expr: { $gte: [{ $ifNull: ["$goldBalance", 0] }, TUTOR_EXPLAIN_GOLD_FALLBACK] },
+        },
+        { $inc: { goldBalance: -TUTOR_EXPLAIN_GOLD_FALLBACK } },
+        { new: true, select: JINN_PROFILE_FIELDS }
+    ).lean();
+
+    if (goldCharged) {
+        await logJinnTransaction(
+            uid,
+            featureKey,
+            -TUTOR_EXPLAIN_GOLD_FALLBACK,
+            description,
+            {
+                featureKey,
+                channel: "tutor_explain_gold",
+            },
+            "Gold"
+        );
+        console.log(
+            `[GLOBAL-GOLD-AUDIT] Context: JINN_TUTOR (${featureKey}) | User: ${uid} | Deducted: ${TUTOR_EXPLAIN_GOLD_FALLBACK} | Remaining: ${getGold(goldCharged)}`
+        );
+        return {
+            chargeType: "gold",
+            wallet: buildWalletSnapshot(goldCharged),
+            user: goldCharged,
+        };
+    }
+
+    throw new JinnEconomyError(
+        "You need at least 1 Silver or 0.2 Gold for an AI explanation. Watch a reward ad to earn Silver, or try again tomorrow.",
+        { code: "INSUFFICIENT_SILVER", statusCode: 402 }
+    );
 }
 
 export async function getJinnUserSnapshot(userId) {

@@ -46,7 +46,17 @@ export async function tryKeys(keys, attemptFn) {
             console.warn(
                 `  ⚠️  [ApiKeyRotator] Key ${i + 1}/${keys.length} failed — HTTP ${status || 'N/A'}: ${detail}`
             );
-            const rotate = status === 429 || status === 403 || status === 500 || status === 502 || status === 503 || status === 504;
+            // 401 = bad/expired key — try next slot; network/timeouts have no status → try next key too
+            const rotate =
+                status === 401 ||
+                status === 429 ||
+                status === 403 ||
+                status === 500 ||
+                status === 502 ||
+                status === 503 ||
+                status === 504 ||
+                status === undefined ||
+                status === null;
             if (!rotate) throw err;
         }
     }

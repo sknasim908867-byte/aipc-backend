@@ -29,6 +29,7 @@ import {
     openRouterHttpReferer,
     openRouterXTitle,
 } from "../config/aiConfig.js";
+import { trackAiCall, trackAiError, estimateTokens } from "./aiTokenTracker.js";
 
 const GROQ_CHAT_URL  = "https://api.groq.com/openai/v1/chat/completions";
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -273,9 +274,15 @@ export async function runSupportChatWaterfall(opts) {
             console.info(
                 `[AI Waterfall] ✅ SupportChat succeeded — ${tier.provider}/${tier.model} (${text.length} chars)`,
             );
+            trackAiCall({
+                provider: tier.provider, model: tier.model,
+                promptTokens: estimateTokens(systemText + userLine),
+                completionText: text,
+            }).catch(() => {});
             return { text, toolCall: null };
         } catch (err) {
             const brief = err?.message || String(err);
+            trackAiError(tier.provider).catch(() => {});
             if (err.code === ALL_KEYS_EXHAUSTED) {
                 console.warn(
                     `[AI Waterfall] ⚠️  SupportChat tier ${i + 1} ${tier.provider} — all keys exhausted, failing over to next provider.`,

@@ -32,6 +32,7 @@ import { protect } from "../middleware/authMiddleware.js";
 import {
     listMySupportTickets,
     createStudentSupportTicket,
+    replyToMySupportTicket,
 } from "../controllers/studentSupportTicketController.js";
 import { filterAiResponse } from "../middleware/aiResponseFilter.js";
 import AiCache from "../models/AiCache.js";
@@ -56,6 +57,7 @@ const router = express.Router();
 
 router.get("/my-tickets", protect, listMySupportTickets);
 router.post("/tickets", protect, createStudentSupportTicket);
+router.post("/tickets/:id/reply", protect, replyToMySupportTicket);
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 

@@ -21,11 +21,15 @@
  * ============================================================
  */
 
-import redis from "../config/redis.js";
+import redis, { createLocalSubscriber } from "../config/redis.js";
+
+/** Tell every PM2 / cluster worker to drop matching L1 keys (L1 is not shared across processes). */
+const SUPER_CACHE_L1_PUB_CHANNEL = "aipc:supercache:l1:bust";
 
 // ─── L1: Process-level Map (ultra-fast, evicted on restart) ─────────────────
 const L1 = new Map();       // key → { body: Buffer, exp: ms-timestamp }
-const L1_MAX = 400;         // hard cap (each entry ~2-8 KB → max ~3 MB)
+// Higher cap for shared banks/exams keys; bounded for ~1GB VPS (~2–8 MB worst case).
+const L1_MAX = 900;         // hard cap (each entry ~2-8 KB)
 
 // Sweep expired L1 entries every 30 seconds (non-blocking)
 setInterval(() => {
@@ -137,21 +141,79 @@ export const cache = (ttl, scope = "global") => async (req, res, next) => {
     next();
 };
 
+/**
+ * Strip L1 entries on this worker only.
+ * Redis L2 bust + cross-worker fan-out handled in invalidate().
+ */
+const clearLocalL1Pattern = (pattern) => {
+    for (const k of L1.keys()) {
+        if (k.includes(pattern)) L1.delete(k);
+    }
+};
+
+let _subscriberReady = false;
+let _subscriberInitPromise = null;
+
+/**
+ * One dedicated Redis subscriber per process; receives bust messages from invalidate().
+ */
+async function ensureCrossWorkerL1Subscriber() {
+    if (process.env.SUPERCACHE_DISABLE_L1_FANOUT === "1") return;
+    if (_subscriberReady) return;
+    if (_subscriberInitPromise) return _subscriberInitPromise;
+
+    _subscriberInitPromise = (async () => {
+        try {
+            const sub = createLocalSubscriber({ connectionName: "supercache-l1-invalid" });
+            if (!sub) return;
+            sub.on("message", (channel, payload) => {
+                if (channel !== SUPER_CACHE_L1_PUB_CHANNEL) return;
+                try {
+                    const { p } = JSON.parse(payload);
+                    if (typeof p === "string" && p) clearLocalL1Pattern(p);
+                } catch (_) { /* silent */ }
+            });
+            sub.on("error", (err) =>
+                console.warn(
+                    "[SUPER CACHE] L1 subscriber error:",
+                    err?.message || err,
+                ),
+            );
+            await sub.subscribe(SUPER_CACHE_L1_PUB_CHANNEL);
+            _subscriberReady = true;
+            console.log("⚡ [SUPER CACHE] L1 invalidate fan-out (Redis Pub/Sub ready)");
+        } catch (e) {
+            console.warn("[SUPER CACHE] L1 fan-out subscriber init failed:", e?.message || e);
+        }
+    })().finally(() => {
+        _subscriberInitPromise = null;
+    });
+
+    return _subscriberInitPromise;
+}
+
 // ─── Manual invalidation helper (exported for write routes) ──────────────────
 /**
  * Bust all cache entries whose key contains `pattern`.
  * Call after mutations (e.g., after a bank is updated).
  *
  * Example:  await invalidate('/banks');
+ *
+ * Uses Redis DEL + Pub/Sub so every Node worker drops its L1 — required under PM2 `instances > 1`.
  */
 export const invalidate = async (pattern) => {
-    // L1 sweep
-    for (const k of L1.keys()) if (k.includes(pattern)) L1.delete(k);
+    clearLocalL1Pattern(pattern);
 
-    // L2 Redis SCAN
+    await ensureCrossWorkerL1Subscriber();
+
     if (!isRedisLive()) return;
     try {
         const keys = await redis.keys(`sc:*${pattern}*`);
         if (keys.length) await redis.del(...keys);
+
+        await redis.publish(
+            SUPER_CACHE_L1_PUB_CHANNEL,
+            JSON.stringify({ p: pattern }),
+        );
     } catch {}
 };

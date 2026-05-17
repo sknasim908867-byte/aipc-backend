@@ -32,7 +32,9 @@ import v8 from "v8";
 // 🏗️ 1. INTERNAL MODULE IMPORTS
 // ======================================================
 
-import User from "../models/userModel.js"; 
+import User from "../models/userModel.js";
+import { detachUserFromSocialGraph } from "../utils/socialGraphCleanup.js";
+import UserActivity from "../models/UserActivity.js";
 import AuditLog from "../models/AuditLog.js";
 import { limiter, getClientIp } from "../utils/security.js";
 import { SecurityController, isStaffAdmin } from "../middleware/authMiddleware.js";
@@ -44,12 +46,146 @@ import { uploadAuditToR2 } from "../utils/storageService.js";
 import { logActivity, cacheUserMeta, ACT, getCachedWallet } from "../services/activityTracker.js";
 import { buildDeviceFingerprint } from "../utils/deviceParser.js";
 import { serror } from "../utils/structuredLog.js";
+import { applyNewUserFollowsOfficialAccount } from "../services/officialAutoFollow.js";
+
+/** Map fingerprint deviceType string → UserActivity.device.type enum */
+function mapTelemetryDeviceCategory(deviceType) {
+    const s = String(deviceType || "").toLowerCase();
+    if (s.includes("tablet")) return "Tablet";
+    if (s.includes("mobile") || s.includes("phone")) return "Mobile";
+    if (s.includes("bot")) return "Bot";
+    if (s.includes("desktop") || s === "pc") return "Desktop";
+    return "Unknown";
+}
+
+/**
+ * Login/register telemetry: deviceFingerprint + loginHistory + Redis activity + Mongo UserActivity.
+ * Optional req.body.deviceInfo — clients send fingerprint at auth time (Play-disclosed metadata only).
+ */
+async function persistAuthSessionTelemetry(req, userId, opts) {
+    const {
+        loginVia,
+        sessionLabel = "AUTH_SESSION",
+        mongoAction = "AUTH_LOGIN",
+        mongoDescription = "Sign-in",
+        firebaseProvider = null,
+    } = opts || {};
+
+    if (!userId) return;
+
+    const syncIp = getClientIp(req);
+    let syncDevice;
+    try {
+        syncDevice = buildDeviceFingerprint(req, req.body.deviceInfo || {});
+    } catch (fpErr) {
+        console.warn("⚠️ [TITAN-AUTH-TELEMETRY] buildDeviceFingerprint failed:", fpErr.message);
+        syncDevice = {
+            lastIp: syncIp,
+            deviceType: "unknown",
+            os: "",
+            osVersion: "",
+            browser: "",
+            browserVersion: "",
+            screenResolution: "",
+            model: "",
+            brand: "",
+            appVersion: "",
+            city: "",
+            isp: "",
+            country: "IN",
+            gpsLat: null,
+            gpsLng: null,
+            updatedAt: new Date(),
+        };
+    }
+
+    try {
+        await User.updateOne(
+            { _id: userId },
+            {
+                $set: {
+                    lastLogin: new Date(),
+                    lastActive: new Date(),
+                    deviceFingerprint: syncDevice,
+                },
+                $inc: { loginCount: 1 },
+                $push: {
+                    loginHistory: {
+                        $each: [
+                            {
+                                ip: syncDevice.lastIp,
+                                device: syncDevice.deviceType,
+                                os: syncDevice.os,
+                                browser: syncDevice.browser,
+                                city: syncDevice.city,
+                                isp: syncDevice.isp,
+                                loginVia: loginVia || "",
+                                timestamp: new Date(),
+                            },
+                        ],
+                        $slice: -50,
+                    },
+                },
+            }
+        ).exec();
+    } catch (err) {
+        console.warn("[TITAN-AUTH-TELEMETRY] User.updateOne failed:", err?.message);
+    }
+
+    logActivity(userId.toString(), ACT.LOGIN, {
+        ip: syncIp,
+        device: syncDevice.deviceType,
+        os: syncDevice.os,
+        browser: syncDevice.browser,
+        city: syncDevice.city,
+        via: loginVia || "",
+    }).catch(() => {});
+
+    UserActivity.create({
+        userId,
+        type: "AUTH",
+        action: mongoAction,
+        severity: "INFO",
+        riskScore: 0,
+        security: {
+            ip: syncDevice.lastIp || syncIp || "0.0.0.0",
+            sessionId: sessionLabel,
+            fingerprint: [syncDevice.model, syncDevice.brand].filter(Boolean).join("|") || "",
+        },
+        geo: {
+            country: syncDevice.country || "Unknown",
+            city: syncDevice.city || "Unknown",
+            region: "Unknown",
+            isp: syncDevice.isp || undefined,
+        },
+        device: {
+            userAgent: req.headers["user-agent"] || "",
+            browser: syncDevice.browser || undefined,
+            os: syncDevice.os || undefined,
+            type: mapTelemetryDeviceCategory(syncDevice.deviceType),
+        },
+        meta: {
+            description: mongoDescription,
+            details: {
+                firebaseProvider: firebaseProvider ?? null,
+                appVersion: syncDevice.appVersion || null,
+                loginVia: loginVia || null,
+            },
+        },
+    }).catch(() => {});
+}
 
 // ======================================================
 // ⚙️ 2. SYSTEM CONFIGURATION & CONSTANTS
 // ======================================================
 
-const AUTH_SOURCES = { LOCAL: 'local', GOOGLE: 'google', HYBRID: 'hybrid' };
+const AUTH_SOURCES = {
+    LOCAL: 'local',
+    GOOGLE: 'google',
+    FACEBOOK: 'facebook',
+    INSTAGRAM: 'instagram',
+    HYBRID: 'hybrid',
+};
 
 const CONFIG = {
     // JWT Configuration
@@ -70,6 +206,83 @@ const CONFIG = {
     
     // Memory Limits — must stay below the 600MB V8 cap set in ecosystem.config.cjs
     MAX_HEAP_MB: 450 // Trigger GC at 450MB so it fires well before PM2 restarts at 600MB
+};
+
+/**
+ * Extract a trimmed Firebase ID JWT string from common body shapes.
+ * Rejects non-strings and non-JWT-shaped values before Firebase Admin (clearer than auth/argument-error).
+ */
+function normalizeFirebaseIdTokenFromBody(body) {
+    if (!body || typeof body !== 'object') {
+        return { ok: false, status: 400, message: 'Invalid request body.' };
+    }
+    let raw = body.firebaseToken ?? body.idToken ?? body.token;
+    if (raw == null) {
+        return { ok: false, status: 400, message: 'Firebase token required.' };
+    }
+    if (typeof raw !== 'string') {
+        if (raw && typeof raw === 'object' && typeof raw.token === 'string') {
+            raw = raw.token;
+        } else {
+            return { ok: false, status: 400, message: 'Firebase token must be a string.' };
+        }
+    }
+    const token = raw.trim();
+    if (!token) {
+        return { ok: false, status: 400, message: 'Firebase token required.' };
+    }
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts.some((p) => !p)) {
+        return {
+            ok: false,
+            status: 400,
+            message: 'Invalid session token format. Sign in again to obtain a fresh Firebase ID token.',
+        };
+    }
+    return { ok: true, token };
+}
+
+/** Verbose step logs for POST /auth/register (+ route guard rejects when used with authRoutes). */
+const isAuthSignupDebug = () => process.env.AUTH_DEBUG_SIGNUP === 'true';
+
+/** Server logs only — never include password. */
+const redactRegisterContext = (body) => {
+    const email = body?.email;
+    const phone = body?.phone;
+    const nameRaw = body?.fullName || body?.name;
+    const domain =
+        typeof email === 'string' && email.includes('@')
+            ? email.split('@').slice(-1)[0]
+            : undefined;
+    return {
+        hasEmail: typeof email === 'string' && email.trim().length > 0,
+        emailDomain: domain,
+        nameLen: typeof nameRaw === 'string' ? nameRaw.trim().length : 0,
+        phoneDigits:
+            typeof phone === 'string' ? phone.replace(/\D/g, '').length : 0,
+        hasState: !!(body?.state && String(body.state).trim()),
+        hasTargetExam:
+            body?.targetExam != null && String(body.targetExam).trim() !== '',
+    };
+};
+
+const summarizeRegisterError = (error) => {
+    const base = {
+        errName: error?.name,
+        errMessage: error?.message,
+        errCode: error?.code,
+    };
+    if (error?.name === 'ValidationError' && error.errors) {
+        base.validation = Object.entries(error.errors).map(([path, e]) => ({
+            path,
+            kind: e.kind,
+            message: e.message,
+        }));
+    }
+    if (error?.code === 11000) {
+        base.duplicateKey = error.keyPattern || error.keyValue;
+    }
+    return base;
 };
 
 // ======================================================
@@ -252,9 +465,21 @@ export const login = async (req, res) => {
             user.loginAttempts = 0;
         }
 
-        // Auth Source Guard
-        if (user.authSource === 'google' && !user.password) {
-            return res.status(400).json({ success: false, message: "This account uses Google Login." });
+        // Auth Source Guard — password login not used for OAuth-only accounts
+        if (
+            ['google', 'facebook', 'instagram'].includes(user.authSource) &&
+            !user.password
+        ) {
+            const label =
+                user.authSource === 'google'
+                    ? 'Google'
+                    : user.authSource === 'facebook'
+                      ? 'Facebook'
+                      : 'Instagram';
+            return res.status(400).json({
+                success: false,
+                message: `This account uses ${label} Login.`,
+            });
         }
 
         // 5. Password Verification — guard against missing hash to prevent bcrypt TypeError
@@ -290,47 +515,17 @@ export const login = async (req, res) => {
         // 7. Token Generation
         const { accessToken, refreshToken } = generateTokens(user);
 
-        // 8. Update User Stats + Device Fingerprint (Async)
-        // Wrapped in try-catch: a malformed UA/header must never crash a successful login
-        let deviceInfo;
-        try {
-            deviceInfo = buildDeviceFingerprint(req, req.body.deviceInfo || {});
-        } catch (fpErr) {
-            console.warn("⚠️ [TITAN-AUTH] buildDeviceFingerprint failed (non-fatal):", fpErr.message);
-            deviceInfo = { lastIp: ip, deviceType: 'unknown', os: 'unknown', browser: 'unknown', city: 'unknown', isp: 'unknown' };
-        }
+        // 8. Device fingerprint + login history + activity (req.body.deviceInfo from clients at auth time)
+        await persistAuthSessionTelemetry(req, user._id, {
+            loginVia: "email_password",
+            sessionLabel: "EMAIL_LOGIN",
+            mongoAction: "PASSWORD_LOGIN",
+            mongoDescription: "Email & password sign-in",
+            firebaseProvider: null,
+        });
 
-        User.updateOne({ _id: user._id }, {
-            $set: {
-                lastLogin: new Date(),
-                deviceFingerprint: deviceInfo,
-            },
-            $inc: { loginCount: 1 },
-            $push: {
-                loginHistory: {
-                    $each: [{
-                        ip:        deviceInfo.lastIp,
-                        device:    deviceInfo.deviceType,
-                        os:        deviceInfo.os,
-                        browser:   deviceInfo.browser,
-                        city:      deviceInfo.city,
-                        isp:       deviceInfo.isp,
-                        timestamp: new Date(),
-                    }],
-                    $slice: -50,
-                },
-            },
-        }).exec().catch(err => console.error("Silent DB Write Error:", err));
-
-        // 9. Audit Log + Redis Activity Tracking (non-blocking)
+        // 9. Audit Log + Redis user meta
         logAudit(req, 'LOGIN', 'SUCCESS', user._id);
-        logActivity(user._id.toString(), ACT.LOGIN, {
-            ip,
-            device:    deviceInfo.deviceType,
-            os:        deviceInfo.os,
-            browser:   deviceInfo.browser,
-            city:      deviceInfo.city,
-        }).catch(() => {});
         cacheUserMeta(user._id.toString(), user).catch(() => {});
 
         // 10. Set Cookie
@@ -378,94 +573,201 @@ export const login = async (req, res) => {
  */
 export const register = async (req, res) => {
     const ip = getClientIp(req);
-    console.log(`\n📝 [TITAN-REG] Registration Request from IP: ${ip}`);
+    const reqId = crypto.randomBytes(8).toString('hex');
+    console.log(`\n📝 [TITAN-REG] Registration Request from IP: ${ip} reqId=${reqId}`);
 
-    // 🔒 Start MongoDB Transaction
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    if (isAuthSignupDebug()) {
+        console.log(`[AUTH-SIGNUP-DEBUG ${reqId}] request`, redactRegisterContext(req.body));
+    }
+
+    let session;
+    try {
+        session = await mongoose.startSession();
+    } catch (e) {
+        serror('authController', 'register.startSession', e, { reqId, ip });
+        return res.status(500).json({
+            success: false,
+            message: 'Registration failed due to server error.',
+        });
+    }
+
+    try {
+        session.startTransaction();
+    } catch (e) {
+        session.endSession();
+        serror('authController', 'register.startTransaction', e, { reqId, ip });
+        return res.status(500).json({
+            success: false,
+            message: 'Registration failed due to server error.',
+        });
+    }
 
     try {
         // Accept fullName (frontend) or name (legacy) — normalise to name
-        const name = (req.body.fullName || req.body.name || "").trim();
+        const name = (req.body.fullName || req.body.name || '').trim();
         const { email, password, phone, state, targetExam } = req.body;
 
-        // 1. Validation — verificationToken removed (OTP system decommissioned)
-        if (!name) throw new Error("MISSING_NAME");
-
-        // 2. Duplicate Check
-        const exists = await User.exists({ $or: [{ email }, { phone }] });
-        if (exists) {
-            throw new Error("USER_EXISTS");
+        if (!email || typeof email !== 'string' || !email.trim()) {
+            await session.abortTransaction().catch(() => {});
+            console.warn(`[AUTH-SIGNUP-DEBUG ${reqId}] reject: missing email`);
+            return res.status(400).json({ success: false, message: 'Email is required.' });
         }
 
-        // 3. Create User (Inside Transaction)
-        // ✅ FIXED: userModel.js uses `name` not `fullName`. photoUrl is top-level, not in profile.
-        const [newUser] = await User.create([{
-            userId: `user_${uuidv4().split('-')[0]}`,
-            name: name,                          // ← FIXED: was fullName (wrong field)
-            email: email.toLowerCase().trim(),
-            phone: phone,
-            password: password,
-            photoUrl: CONFIG.DEFAULT_AVATAR,     // ← FIXED: top-level, not profile.photoUrl
-            authSource: 'local',
-            isVerified: true,
-            isProfileComplete: true,             // ← Registration collects name/phone/state/targetExam — mark complete
-            role: 'student',
-            profile: {
-                state: state,
-                targetExam: targetExam
-            },
-            walletBalance: 0,
-            isPremium: false
-        }], { session });
+        if (!name) {
+            await session.abortTransaction().catch(() => {});
+            return res.status(400).json({ success: false, message: 'Full name is required.' });
+        }
 
-        // 4. Audit Log (Inside Transaction)
-        await AuditLog.create([{
-            userId: newUser._id,
-            action: 'REGISTER',
-            status: 'SUCCESS',
-            ip: ip,
-            device: req.headers['user-agent'],
-            meta: { method: 'local', state }
-        }], { session });
+        const emailNorm = email.toLowerCase().trim();
+        const phoneNorm =
+            phone != null && String(phone).trim() !== ''
+                ? String(phone).trim()
+                : undefined;
 
-        // 5. Commit Transaction
+        const dupQuery = [{ email: emailNorm }];
+        if (phoneNorm) dupQuery.push({ phone: phoneNorm });
+        const exists = await User.exists({ $or: dupQuery });
+        if (exists) {
+            await session.abortTransaction().catch(() => {});
+            if (isAuthSignupDebug()) {
+                console.warn(`[AUTH-SIGNUP-DEBUG ${reqId}] duplicate precheck`, {
+                    emailDomain: emailNorm.split('@')[1],
+                    hadPhone: Boolean(phoneNorm),
+                });
+            }
+            return res.status(409).json({ success: false, message: 'User already exists.' });
+        }
+
+        let regDeviceInfo;
+        try {
+            regDeviceInfo = buildDeviceFingerprint(req, req.body.deviceInfo || {});
+        } catch (fpErr) {
+            console.warn(`⚠️ [TITAN-REG] buildDeviceFingerprint failed reqId=${reqId}:`, fpErr.message);
+            regDeviceInfo = {
+                lastIp: ip,
+                deviceType: 'unknown',
+                os: '',
+                osVersion: '',
+                browser: '',
+                browserVersion: '',
+                screenResolution: '',
+                model: '',
+                brand: '',
+                appVersion: '',
+                city: '',
+                isp: '',
+                country: 'IN',
+                gpsLat: null,
+                gpsLng: null,
+                updatedAt: new Date(),
+            };
+        }
+        const regNow = new Date();
+
+        const [newUser] = await User.create(
+            [
+                {
+                    userId: `user_${uuidv4().split('-')[0]}`,
+                    name,
+                    email: emailNorm,
+                    phone: phoneNorm,
+                    password,
+                    photoUrl: CONFIG.DEFAULT_AVATAR,
+                    authSource: 'local',
+                    isVerified: true,
+                    isProfileComplete: true,
+                    role: 'student',
+                    profile: {
+                        state,
+                        targetExam,
+                    },
+                    walletBalance: 0,
+                    isPremium: false,
+                    deviceFingerprint: regDeviceInfo,
+                    lastLogin: regNow,
+                    lastActive: regNow,
+                    loginHistory: [{
+                        ip: regDeviceInfo.lastIp,
+                        device: regDeviceInfo.deviceType,
+                        os: regDeviceInfo.os,
+                        browser: regDeviceInfo.browser,
+                        city: regDeviceInfo.city,
+                        isp: regDeviceInfo.isp,
+                        loginVia: 'email_register',
+                        timestamp: regNow,
+                    }],
+                },
+            ],
+            { session }
+        );
+
+        await AuditLog.create(
+            [
+                {
+                    userId: newUser._id,
+                    action: 'REGISTER',
+                    status: 'SUCCESS',
+                    ip,
+                    device: req.headers['user-agent'],
+                    meta: { method: 'local', state },
+                },
+            ],
+            { session }
+        );
+
         await session.commitTransaction();
-        console.log(`✅ [TITAN-REG] Transaction Committed for: ${email}`);
+        console.log(
+            `✅ [TITAN-REG] Transaction Committed for: ${emailNorm} reqId=${reqId}`
+        );
 
-        // 6. Post-Process: Sync to Oracle (Async, Non-blocking)
         syncToOracle(newUser);
 
-        // 7. Generate Session
+        await applyNewUserFollowsOfficialAccount(newUser._id);
+
         const { accessToken, refreshToken } = generateTokens(newUser);
 
-        // 8. Set Cookie
         res.cookie('refreshToken', refreshToken, {
             httpOnly: true,
             secure: process.env.NODE_ENV === 'production',
             sameSite: 'strict',
-            maxAge: 365 * 24 * 60 * 60 * 1000 // 1 year
+            maxAge: 365 * 24 * 60 * 60 * 1000,
         });
 
-        // 9. Response
         res.status(201).json({
             success: true,
-            message: "Registration Successful",
+            message: 'Registration Successful',
             token: accessToken,
-            user: newUser.toPublicProfile ? newUser.toPublicProfile() : newUser
+            user: newUser.toPublicProfile ? newUser.toPublicProfile() : newUser,
+        });
+    } catch (error) {
+        await session.abortTransaction().catch(() => {});
+
+        const errInfo = summarizeRegisterError(error);
+        console.error(`❌ [TITAN-REG] reqId=${reqId} aborted`, errInfo);
+        serror('authController', 'register', error, {
+            reqId,
+            ip,
+            context: redactRegisterContext(req.body),
+            errInfo,
         });
 
-    } catch (error) {
-        // 🛑 Rollback on Error
-        await session.abortTransaction();
-        console.error("❌ [TITAN-REG] Transaction Aborted:", error.message);
+        if (error?.name === 'ValidationError') {
+            const msgs = Object.values(error.errors || {}).map((e) => e.message);
+            return res.status(400).json({
+                success: false,
+                message: msgs[0] || 'Invalid registration data.',
+            });
+        }
 
-        if (error.message === "USER_EXISTS") return res.status(409).json({ success: false, message: "User already exists." });
-        if (error.message === "MISSING_NAME") return res.status(400).json({ success: false, message: "Full name is required." });
+        if (error?.code === 11000) {
+            return res.status(409).json({ success: false, message: 'User already exists.' });
+        }
 
-        res.status(500).json({ success: false, message: "Registration failed due to server error." });
+        res.status(500).json({
+            success: false,
+            message: 'Registration failed due to server error.',
+        });
     } finally {
-        // 🔐 MEMORY SAFE: Close Session
         session.endSession();
     }
 };
@@ -484,11 +786,13 @@ export const googleLogin = async (req, res) => {
     try {
         console.log("\n🔥 [TITAN-GOOGLE] Processing Google Login...");
         
-        const { token } = req.body;
-        if (!token) return res.status(400).json({ success: false, message: "Token missing" });
+        const idNorm = normalizeFirebaseIdTokenFromBody(req.body);
+        if (!idNorm.ok) {
+            return res.status(idNorm.status).json({ success: false, message: idNorm.message });
+        }
 
         // 1. Verify with Firebase Admin
-        const decodedToken = await admin.auth().verifyIdToken(token);
+        const decodedToken = await admin.auth().verifyIdToken(idNorm.token);
         const { email, name, picture, uid } = decodedToken;
 
         // 2. Find User
@@ -524,9 +828,19 @@ export const googleLogin = async (req, res) => {
             // Sync to Oracle
             syncToOracle(user);
             logAudit(req, 'REGISTER_GOOGLE', 'SUCCESS', user._id);
+            await applyNewUserFollowsOfficialAccount(user._id);
         }
 
         if (user.isBanned) return res.status(403).json({ success: false, message: "Account banned." });
+
+        const firebaseProvGoogle = decodedToken.firebase?.sign_in_provider || null;
+        await persistAuthSessionTelemetry(req, user._id, {
+            loginVia: firebaseProvGoogle ? `firebase:${firebaseProvGoogle}` : "firebase:google.com",
+            sessionLabel: "GOOGLE_AUTH",
+            mongoAction: "FIREBASE_LOGIN",
+            mongoDescription: "Google sign-in (/auth/google)",
+            firebaseProvider: firebaseProvGoogle,
+        });
 
         // 3. Generate Session
         const { accessToken, refreshToken } = generateTokens(user);
@@ -578,6 +892,110 @@ export const googleLogin = async (req, res) => {
             });
         }
         res.status(500).json({ success: false, message: "Google Auth Failed", error: error.message });
+    }
+};
+
+/**
+ * 🔵 FACEBOOK LOGIN (Firebase Auth + Facebook provider)
+ * Same contract as Google: mobile exchanges a Firebase ID token after FacebookAuthProvider.
+ */
+export const facebookLogin = async (req, res) => {
+    try {
+        await limiter.consume(req.ip);
+    } catch (rej) {
+        return res.status(429).json({ success: false, message: "Too many login attempts. Please try again later." });
+    }
+
+    try {
+        const idNorm = normalizeFirebaseIdTokenFromBody(req.body);
+        if (!idNorm.ok) {
+            return res.status(idNorm.status).json({ success: false, message: idNorm.message });
+        }
+
+        const decodedToken = await admin.auth().verifyIdToken(idNorm.token);
+        const provider = decodedToken.firebase?.sign_in_provider;
+        if (provider !== "facebook.com") {
+            return res.status(401).json({ success: false, message: "Invalid Facebook credentials." });
+        }
+
+        const { email, name, picture, uid } = decodedToken;
+        if (!email || typeof email !== "string") {
+            return res.status(400).json({
+                success: false,
+                message: "Facebook did not return an email. Grant email permission or use another sign-in method.",
+            });
+        }
+
+        let user = await User.findOne({ email: email.toLowerCase().trim() });
+
+        if (user) {
+            if (user.authSource !== AUTH_SOURCES.FACEBOOK) {
+                user.authSource = AUTH_SOURCES.FACEBOOK;
+                user.facebookId = uid;
+                await user.save({ validateBeforeSave: false });
+                logAudit(req, "LINK_FACEBOOK", "SUCCESS", user._id);
+            }
+        } else {
+            user = new User({
+                userId: `user_${uuidv4().split("-")[0]}`,
+                name: name || "Facebook User",
+                email: email.toLowerCase().trim(),
+                facebookId: uid,
+                photoUrl: picture || CONFIG.DEFAULT_AVATAR,
+                authSource: AUTH_SOURCES.FACEBOOK,
+                isVerified: true,
+                role: "student",
+            });
+            await user.save({ validateBeforeSave: false });
+            syncToOracle(user);
+            logAudit(req, "REGISTER_FACEBOOK", "SUCCESS", user._id);
+            await applyNewUserFollowsOfficialAccount(user._id);
+        }
+
+        if (user.isBanned) return res.status(403).json({ success: false, message: "Account banned." });
+
+        await persistAuthSessionTelemetry(req, user._id, {
+            loginVia: "firebase:facebook.com",
+            sessionLabel: "FACEBOOK_AUTH",
+            mongoAction: "FIREBASE_LOGIN",
+            mongoDescription: "Firebase sign-in (Facebook)",
+            firebaseProvider: "facebook.com",
+        });
+
+        const { accessToken, refreshToken } = generateTokens(user);
+
+        res.cookie("refreshToken", refreshToken, {
+            httpOnly: true,
+            secure: process.env.NODE_ENV === "production",
+            sameSite: "strict",
+            maxAge: 365 * 24 * 60 * 60 * 1000,
+        });
+
+        res.status(200).json({
+            success: true,
+            message: "Login Successful",
+            token: accessToken,
+            user: {
+                id: user._id,
+                userId: user.userId,
+                name: user.name,
+                email: user.email,
+                role: user.role,
+                photo: user.photoUrl || user.profile?.photoUrl,
+                isProfileComplete: user.isProfileComplete ?? false,
+                discordId: user.discordId || null,
+            },
+        });
+    } catch (error) {
+        const fbCode = error?.errorInfo?.code || error?.code;
+        console.error("❌ [TITAN-FACEBOOK] Error:", fbCode || "(no code)", error?.message);
+        if (fbCode === "auth/id-token-expired") {
+            return res.status(401).json({ success: false, message: "Facebook session expired. Please sign in again." });
+        }
+        if (fbCode === "auth/argument-error" || fbCode === "auth/invalid-id-token") {
+            return res.status(401).json({ success: false, message: "Invalid Facebook credentials. Please sign in again." });
+        }
+        res.status(500).json({ success: false, message: "Facebook Auth Failed", error: error.message });
     }
 };
 
@@ -648,6 +1066,14 @@ export const truecallerOAuthLogin = async (req, res) => {
         if (user.isBanned) {
             return res.status(403).json({ success: false, message: "Account banned." });
         }
+
+        await persistAuthSessionTelemetry(req, user._id, {
+            loginVia: "truecaller",
+            sessionLabel: "TRUECALLER_AUTH",
+            mongoAction: "TRUECALLER_LOGIN",
+            mongoDescription: "Truecaller verified phone sign-in",
+            firebaseProvider: null,
+        });
 
         const { accessToken: jwtAccess, refreshToken } = generateTokens(user);
 
@@ -877,15 +1303,18 @@ export const forgotPassword = async (req, res) => {
     try {
         const { email } = req.body;
 
-        const user = await User.findOne({ email }).lean();
+        const user = await User.findOne({ email }).select('+password').lean();
 
         // Vague response — prevents email enumeration attacks
         if (!user) {
             return res.status(200).json({ success: true, message: "If an account with that email exists, a reset link has been sent." });
         }
 
-        if (user.authSource === 'google') {
-            return res.status(400).json({ success: false, message: "This account uses Google Login. Password reset is not available." });
+        if (['google', 'facebook', 'instagram'].includes(user.authSource) && !user.password) {
+            return res.status(400).json({
+                success: false,
+                message: "This account uses social login. Password reset is not available.",
+            });
         }
 
         // --- STEP 1: Generate & atomically write hashed token (bypasses pre-save hooks) ---
@@ -1217,10 +1646,34 @@ export const updateProfile = async (req, res) => {
             }
         }
 
-        // ৪. ডাটাবেস আপডেট — always use $set so unchanged sub-fields are preserved
-        const user = await User.findByIdAndUpdate(userId, { $set: flatUpdates }, { 
-            new: true, 
-            runValidators: true 
+        // Phone: sparse unique indexes still treat "" as a value → E11000 if many users clear phone.
+        // Omit field from $set and $unset instead (same pattern as deleteAccount).
+        const unsetFields = {};
+        if (Object.prototype.hasOwnProperty.call(flatUpdates, "phone")) {
+            const pv = flatUpdates.phone;
+            const empty =
+                pv === null ||
+                pv === undefined ||
+                (typeof pv === "string" && pv.trim() === "");
+            if (empty) {
+                delete flatUpdates.phone;
+                unsetFields.phone = "";
+            } else if (typeof pv === "string") {
+                flatUpdates.phone = pv.trim();
+            }
+        }
+
+        const updateDoc = {};
+        if (Object.keys(flatUpdates).length) updateDoc.$set = flatUpdates;
+        if (Object.keys(unsetFields).length) updateDoc.$unset = unsetFields;
+
+        // Mongoose rejects a completely empty update object — keep prior no-op-ish behavior via empty $set
+        if (!updateDoc.$set) updateDoc.$set = {};
+
+        // ৪. ডাটাবেস আপডেট — $set merges sub-fields; optional $unset for cleared optional unique fields
+        const user = await User.findByIdAndUpdate(userId, updateDoc, {
+            new: true,
+            runValidators: true,
         });
 
         // ৪. ইউজার না পাওয়া গেলে
@@ -1386,42 +1839,50 @@ export const adminLogin = async (req, res) => {
  */
 export const syncUser = async (req, res) => {
     try {
-        const { firebaseToken } = req.body;
-        if (!firebaseToken) {
-            return res.status(400).json({ success: false, message: "Firebase token required." });
+        // Web uses `firebaseToken`; some clients historically sent `idToken` or `token`.
+        const idNorm = normalizeFirebaseIdTokenFromBody(req.body);
+        if (!idNorm.ok) {
+            return res.status(idNorm.status).json({ success: false, message: idNorm.message });
         }
+        const firebaseToken = idNorm.token;
 
         // 1. Verify token with Firebase Admin SDK
         const decoded = await admin.auth().verifyIdToken(firebaseToken);
         const { email, uid: firebaseUid, name: fbName, picture } = decoded;
+        const provider = decoded.firebase?.sign_in_provider || '';
+        const emailNorm = typeof email === 'string' ? email.toLowerCase().trim() : '';
 
-        console.log(`[BACKEND DEBUG] Syncing user: ${email}`);
+        console.log(`[BACKEND DEBUG] Syncing user: ${emailNorm}`);
 
-        if (!email) {
+        if (!emailNorm) {
             return res.status(400).json({ success: false, message: "Email not found in Firebase token." });
         }
+
+        const isFacebook = provider === 'facebook.com';
+        const socialAuthSource = isFacebook ? AUTH_SOURCES.FACEBOOK : AUTH_SOURCES.GOOGLE;
+        const providerIdField = isFacebook ? { facebookId: firebaseUid } : { googleId: firebaseUid };
 
         // 2. Find or create user (.lean() for RAM savings)
         // ALWAYS update lastActive so the 1-year TTL auto-delete timer resets for active users
         let user = await User.findOneAndUpdate(
-            { email },
+            { email: emailNorm },
             { lastActive: Date.now() },
             { new: true }
         ).select('_id userId name email role isBanned photoUrl isProfileComplete authSource discordId').lean();
 
         if (!user) {
-            console.log(`[BACKEND DEBUG] New user — creating: ${email}`);
+            console.log(`[BACKEND DEBUG] New user — creating: ${emailNorm}`);
             // New user — create with isProfileComplete: false
             // A random dummy password silences the Mongoose `password required` validator
             // for Google/Firebase users who never set one.
             const dummyPassword = crypto.randomBytes(20).toString('hex');
             const created = await User.create({
                 userId: `user_${uuidv4().split('-')[0]}`,
-                name: fbName || email.split('@')[0],
-                email: email.toLowerCase().trim(),
-                googleId: firebaseUid,
+                name: fbName || emailNorm.split('@')[0],
+                email: emailNorm,
+                ...providerIdField,
                 photoUrl: picture || CONFIG.DEFAULT_AVATAR,
-                authSource: AUTH_SOURCES.GOOGLE,
+                authSource: socialAuthSource,
                 authProvider: 'firebase',
                 isVerified: true,
                 isProfileComplete: false,
@@ -1432,6 +1893,7 @@ export const syncUser = async (req, res) => {
             user = created.toObject();
             logAudit(req, 'SYNC_REGISTER', 'SUCCESS', user._id);
             syncToOracle(user);
+            await applyNewUserFollowsOfficialAccount(created._id);
         } else {
             console.log(`[BACKEND DEBUG] Existing user synced — lastActive reset: ${email}`);
             logAudit(req, 'SYNC_LOGIN', 'SUCCESS', user._id);
@@ -1452,6 +1914,18 @@ export const syncUser = async (req, res) => {
         if (user.isBanned) {
             return res.status(403).json({ success: false, message: "Account suspended." });
         }
+
+        const loginViaFirebase = provider ? `firebase:${provider}` : "firebase";
+
+        await persistAuthSessionTelemetry(req, user._id, {
+            loginVia: loginViaFirebase,
+            sessionLabel: "FIREBASE_SYNC",
+            mongoAction: "FIREBASE_LOGIN",
+            mongoDescription: "Firebase sign-in (token sync)",
+            firebaseProvider: provider || null,
+        });
+
+        cacheUserMeta(user._id.toString(), user).catch(() => {});
 
         // 3. Generate session
         const { accessToken, refreshToken } = generateTokens(user);
@@ -1480,13 +1954,33 @@ export const syncUser = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("❌ [TITAN-SYNC] Error:", error.message);
-        console.log("[SYNC-ERROR] Full error object:", error);
-        console.log("[SYNC-ERROR] Stack trace:", error.stack || "No stack available");
-        if (error.code === 'auth/id-token-expired') {
-            return res.status(401).json({ success: false, message: "Firebase session expired. Please login again." });
+        const fbCode = error?.errorInfo?.code || error?.code;
+        const reqId = crypto.randomBytes(6).toString('hex');
+        console.error(
+            `❌ [TITAN-SYNC] reqId=${reqId} sync failed`,
+            fbCode || error?.name || '(no code)',
+            error?.message
+        );
+        serror('authController', 'syncUser', error, {
+            reqId,
+            fbCode: fbCode || undefined,
+        });
+        if (fbCode === 'auth/id-token-expired') {
+            return res.status(401).json({
+                success: false,
+                message: 'Firebase session expired. Please login again.',
+            });
         }
-        res.status(500).json({ success: false, message: "Sync failed. Please try again." });
+        if (
+            fbCode === 'auth/argument-error' ||
+            fbCode === 'auth/invalid-id-token'
+        ) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid session. Please sign in again.',
+            });
+        }
+        res.status(500).json({ success: false, message: 'Sync failed. Please try again.' });
     }
 };
 
@@ -1555,7 +2049,7 @@ export const completeProfile = async (req, res) => {
                     state: userState,
                     targetExams,
                     isProfileComplete: true,
-                    authSource: hashedPassword ? 'hybrid' : 'google',
+                    authSource: hashedPassword ? AUTH_SOURCES.HYBRID : (req.user.authSource || AUTH_SOURCES.GOOGLE),
                     'deviceInfo.model': telemetry?.deviceModel || 'Unknown',
                     'deviceInfo.os': telemetry?.os || 'Unknown',
                     'deviceInfo.lastIp': req.ip || req.headers['x-forwarded-for'] || 'Unknown',
@@ -1669,6 +2163,9 @@ export const deleteAccount = async (req, res) => {
                     email: deletedEmail,
                     name: "Deleted User",
                     password: hashed,
+                    followers: [],
+                    following: [],
+                    blockedUsers: [],
                 },
                 $unset: { phone: "" },
             },
@@ -1678,6 +2175,8 @@ export const deleteAccount = async (req, res) => {
         if (!updated) {
             return res.status(404).json({ success: false, message: "User not found." });
         }
+
+        detachUserFromSocialGraph(String(uid)).catch(() => {});
 
         SecurityController.banUser(uid);
         SecurityController.revokeUserTokens(uid.toString(), 999);
@@ -1698,7 +2197,49 @@ export const deleteAccount = async (req, res) => {
 };
 
 // ======================================================
-// 🧪 9. TEST CONTROLLER
+// 🟢 9. HEARTBEAT — keeps "Online Right Now" in admin panel accurate
+// POST /auth/heartbeat  (protected)
+// Called by the mobile app every ~2 minutes while the app is in foreground.
+// Updates the Redis admin:online sorted set and user.lastActive in MongoDB.
+// Rate-limited in-process: one Redis write per user per 60 seconds.
+// ======================================================
+const _hbLastFlush = new Map(); // userId → epochMs of last Redis write
+
+export const heartbeat = async (req, res) => {
+    try {
+        const userId = String(req.user._id || req.user.id);
+        const now    = Date.now();
+
+        // In-process rate-limit: skip Redis if we already wrote within 60 s
+        const last = _hbLastFlush.get(userId) || 0;
+        if (now - last > 60_000) {
+            _hbLastFlush.set(userId, now);
+
+            // Update admin:online sorted set directly (lightweight — no activity log entry)
+            const redis = redisClient;
+            const pipe  = redis.pipeline ? redis.pipeline() : null;
+            if (pipe) {
+                pipe.zadd('admin:online', now, userId);
+                pipe.zremrangebyscore('admin:online', '-inf', now - 300_000); // prune >5 min
+                await pipe.exec();
+            } else {
+                await redis.zadd('admin:online', now, userId);
+                await redis.zremrangebyscore('admin:online', '-inf', now - 300_000);
+            }
+
+            // Persist lastActive to MongoDB (non-blocking — fire and forget)
+            User.findByIdAndUpdate(userId, { lastActive: new Date(now) }).catch(() => {});
+        }
+
+        res.json({ success: true });
+    } catch (err) {
+        // Never fail the client — heartbeat is best-effort
+        res.json({ success: false });
+    }
+};
+
+// ======================================================
+// 🧪 10. TEST CONTROLLER
 // ======================================================
 export const testController = (req, res) => {
     res.status(200).json({ 

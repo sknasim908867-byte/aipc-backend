@@ -85,6 +85,11 @@ import {
     getAiEngine,
     reorderAiEngine,
     patchAiEngineProvider,
+    getAiHealth,
+    getAiKeys,
+    putAiKeys,
+    getAiTokenStatsHandler,
+    resetAiTokenStatsHandler,
 } from '../controllers/adminAiController.js';
 import { listAdminQuestionReports, patchAdminQuestionReport } from '../controllers/reportController.js';
 import {
@@ -106,6 +111,11 @@ import {
   deleteAppCrash,
 } from '../controllers/adminAppCrashController.js';
 import {
+  adminCrashlyticsBqStatus,
+  adminCrashlyticsBqList,
+  adminCrashlyticsBqDetail,
+} from '../controllers/adminCrashlyticsBigQueryController.js';
+import {
     adminGetAllCoinOffers,
     createCoinOffer,
     updateCoinOffer,
@@ -120,6 +130,7 @@ import {
     adminDeletePost,
 } from '../controllers/adminEngagementController.js';
 import { getAdminAppContent, putAdminAppContent } from '../controllers/appContentAdminController.js';
+import { listKbcWinners, patchKbcWinner } from '../controllers/kbcWinnerAdminController.js';
 
 const router = express.Router();
 
@@ -153,6 +164,22 @@ const handlePublishUpload = (req, res, next) => {
     });
 };
 
+// ── X-Admin-Key routes (no JWT needed — for server-to-server / curl / admin panel direct access) ───
+const requireAdminKey = (req, res, next) => {
+    const secret = process.env.ADMIN_SECRET || process.env.ADMIN_SECRET_KEY;
+    const given  = req.headers['x-admin-key'];
+    if (!secret || given !== secret) {
+        return res.status(403).json({ success: false, message: 'Invalid or missing X-Admin-Key header.' });
+    }
+    next();
+};
+
+router.get('/ai/health',                requireAdminKey, getAiHealth);
+router.get('/ai/keys',                  requireAdminKey, getAiKeys);
+router.put('/ai/keys',                  requireAdminKey, putAiKeys);
+router.get('/ai/token-stats',           requireAdminKey, getAiTokenStatsHandler);
+router.post('/ai/token-stats/reset',    requireAdminKey, resetAiTokenStatsHandler);
+
 // ── Auth: JWT on all routes ───────────────────────────────────────────────────
 router.use(protect);
 
@@ -179,9 +206,11 @@ router.get('/dashboard', requireAdminPermission('analytics'), getDashboard);
 router.get('/dashboard/analytics', requireAdminPermission('analytics'), getDashboardAnalytics);
 
 // ── AI Engine cascade (MongoDB AiProviderConfig) ─────────────────────────────
-router.get('/ai-engine', requireAdminPermission('settings'), getAiEngine);
-router.put('/ai-engine/reorder', requireAdminPermission('settings'), reorderAiEngine);
-router.patch('/ai-engine/:id', requireAdminPermission('settings'), patchAiEngineProvider);
+router.get('/ai-engine',           requireAdminPermission('settings'), getAiEngine);
+router.put('/ai-engine/reorder',   requireAdminPermission('settings'), reorderAiEngine);
+router.patch('/ai-engine/:id',     requireAdminPermission('settings'), patchAiEngineProvider);
+
+// AI health/keys/token-stats are registered above (before JWT) with X-Admin-Key auth.
 
 // ── Users ─────────────────────────────────────────────────────────────────────
 router.get('/users',          requireAdminPermission('users'), getUsers);
@@ -229,6 +258,9 @@ router.patch('/tutorials/:id', requireAdminPermission('content'), updateTutorial
 router.delete('/tutorials/:id', requireAdminPermission('content'), deleteTutorial);
 
 // ── Question Banks ────────────────────────────────────────────────────────────
+router.get('/kbc-winners', requireAdminPermission('content'), listKbcWinners);
+router.patch('/kbc-winners/:id', requireAdminPermission('content'), patchKbcWinner);
+
 router.get('/question-banks',               requireAdminPermission('content'), getQuestionBanks);
 router.get('/question-banks/:id/questions', requireAdminPermission('content'), getQuestionBankQuestions);
 router.delete('/question-banks/:id/questions/:questionId', requireAdminPermission('content'), deleteSingleQuestion);
@@ -281,6 +313,11 @@ router.get(
 );
 router.get('/app-crashes', requireAdminPermission('analytics'), listAppCrashes);
 router.delete('/app-crashes/:id', requireAdminPermission('analytics'), deleteAppCrash);
+
+// ── Firebase Crashlytics (BigQuery export — native SDK crashes / ANRs / non-fatals) ──
+router.get('/crashlytics/bq/status', requireAdminPermission('analytics'), adminCrashlyticsBqStatus);
+router.get('/crashlytics/bq/events', requireAdminPermission('analytics'), adminCrashlyticsBqList);
+router.get('/crashlytics/bq/events/:eventId', requireAdminPermission('analytics'), adminCrashlyticsBqDetail);
 
 // ── Remote ad control (global flags, Redis-backed reads) ─────────────────────
 router.get('/ads/settings-detail', requireAdminPermission('settings'), getAdSettingsForAdmin);

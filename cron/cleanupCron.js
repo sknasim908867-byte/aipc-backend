@@ -14,6 +14,9 @@ let storyCleanupTask = null;
 /** @type {import("node-cron").ScheduledTask | null} */
 let r2OrphanCleanupTask = null;
 
+/** Log R2 ListBucket permission failure at most once per process (avoid daily noise). */
+let r2OrphanListDeniedLogged = false;
+
 async function runExpiredStoryCleanup() {
     const now = new Date();
     const cursor = Story.find({ expiresAt: { $lt: now } })
@@ -51,6 +54,8 @@ async function runExpiredStoryCleanup() {
  */
 async function runOrphanR2StoriesCleanup() {
     if (!process.env.FEED_R2_BUCKET) return;
+    const orphanOff = process.env.FEED_R2_ORPHAN_CLEANUP;
+    if (orphanOff === "0" || orphanOff === "false") return;
 
     const safeAgeMs = 72 * 60 * 60 * 1000;
     const cutoff = Date.now() - safeAgeMs;
@@ -89,7 +94,23 @@ async function runOrphanR2StoriesCleanup() {
     try {
         objects = await listR2ObjectsWithPrefix(STORIES_PREFIX);
     } catch (e) {
-        console.error("[cron/r2-orphan] List failed:", e?.message || e);
+        const msg = e?.message || String(e);
+        const code = e?.name || e?.Code || e?.code;
+        const denied =
+            code === "AccessDenied" ||
+            /AccessDenied|Access Denied|not authorized|403/i.test(msg);
+        if (denied) {
+            if (!r2OrphanListDeniedLogged) {
+                r2OrphanListDeniedLogged = true;
+                console.warn(
+                    "[cron/r2-orphan] R2 ListBucket denied — skipping orphan scan. " +
+                        "Grant Objects: Read + List on the FEED bucket to this API token, " +
+                        "or set FEED_R2_ORPHAN_CLEANUP=0 to disable this job."
+                );
+            }
+            return;
+        }
+        console.error("[cron/r2-orphan] List failed:", msg);
         return;
     }
 

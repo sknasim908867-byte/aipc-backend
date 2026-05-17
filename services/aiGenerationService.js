@@ -4,11 +4,11 @@
  */
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { openRouterDefaultModel, sambaNovaDefaultModel } from '../config/aiConfig.js';
+import { openRouterDefaultModel, sambaNovaDefaultModel, geminiDefaultModel } from '../config/aiConfig.js';
 import { collectEnvKeys, tryKeys, ALL_KEYS_EXHAUSTED } from './ApiKeyRotator.js';
 
 /** Override with GEMINI_MCQ_MODEL if a region/account only exposes specific IDs (e.g. gemini-1.5-flash). */
-const MODEL_ID = process.env.GEMINI_MCQ_MODEL || 'gemini-2.0-flash';
+const MODEL_ID = process.env.GEMINI_MCQ_MODEL || geminiDefaultModel;
 
 const GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';

@@ -60,6 +60,32 @@ export const sambaNovaDefaultModel =
     (process.env.SAMBANOVA_DEFAULT_MODEL || '').trim() ||
     'Meta-Llama-3.3-70B-Instruct';
 
+/**
+ * Default Gemini model id for REST/SDK calls (tutor, guide waterfall, cron, examiner).
+ * Use gemini-2.0-flash as the default so Support tier “1” and “2” and the admin AI Engine
+ * card stay aligned; billing still applies once free quota is exhausted — override via env.
+ */
+export const geminiDefaultModel =
+    (process.env.GEMINI_DEFAULT_MODEL || 'gemini-2.0-flash').trim();
+
+/**
+ * Default tutor cascade model per provider when Mongo `tutorModel` override is empty.
+ * @param {string} normKey normalized via normProviderKey (groq, gemini, …)
+ */
+export function defaultTutorModelForProviderKey(normKey) {
+    const k = String(normKey || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, '');
+    if (k === 'groq') return (process.env.GROQ_TUTOR_MODEL || 'llama-3.1-8b-instant').trim();
+    if (k === 'gemini') return (process.env.GEMINI_TUTOR_MODEL || geminiDefaultModel).trim();
+    if (k === 'openrouter')
+        return (process.env.OPENROUTER_TUTOR_MODEL || openRouterDefaultModel).trim();
+    if (k === 'sambanova')
+        return (process.env.SAMBANOVA_TUTOR_MODEL || sambaNovaDefaultModel).trim();
+    return '';
+}
+
 // ── Single-Key Aliases (Placement Officer / outreachCoverLetterService) ───────
 // Cascade order: Groq → Gemini → OpenRouter → SambaNova
 // These alias the first key of each pool for a lightweight 4-tier fallback.
@@ -76,8 +102,8 @@ export const sambaNovaApiKey  = (process.env.SAMBANOVA_API_KEY  || '').trim();
 
 export const supportChatModels = {
     gemini: [
-        process.env.SUPPORT_CHAT_GEMINI_MODEL_1 || 'gemini-2.0-flash',
-        process.env.SUPPORT_CHAT_GEMINI_MODEL_2 || 'gemini-2.0-flash',
+        process.env.SUPPORT_CHAT_GEMINI_MODEL_1 || geminiDefaultModel,
+        process.env.SUPPORT_CHAT_GEMINI_MODEL_2 || geminiDefaultModel,
     ],
     groq: [
         process.env.SUPPORT_CHAT_GROQ_MODEL_1 || 'llama-3.1-8b-instant',

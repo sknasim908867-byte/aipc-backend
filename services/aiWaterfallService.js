@@ -18,11 +18,12 @@
  */
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { geminiDefaultModel } from '../config/aiConfig.js';
 
 // ─── Model / URL constants ────────────────────────────────────────────────────
 const GROQ_CHAT_URL    = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL       = process.env.GROQ_MODEL       || 'llama-3.1-8b-instant';
-const GEMINI_MODEL     = process.env.GEMINI_MCQ_MODEL  || 'gemini-2.0-flash';
+const GEMINI_MODEL     = process.env.GEMINI_MCQ_MODEL  || geminiDefaultModel;
 const FETCH_TIMEOUT_MS = 25_000;
 const MCQ_MAX_TOKENS   = Math.min(8192, Math.max(256, Number(process.env.MCQ_MAX_TOKENS) || 8192));
 const MAX_INPUT_CHARS  = 30_000;

@@ -18,6 +18,7 @@ import {
     login, 
     register, 
     googleLogin,
+    facebookLogin,
     truecallerOAuthLogin,
     refreshToken, 
     logout, 
@@ -33,7 +34,8 @@ import {
     testController,
     syncUser,
     completeProfile,
-    deleteAccount
+    deleteAccount,
+    heartbeat,
 } from "../controllers/authController.js";
 
 // ======================================================
@@ -86,7 +88,7 @@ const validateAuthRequest = (req, res, next) => {
     if (req.method === 'DELETE') return next();
 
     // Skip validation for Google and Status Check
-    const skipPaths = ['/google', '/check-status'];
+    const skipPaths = ['/google', '/facebook', '/check-status'];
     if (skipPaths.some(path => req.path.includes(path))) return next();
 
     const { email, phone, password } = req.body;
@@ -98,7 +100,21 @@ const validateAuthRequest = (req, res, next) => {
         if (!email || typeof password !== 'string' || password.trim() === '') {
             return res.status(400).json({ success: false, message: "Email and Password are required." });
         }
-    } else if (path.includes('/login') || path.includes('/register')) {
+    } else if (path.includes('/register')) {
+        // User schema requires email; phone-only would fail later with a confusing 500.
+        const emailOk = email && typeof email === 'string' && email.trim() !== '';
+        const passOk = password != null && String(password).length > 0;
+        if (!emailOk || !passOk) {
+            if (process.env.AUTH_DEBUG_SIGNUP === 'true') {
+                console.warn('[AUTH-SIGNUP-DEBUG] /register guard reject', {
+                    ip: getClientIp(req),
+                    reason: !emailOk ? 'email' : 'password',
+                    hasPhone: !!(phone && String(phone).trim()),
+                });
+            }
+            return res.status(400).json({ success: false, message: "Email and Password are required." });
+        }
+    } else if (path.includes('/login')) {
         if (!(email || phone) || !password) {
             return res.status(400).json({ success: false, message: "Email/Phone and Password are required." });
         }
@@ -167,6 +183,7 @@ router.post("/check-status", rateLimiterMiddleware, checkStatus);
 router.post("/register", rateLimiterMiddleware, validateAuthRequest, register);
 router.post("/login", rateLimiterMiddleware, validateAuthRequest, login);
 router.post("/google", googleLogin);
+router.post("/facebook", facebookLogin);
 router.post("/truecaller", rateLimiterMiddleware, truecallerOAuthLogin);
 router.post("/admin-login", rateLimiterMiddleware, validateAuthRequest, adminLogin);
 router.post("/refresh-token", refreshToken);
@@ -201,6 +218,9 @@ router.post("/sync-email-from-firebase", protect, syncEmailFromFirebase);
 router.post("/sync-password-with-firebase", protect, syncPasswordWithFirebase);
 
 router.delete("/account", rateLimiterMiddleware, protect, deleteAccount);
+
+// Presence heartbeat — called every ~2 min by the mobile app while foregrounded
+router.post("/heartbeat", protect, heartbeat);
 
 // ======================================================
 // 10. SYSTEM & ADMIN ROUTES

@@ -2,7 +2,7 @@
  * 16-tier sequential waterfall for AIPC Support: Groq → Gemini → SambaNova → OpenRouter (4 models each).
  */
 import axios from "axios";
-import { openRouterDefaultModel, sambaNovaDefaultModel } from "../config/aiConfig.js";
+import { openRouterDefaultModel, sambaNovaDefaultModel, geminiDefaultModel } from "../config/aiConfig.js";
 import { collectEnvKeys, tryKeys, ALL_KEYS_EXHAUSTED } from "./ApiKeyRotator.js";
 
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
@@ -39,10 +39,10 @@ const WATERFALL_TIERS = [
     { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_2 || "llama-3.3-70b-versatile" },
     { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_3 || "llama-3.1-70b-versatile" },
     { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_4 || "mixtral-8x7b-32768" },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_1 || "gemini-2.5-flash" },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_2 || "gemini-2.0-flash" },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_3 || "gemini-2.0-flash" },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_4 || "gemini-2.5-flash-lite" },
+    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_1 || geminiDefaultModel },
+    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_2 || geminiDefaultModel },
+    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_3 || geminiDefaultModel },
+    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_4 || geminiDefaultModel },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_1 || "Llama-4-Maverick-17B-128E-Instruct" },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_2 || sambaNovaDefaultModel },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_3 || "DeepSeek-V3.2" },
@@ -420,7 +420,7 @@ export async function runGuideWaterfall(opts) {
 
     if (legacyGemini) {
         try {
-            const modelId = process.env.GEMINI_GUIDE_MODEL || "gemini-2.5-flash";
+            const modelId = process.env.GEMINI_GUIDE_MODEL || geminiDefaultModel;
             const contents = toGeminiContents(prior, userLine);
             return await geminiComplete(
                 legacyGemini,

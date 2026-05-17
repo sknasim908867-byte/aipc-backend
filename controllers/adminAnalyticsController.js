@@ -21,7 +21,7 @@ export const getAiUsageSummary = async (req, res) => {
         const hours = hoursParam(req);
         const since = new Date(Date.now() - hours * 60 * 60 * 1000);
 
-        const [byProvider, totals, recent, byUser, timeline, anonAgg] = await Promise.all([
+        const [byProvider, byProviderKey, totals, recent, byUser, timeline, anonAgg] = await Promise.all([
             AiTutorUsageLog.aggregate([
                 { $match: { createdAt: { $gte: since } } },
                 {
@@ -33,6 +33,31 @@ export const getAiUsageSummary = async (req, res) => {
                     },
                 },
                 { $sort: { calls: -1 } },
+            ]),
+            AiTutorUsageLog.aggregate([
+                {
+                    $match: {
+                        createdAt: { $gte: since },
+                        keySlot: { $type: 'number', $gte: 1 },
+                    },
+                },
+                {
+                    $group: {
+                        _id: { provider: '$provider', keySlot: '$keySlot' },
+                        calls: { $sum: 1 },
+                        totalTokens: { $sum: { $ifNull: ['$totalTokens', 0] } },
+                    },
+                },
+                { $sort: { totalTokens: -1 } },
+                {
+                    $project: {
+                        _id: 0,
+                        provider: '$_id.provider',
+                        keySlot: '$_id.keySlot',
+                        calls: 1,
+                        totalTokens: { $round: ['$totalTokens', 0] },
+                    },
+                },
             ]),
             AiTutorUsageLog.aggregate([
                 { $match: { createdAt: { $gte: since } } },
@@ -47,7 +72,7 @@ export const getAiUsageSummary = async (req, res) => {
             AiTutorUsageLog.find({ createdAt: { $gte: since } })
                 .sort({ createdAt: -1 })
                 .limit(100)
-                .select('provider userId totalTokens estimated latencyMs createdAt')
+                .select('provider userId totalTokens estimated latencyMs createdAt keySlot model')
                 .populate('userId', 'name email userId')
                 .lean(),
             AiTutorUsageLog.aggregate([
@@ -137,6 +162,15 @@ export const getAiUsageSummary = async (req, res) => {
 
         const agg = totals[0] || { calls: 0, totalTokens: 0 };
         const anonymousCalls = anonAgg[0]?.calls ?? 0;
+        const totalTokRounded = Math.round(agg.totalTokens || 0);
+
+        const byUserEnriched = (byUser || []).map((u) => ({
+            ...u,
+            pctOfWindowTokens:
+                totalTokRounded > 0
+                    ? Math.round((1000 * (u.totalTokens || 0)) / totalTokRounded) / 10
+                    : 0,
+        }));
 
         res.json({
             success: true,
@@ -144,7 +178,7 @@ export const getAiUsageSummary = async (req, res) => {
             since: since.toISOString(),
             totals: {
                 calls: agg.calls,
-                totalTokens: Math.round(agg.totalTokens || 0),
+                totalTokens: totalTokRounded,
                 anonymousCalls,
             },
             byProvider: byProvider.map((r) => ({
@@ -153,7 +187,8 @@ export const getAiUsageSummary = async (req, res) => {
                 totalTokens: Math.round(r.totalTokens || 0),
                 estimatedCalls: r.estimatedCalls,
             })),
-            byUser,
+            byProviderKey,
+            byUser: byUserEnriched,
             timeline,
             recent,
         });

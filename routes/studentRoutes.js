@@ -24,6 +24,7 @@ import { uploadToR2, uploadGzippedToR2, deleteFromR2, isR2Url } from "../config/
 import { checkResumeQuota }                  from "../middleware/resumeQuota.js";
 import { uploadGzippedResume, getResumeR2Key } from "../services/resumeService.js";
 import { getPaginatedResults } from "../controllers/resultController.js";
+import { buildDeviceFingerprint } from "../utils/deviceParser.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -221,15 +222,32 @@ const NOTIF_WHITELIST = new Set([
     "likes", "comments", "follows", "newPosts", "marketing",
 ]);
 
-router.put("/profile", protect, async (req, res) => {
+/**
+ * PUT /api/v1/student/profile (also mounted at PUT /api/v1/profile for legacy clients)
+ */
+export async function putStudentProfile(req, res) {
     try {
         const body = req.body || {};
         const $set = {};
+        /** sparse unique indexes still index "" → E11000; clear phone with $unset instead */
+        const unsetFields = {};
 
         // ── Root-level scalar fields ──────────────────────────────────────────
         for (const field of PROFILE_WHITELIST_ROOT) {
             if (body[field] !== undefined) {
                 const val = body[field];
+                if (field === "phone") {
+                    const empty =
+                        val === null ||
+                        val === undefined ||
+                        (typeof val === "string" && val.trim() === "");
+                    if (empty) {
+                        unsetFields.phone = "";
+                    } else {
+                        $set.phone = typeof val === "string" ? val.trim() : val;
+                    }
+                    continue;
+                }
                 // Light type coercion: trim strings, pass arrays/booleans as-is.
                 $set[field] = typeof val === "string" ? val.trim() : val;
             }
@@ -254,13 +272,26 @@ router.put("/profile", protect, async (req, res) => {
             }
         }
 
-        if (Object.keys($set).length === 0) {
+        if (body.deviceFingerprint && typeof body.deviceFingerprint === "object" && !Array.isArray(body.deviceFingerprint)) {
+            try {
+                const fp = buildDeviceFingerprint(req, body.deviceFingerprint);
+                $set.deviceFingerprint = fp;
+            } catch (fpErr) {
+                console.warn("❌ [STUDENT/PROFILE] deviceFingerprint merge failed:", fpErr?.message || fpErr);
+            }
+        }
+
+        const updateOp = {};
+        if (Object.keys($set).length) updateOp.$set = $set;
+        if (Object.keys(unsetFields).length) updateOp.$unset = unsetFields;
+
+        if (!updateOp.$set && !updateOp.$unset) {
             return res.status(200).json({ success: true, message: "Nothing to update" });
         }
 
         const user = await User.findByIdAndUpdate(
             req.user.id,
-            { $set },
+            updateOp,
             { new: true, runValidators: true }
         ).select("-password -loginHistory -resetPasswordToken -resetPasswordExpire -googleId");
 
@@ -273,7 +304,9 @@ router.put("/profile", protect, async (req, res) => {
         console.error("❌ [STUDENT/PROFILE] PUT Error:", err.message);
         res.status(500).json({ success: false, message: "Update failed" });
     }
-});
+}
+
+router.put("/profile", protect, putStudentProfile);
 
 /**
  * POST /api/v1/student/upload

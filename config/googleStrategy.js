@@ -5,6 +5,7 @@ import AuditLog from "../models/AuditLog.js";
 import { loginLimiter, getClientIp, isSafeEmail } from "../utils/security.js";
 import dotenv from "dotenv";
 import crypto from "crypto";
+import { applyNewUserFollowsOfficialAccount } from "../services/officialAutoFollow.js";
 
 dotenv.config();
 
@@ -123,6 +124,8 @@ passport.use(
                         targetExam: ""
                     }
                 });
+
+                await applyNewUserFollowsOfficialAccount(user._id);
 
                 AuditLog.create({ 
                     userId: user._id, 

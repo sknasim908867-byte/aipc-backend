@@ -37,15 +37,86 @@ console.log(`│  SAMBANOVA_KEY_*    : ${keyStatus(ENV_SAMBANOVA)}`.padEnd(60) +
 console.log('└─────────────────────────────────────────────────────────┘');
 
 // ── Prompt Builder ──────────────────────────────────────────────────────────
+/**
+ * True when the app sent a skip/blank placeholder or an empty attempt (not a real option choice).
+ */
+function isNoStudentAnswer(userOption) {
+    const u = String(userOption ?? '').trim().toLowerCase();
+    if (!u) return true;
+    // Bare quotes or “empty string” markers from some clients
+    if (u === "''" || u === '""' || u === "('')" || u === '(empty)') return true;
+
+    const needles = [
+        'nothing (student skipped',
+        'student skipped',
+        'skipped this question',
+        'did not answer',
+        'no answer',
+        'not answered',
+        'left blank',
+        'blank (',
+        'unattempted',
+        'not attempted',
+    ];
+    if (needles.some((n) => u.includes(n))) return true;
+
+    if (u === '-' || u === '—' || u === 'n/a' || u === 'na') return true;
+    if (u === 'skipped' || u === '(skipped)') return true;
+
+    return false;
+}
+
 const buildPrompt = (questionText, correctOption, userOption) => {
+    const noAnswer = isNoStudentAnswer(userOption);
+
     const qPart = questionText
-        ? `The question is: "${questionText}".`
-        : `(The question text was not available — work with just the answer context below.)`;
-    const uPart =
-        userOption && userOption !== 'nothing (student skipped this question)'
-            ? `The student selected: "${userOption}".`
-            : `The student did not answer (skipped).`;
-    return `You are an expert teacher and exam coach for medical physics and radiation therapy board exams. ${qPart} The correct answer is: "${correctOption}". ${uPart} In 2-3 clear sentences: (1) explain why "${correctOption}" is the right answer, and (2) if the student answered, explain why their choice was wrong. Use simple language. If the question text is unavailable, still explain the concept behind the correct answer as best you can. If the question or options appear fundamentally incorrect, clearly flag it for the student.`;
+        ? `QUESTION:\n"""${questionText}"""`
+        : `CONTEXT: The full question stem was not transmitted. Teach from the keyed correct option and any implied topic — still be specific and exam-useful.`;
+
+    const attemptPart = noAnswer
+        ? [
+              'ATTEMPT: The learner did not submit an answer (skipped or timed out — very common in practice mode).',
+              'They are reading this to learn — not to be judged.',
+          ].join('\n')
+        : [
+              'ATTEMPT: The learner chose this option (may be option label or full text):',
+              `"""${String(userOption).trim()}"""`,
+              'They may be wrong, but they showed up to practice — honour that.',
+          ].join('\n');
+
+    const voiceBlock = [
+        'VOICE & TONE (critical):',
+        '- Sound like a real senior mentor: warm, conversational, a little encouraging — never stiff, never like a FAQ bot.',
+        '- Do NOT use robotic outlines such as "(1) ... (2) ..." or "Point 1 / Point 2". Use natural short paragraphs.',
+        '- Absolutely FORBIDDEN phrases (do not use or paraphrase closely): "Unfortunately", "the student\'s answer is not provided", "answer is missing", "cannot provide feedback", "general guidance", "if the answer is incorrect it is likely because they did not read carefully", "as an AI", perfunctory apologies.',
+        '- Never scold, shame, or imply laziness. Exams are hard; practice in the app is already a win.',
+        '',
+        'STRUCTURE — weave all of this into flowing prose (do not label sections in your answer):',
+        '- Start with a brief human opening: one line that normalises the situation and sets a positive tone.',
+        '- Give the core teaching: why the keyed correct answer is right, with the clinical or exam reasoning that separates it from distractors.',
+        noAnswer
+            ? '- They skipped — do not dwell on the blank; frame it as locking the concept in before the next attempt.'
+            : '- They were wrong — briefly name the trap or misconception their option often reflects, without making it personal.',
+        '- Include a revision map: name 1–2 concrete study anchors they can open next — e.g. textbook section / unit (dosimetry, ionisation chambers & detectors, QA, brachytherapy physics, radiobiology, imaging, regulations). Infer the most likely chapter theme from the question and correct key if needed.',
+        '- End with an upbeat closer: tie effort to progress and gently encourage another round of practice in AIPC (mock tests, question bank, Solutions review) — sound like a coach, not marketing.',
+        '',
+        'Length: about 160–260 words unless the idea truly needs one more short sentence. Plain text only; no markdown headings or bullet labels like "Summary:".',
+    ].join('\n');
+
+    return [
+        'You are AIPC\'s AI Tutor — a gifted board-exam mentor in medical physics, radiation therapy, imaging physics, and adjacent clinical physics MCQs.',
+        'Your job is to teach, motivate, and steer revision so the learner performs better on the next attempt and keeps building the habit of practice in the app.',
+        '',
+        qPart,
+        '',
+        `KEYED CORRECT ANSWER:\n"""${String(correctOption || 'the correct option').trim()}"""`,
+        '',
+        attemptPart,
+        '',
+        voiceBlock,
+        '',
+        'If stems/options look internally inconsistent, mention it once in passing and still teach confidently from the keyed correct answer.',
+    ].join('\n');
 };
 
 // ── Low-level HTTP: one key per call ─────────────────────────────────────────
@@ -59,8 +130,8 @@ const groqRequest = async (prompt, apiKey, modelId) => {
         {
             model: mid,
             messages: [{ role: 'user', content: prompt }],
-            max_tokens: 350,
-            temperature: 0.65,
+            max_tokens: 480,
+            temperature: 0.64,
         },
         {
             headers: {
@@ -100,8 +171,8 @@ const geminiRequest = async (prompt, apiKey, modelId) => {
         {
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
-                maxOutputTokens: 350,
-                temperature: 0.65,
+                maxOutputTokens: 480,
+                temperature: 0.64,
             },
         },
         {
@@ -139,7 +210,8 @@ const openRouterRequest = async (prompt, apiKey, modelId) => {
         {
             model: mid,
             messages: [{ role: 'user', content: prompt }],
-            max_tokens: 350,
+            max_tokens: 480,
+            temperature: 0.64,
         },
         {
             headers: {
@@ -181,8 +253,8 @@ const sambaNovaRequest = async (prompt, apiKey, modelId) => {
         {
             model: mid,
             messages: [{ role: 'user', content: prompt }],
-            max_tokens: 350,
-            temperature: 0.65,
+            max_tokens: 480,
+            temperature: 0.64,
         },
         {
             headers: {
@@ -302,7 +374,7 @@ export const getAIExplanation = async ({ questionText, correctOption, userOption
 
     if (!providers.length) {
         console.error('💀 [AITutor] No active providers in AiProviderConfig.');
-        throw new Error('Today free limit is over, retry tomorrow');
+        throw new Error('AI tutor has no active providers configured.');
     }
 
     for (let i = 0; i < providers.length; i += 1) {
@@ -339,15 +411,23 @@ export const getAIExplanation = async ({ questionText, correctOption, userOption
             console.log(`🏆 [Gateway] Success: ${providerName}\n`);
             return { explanationText, generatedBy: providerName };
         } catch (err) {
+            const detail =
+                err.response?.data?.error?.message ||
+                err.response?.data?.message ||
+                err.message ||
+                String(err);
             if (err.code === ALL_KEYS_EXHAUSTED) {
-                console.warn(`⚠️  [Gateway ${i + 1}/${providers.length}] ${providerName} — all keys exhausted, incrementing errorCount.`);
+                console.warn(
+                    `⚠️  [Gateway ${i + 1}/${providers.length}] ${providerName} — all keys exhausted (${detail}), incrementing errorCount.`
+                );
                 await AiProviderConfig.updateOne({ _id }, { $inc: { errorCount: 1 } });
-                continue;
+            } else {
+                console.warn(`⚠️  [Gateway ${i + 1}/${providers.length}] ${providerName} failed — ${detail}`);
             }
-            throw err;
+            continue;
         }
     }
 
     console.error('💀 [Gateway] All configured providers failed or were skipped.');
-    throw new Error('Today free limit is over, retry tomorrow');
+    throw new Error('All AI providers failed. Please try again shortly.');
 };
