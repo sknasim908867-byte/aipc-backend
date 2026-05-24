@@ -21,7 +21,7 @@
  *   GET  /admin/users/:id/student-audit    — full student audit (device, logins, aggregates, events)
  *   GET  /admin/users/:id/psych-profile    — behavioral psych profile + decompressed detail
  *   DELETE /admin/users/:id/activity       — clear activity log
- *   DELETE /admin/users/:id                 — soft-delete user (anonymize + ban + revoke sessions)
+ *   DELETE /admin/users/:id                 — permanent delete (user + related data)
  *   POST /admin/users/:id/devices/block    — block a device id; revoke sessions; drop FCM for that device
  *   POST /admin/users/:id/devices/unblock  — unblock device id
  *   GET  /admin/activity                   — global recent activity feed
@@ -38,7 +38,16 @@
 
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import geoip from 'geoip-lite';
+// geoip-lite lazy-loaded: admin world map only, no startup cost
+import { createRequire as _crAdmin } from 'module';
+const _cjsAdmin = _crAdmin(import.meta.url);
+let _geoipAdmin = null;
+const _getGeoipAdmin = () => {
+    if (!_geoipAdmin) {
+        try { _geoipAdmin = _cjsAdmin('geoip-lite'); } catch { _geoipAdmin = { lookup: () => null }; }
+    }
+    return _geoipAdmin;
+};
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -59,6 +68,7 @@ import {
     cacheUserMeta, getCachedMeta, getOnlineUsers, getGlobalStats, ACT,
 } from '../services/activityTracker.js';
 import { SecurityController, isStaffAdmin } from '../middleware/authMiddleware.js';
+import { invalidateAuthUserCache } from '../utils/authUserCache.js';
 import HybridCache from '../config/cacheConfig.js';
 import { SystemDiagnostics } from '../services/hybridDb.js';
 import { notifyUserDeleted, sendMulticastPush } from '../services/pushNotification.js';
@@ -69,6 +79,7 @@ import { adminGenerateKbcAiPreview } from '../services/kbcQuizService.js';
 import { getAdminPsychProfile } from '../services/PsychProfilerService.js';
 import { logAdminAction } from '../services/adminAuditLog.js';
 import { detachUserFromSocialGraph } from '../utils/socialGraphCleanup.js';
+import { purgeUserData } from '../utils/purgeUserData.js';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
 import zlib from 'zlib';
 
@@ -606,7 +617,10 @@ export const getNewUsersToday = async (req, res) => {
                 ...filterTime,
                 accountDeletedAt: null,
             })
-                .select('userId name email phone createdAt photoUrl isPremium isBanned')
+                .select(
+                    'userId name email phone createdAt photoUrl isPremium isBanned ' +
+                    'state location age gender targetExams isProfileComplete appLanguage preferredLanguage hasCompletedOnboardingDiagnostic',
+                )
                 .sort({ createdAt: -1 })
                 .limit(500)
                 .lean(),
@@ -735,7 +749,10 @@ export const getUsers = async (req, res) => {
 
         const [users, total] = await Promise.all([
             User.find(filter)
-                .select('userId name email phone role isPremium subscriptionPlan isBanned goldBalance silverBalance lastActive createdAt photoUrl')
+                .select(
+                    'userId name email phone role isPremium subscriptionPlan isBanned goldBalance silverBalance lastActive createdAt photoUrl ' +
+                    'state location age gender targetExams isProfileComplete appLanguage preferredLanguage hasCompletedOnboardingDiagnostic',
+                )
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
@@ -770,20 +787,21 @@ export const getUserDetail = async (req, res) => {
         const filter = adminTargetUserFilter(req.params.id);
         if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
 
-        const selectWithFcm =
-            '-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v +fcmTokens';
-        let user;
-        try {
-            user = await User.findOne(filter).select(selectWithFcm).lean();
-        } catch (inner) {
-            // Rare: legacy/corrupt fcmTokens shape can break Map casting — still return the user without devices.
-            console.warn('[getUserDetail] Query with fcmTokens failed:', inner?.message);
-            user = await User.findOne(filter)
-                .select('-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v')
-                .lean();
+        const selectBase =
+            '-password -googleId -loginHistory -resetPasswordToken -resetPasswordExpire -__v';
+        let user = await User.findOne(filter).select(selectBase).lean();
+
+        if (!user) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
-        if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+        // fcmTokens is select:false — fetch device ids in a separate projection (cannot mix + and - in one select).
+        try {
+            const tokDoc = await User.findOne(filter).select('+fcmTokens').lean();
+            if (tokDoc?.fcmTokens != null) user.fcmTokens = tokDoc.fcmTokens;
+        } catch (inner) {
+            console.warn('[getUserDetail] fcmTokens lookup failed:', inner?.message);
+        }
 
         if (user.accountDeletedAt) {
             return res.status(404).json({ success: false, message: 'User not found.' });
@@ -803,12 +821,21 @@ export const getUserDetail = async (req, res) => {
         }
         delete user.fcmTokens;
 
-        // Fetch Redis data in parallel
-        const [cachedWallet, actCount, recentActivity] = await Promise.all([
-            getCachedWallet(user._id.toString()),
-            countActivity(user._id.toString()),
-            getActivity(user._id.toString(), 10),
-        ]);
+        const uid = user._id.toString();
+
+        // Fetch Redis data in parallel (never fail the whole request if Redis is down)
+        let cachedWallet = null;
+        let actCount = 0;
+        let recentActivity = [];
+        try {
+            [cachedWallet, actCount, recentActivity] = await Promise.all([
+                getCachedWallet(uid),
+                countActivity(uid),
+                getActivity(uid, 10),
+            ]);
+        } catch (redisErr) {
+            console.warn('[getUserDetail] Redis activity/wallet:', redisErr?.message || redisErr);
+        }
 
         // Cache user meta for future list lookups
         cacheUserMeta(user._id.toString(), user).catch(() => {});
@@ -829,7 +856,8 @@ export const getUserDetail = async (req, res) => {
             },
         });
     } catch (err) {
-        res.status(500).json({ success: false, message: err.message });
+        console.error('[getUserDetail]', err?.message || err);
+        res.status(500).json({ success: false, message: err?.message || 'Server error.' });
     }
 };
 
@@ -844,8 +872,9 @@ export const getUserDetail = async (req, res) => {
 export const updateUser = async (req, res) => {
     const EDITABLE = [
         'name', 'phone', 'email', 'role', 'subscriptionPlan', 'isPremium', 'subscriptionExp',
-        'isVerified', 'isProfileComplete', 'targetExams',
+        'isVerified', 'isProfileComplete', 'hasCompletedOnboardingDiagnostic', 'targetExams',
         'state', 'location', 'age', 'gender', 'bio', 'fcmToken',
+        'appLanguage', 'preferredLanguage',
         'walletBalance', 'goldBalance', 'silverBalance',
     ];
     try {
@@ -880,7 +909,10 @@ export const updateUser = async (req, res) => {
 
         res.json({ success: true, user });
     } catch (err) {
-        res.status(500).json({ success: false, message: err.message });
+        console.error('[updateUser]', err?.message || err);
+        const msg = err?.message || 'Server error.';
+        const status = err?.name === 'ValidationError' ? 400 : 500;
+        res.status(status).json({ success: false, message: msg });
     }
 };
 
@@ -1010,6 +1042,7 @@ export const banUser = async (req, res) => {
 
         // Sync to in-memory security store (instant effect on all active tokens)
         SecurityController.banUser(mongoId);
+        invalidateAuthUserCache(mongoId);
 
         logActivity(mongoId, ACT.BAN, {
             reason:    req.body.reason || 'Admin action',
@@ -1063,6 +1096,7 @@ export const unbanUser = async (req, res) => {
 
         const mongoId = user._id.toString();
 
+        // Clears in-memory ban set, token revocation floor (e.g. after device block), and auth cache.
         SecurityController.unbanUser(mongoId);
 
         logActivity(mongoId, ACT.UNBAN, { unbannedBy: req.user.id }).catch(() => {});
@@ -1092,12 +1126,18 @@ export const blockUserDevice = async (req, res) => {
 
         const mongoId = user._id.toString();
 
-        await User.findOneAndUpdate(filter, {
-            $addToSet: { blockedDeviceIds: safe },
-            $unset: { [`fcmTokens.${safe}`]: '' },
-        });
+        const updated = await User.findOneAndUpdate(
+            filter,
+            {
+                $addToSet: { blockedDeviceIds: safe },
+                $unset: { [`fcmTokens.${safe}`]: '' },
+                $inc: { tokenVersion: 1 },
+            },
+            { new: true }
+        ).select('tokenVersion').lean();
 
-        SecurityController.revokeUserTokens(mongoId, 999);
+        const newVersion = Number(updated?.tokenVersion) || 1;
+        SecurityController.revokeUserTokens(mongoId, newVersion);
 
         logActivity(mongoId, ACT.PROFILE_UPDATE, {
             action: 'ADMIN_DEVICE_BLOCKED',
@@ -1137,6 +1177,8 @@ export const unblockUserDevice = async (req, res) => {
 
         await User.findOneAndUpdate(filter, { $pull: { blockedDeviceIds: safe } });
 
+        SecurityController.clearTokenRevocation(mongoId);
+
         logActivity(mongoId, ACT.PROFILE_UPDATE, {
             action: 'ADMIN_DEVICE_UNBLOCKED',
             deviceId: safe,
@@ -1158,7 +1200,7 @@ export const unblockUserDevice = async (req, res) => {
 
 /**
  * DELETE /admin/users/:id
- * Soft-delete: anonymize profile, ban, revoke tokens (same spirit as self-service DELETE /auth/account).
+ * Permanent delete: removes User document and related data (results, posts, wallet, etc.).
  */
 export const deleteUserAdmin = async (req, res) => {
     try {
@@ -1167,7 +1209,7 @@ export const deleteUserAdmin = async (req, res) => {
         const filter = adminTargetUserFilter(req.params.id);
         if (!filter) return res.status(400).json({ success: false, message: 'Invalid user id.' });
 
-        const target = await User.findOne(filter).select('role name email').lean();
+        const target = await User.findOne(filter).select('role name email userId accountDeletedAt').lean();
         if (!target) return res.status(404).json({ success: false, message: 'User not found.' });
 
         const targetMongoId = target._id.toString();
@@ -1179,43 +1221,33 @@ export const deleteUserAdmin = async (req, res) => {
             return res.status(403).json({ success: false, message: 'Staff admin accounts cannot be deleted this way.' });
         }
 
-        const random = crypto.randomBytes(32).toString('hex');
-        const hashed = await bcrypt.hash(random, 10);
-        const idPart = targetMongoId.replace(/[^a-f0-9]/gi, '');
-        const deletedEmail = `del_${idPart}_${Date.now()}@invalid.co`;
+        const purge = await purgeUserData(target);
 
-        await User.findOneAndUpdate(filter, {
-            $set: {
-                isBanned: true,
-                accountDeletedAt: new Date(),
-                email: deletedEmail,
-                name: 'Deleted User',
-                password: hashed,
-                banReason: 'Admin deleted account',
-                authSource: 'local',
-                followers: [],
-                following: [],
-                blockedUsers: [],
-            },
-            $unset: { phone: '', fcmToken: '', fcmTokens: '', googleId: '' },
-        });
-
-        detachUserFromSocialGraph(targetMongoId).catch(() => {});
-
-        SecurityController.banUser(targetMongoId);
-        SecurityController.revokeUserTokens(targetMongoId, 999);
+        if (!purge.userDeleted) {
+            return res.status(500).json({
+                success: false,
+                message: 'User data was partially removed but the account record could not be deleted. Try again.',
+            });
+        }
 
         logActivity(targetMongoId, ACT.PROFILE_UPDATE, {
-            action: 'ADMIN_USER_DELETE',
+            action: 'ADMIN_USER_DELETE_PERMANENT',
             by: req.user.id,
         }).catch(() => {});
 
-        logAdminAction(req, 'USER_DELETE', { targetUserId: targetMongoId });
+        logAdminAction(req, 'USER_DELETE', {
+            targetUserId: targetMongoId,
+            permanent: true,
+            name: target.name,
+        });
 
-        invalidateWallet(targetMongoId).catch(() => {});
-
-        res.json({ success: true, message: 'User account removed from the directory.' });
+        res.json({
+            success: true,
+            message: `User "${target.name}" and all associated data were permanently deleted.`,
+            purgeSummary: purge.steps.filter((s) => s.ok).length,
+        });
     } catch (err) {
+        console.error('[deleteUserAdmin]', err?.message || err);
         res.status(500).json({ success: false, message: err.message });
     }
 };
@@ -1531,7 +1563,20 @@ export const getStudentAudit = async (req, res) => {
                 lastLogin: user.lastLogin,
                 state: user.state,
                 location: user.location,
+                age: user.age ?? null,
+                gender: user.gender || user.profile?.gender || '',
                 targetExams: user.targetExams || [],
+                isProfileComplete: user.isProfileComplete === true,
+                appLanguage: user.appLanguage || 'en',
+                preferredLanguage: user.preferredLanguage || '',
+                hasCompletedOnboardingDiagnostic: user.hasCompletedOnboardingDiagnostic === true,
+                onboardingDiagnosticBankId: user.onboardingDiagnosticBankId
+                    ? String(user.onboardingDiagnosticBankId)
+                    : null,
+                onboardingDiagnosticResultId: user.onboardingDiagnosticResultId
+                    ? String(user.onboardingDiagnosticResultId)
+                    : null,
+                deviceInfo: user.deviceInfo || null,
                 bio: user.bio,
                 deviceFingerprint: user.deviceFingerprint || null,
                 profile: user.profile || null,
@@ -1544,7 +1589,6 @@ export const getStudentAudit = async (req, res) => {
                 assistantName: user.assistantName || '',
                 customAiName: user.customAiName || '',
                 preferredTitle: user.preferredTitle || '',
-                preferredLanguage: user.preferredLanguage || '',
             },
             loginHistory: [...(user.loginHistory || [])].reverse(),
             mongoAnalytics: {
@@ -1698,7 +1742,7 @@ export const getUsersGeoMap = async (req, res) => {
                 const cleanIp = rawIp.replace(/^::ffff:/, '');
                 if (cleanIp && cleanIp !== '127.0.0.1' && cleanIp !== '::1') {
                     try {
-                        const g = geoip.lookup(cleanIp);
+                        const g = _getGeoipAdmin().lookup(cleanIp);
                         if (g?.ll && g.ll.length >= 2) {
                             lat = g.ll[0];
                             lng = g.ll[1];
