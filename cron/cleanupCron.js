@@ -1,6 +1,10 @@
 import cron from "node-cron";
 import Story from "../models/Story.js";
 import FeedPost from "../models/FeedPost.js";
+import StoryView from "../models/StoryView.js";
+import Post from "../models/Post.js";
+import UserBehavior from "../models/UserBehavior.js";
+import User from "../models/userModel.js";
 import {
     purgeStoryMediaFromR2,
     deleteFileFromR2,
@@ -163,8 +167,128 @@ async function runOrphanR2StoriesCleanup() {
     }
 }
 
+/** @type {import("node-cron").ScheduledTask | null} */
+let deletedUserFeedCleanupTask = null;
+/** @type {import("node-cron").ScheduledTask | null} */
+let oldBehaviorCleanupTask = null;
+/** Study Journey — backup purge for data older than 90 days (TTL indexes are primary). */
+export async function runStudyJourneyDataPurge() {
+    try {
+        const { default: StudyDailyLog } = await import("../models/StudyDailyLog.js");
+        const { default: StudyDuel } = await import("../models/StudyDuel.js");
+        const { default: StudyJourneyEvent } = await import("../models/StudyJourneyEvent.js");
+        const cutoff = new Date(Date.now() - 90 * 86400000);
+        const [logs, duels, events, squadBattles] = await Promise.all([
+            StudyDailyLog.deleteMany({ createdAt: { $lt: cutoff } }),
+            StudyDuel.deleteMany({ createdAt: { $lt: cutoff } }),
+            StudyJourneyEvent.deleteMany({ createdAt: { $lt: cutoff } }),
+            import("../models/StudySquadBattle.js").then((m) =>
+                m.default.deleteMany({ createdAt: { $lt: cutoff } })
+            ),
+        ]);
+        const total = (logs.deletedCount || 0) + (duels.deletedCount || 0) + (events.deletedCount || 0)
+            + (squadBattles.deletedCount || 0);
+        if (total > 0) {
+            console.log(
+                `[cron/study-journey] Purged ${logs.deletedCount} logs, ${duels.deletedCount} duels, ` +
+                `${events.deletedCount} events, ${squadBattles.deletedCount || 0} squad battles (>90d).`
+            );
+        }
+    } catch (e) {
+        console.error("[cron/study-journey] Purge error:", e?.message || e);
+    }
+}
+
+/** @type {import("node-cron").ScheduledTask | null} */
+let studyJourneyPurgeTask = null;
+
+
+/**
+ * Daily 02:00 UTC: delete FeedPost + Post records that belong to soft-deleted accounts,
+ * and remove their StoryView records. Prevents ghost data from deleted users appearing
+ * in feeds, story trays, or engagement stats.
+ */
+async function runDeletedUserFeedCleanup() {
+    const deletedUsers = await User.find(
+        { accountDeletedAt: { $ne: null } },
+        { _id: 1 },
+    )
+        .limit(1000)
+        .lean();
+
+    if (!deletedUsers.length) return;
+
+    const deletedIds = deletedUsers.map((u) => u._id);
+
+    const [fpResult, postResult, viewResult] = await Promise.allSettled([
+        FeedPost.deleteMany({ userId: { $in: deletedIds } }),
+        Post.updateMany(
+            { author: { $in: deletedIds }, isDeleted: false },
+            { $set: { isDeleted: true, isHidden: true } },
+        ),
+        StoryView.deleteMany({ viewerId: { $in: deletedIds } }),
+    ]);
+
+    const fpDel = fpResult.value?.deletedCount ?? 0;
+    const postUpd = postResult.value?.modifiedCount ?? 0;
+    const viewDel = viewResult.value?.deletedCount ?? 0;
+
+    if (fpDel || postUpd || viewDel) {
+        console.log(
+            `[cron/deleted-cleanup] FeedPosts removed: ${fpDel}, Posts hidden: ${postUpd}, ` +
+            `StoryViews removed: ${viewDel} (${deletedIds.length} deleted accounts).`,
+        );
+    }
+}
+
+/**
+ * Daily 03:00 UTC: remove UserBehavior records older than 60 days.
+ * Keeps the behavior collection lean so feed-ranking queries stay fast.
+ */
+async function runOldBehaviorCleanup() {
+    const cutoff = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
+    try {
+        const result = await UserBehavior.deleteMany({ createdAt: { $lt: cutoff } });
+        if (result.deletedCount > 0) {
+            console.log(`[cron/behavior-cleanup] Removed ${result.deletedCount} UserBehavior records older than 60 days.`);
+        }
+    } catch (e) {
+        console.error("[cron/behavior-cleanup] Job error:", e?.message || e);
+    }
+}
+
+/**
+ * Daily 03:30 UTC: delete orphaned FeedPost documents — no matching Story AND no matching Post,
+ * AND created more than 30 days ago (i.e. the Mongo TTL should have handled them but didn't).
+ */
+async function runOrphanFeedPostCleanup() {
+    const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    try {
+        const cursor = FeedPost.find({
+            createdAt: { $lt: cutoff },
+            storyId: null,
+            postId: null,
+        })
+            .select("_id")
+            .cursor({ batchSize: 100 });
+
+        let removed = 0;
+        for await (const doc of cursor) {
+            await FeedPost.findByIdAndDelete(doc._id);
+            removed += 1;
+        }
+        await cursor.close().catch(() => {});
+        if (removed) console.log(`[cron/orphan-feedpost] Removed ${removed} orphaned FeedPost record(s).`);
+    } catch (e) {
+        console.error("[cron/orphan-feedpost] Job error:", e?.message || e);
+    }
+}
+
 /**
  * Hourly: R2 delete (source file + `stories/hls/{id}/`) + Mongo remove for expired stories (`expiresAt` TTL).
+ * Daily 02:00 UTC: ghost-data cleanup for deleted users.
+ * Daily 03:00 UTC: old UserBehavior cleanup.
+ * Daily 03:30 UTC: orphaned FeedPost cleanup.
  * Daily 05:30 UTC: orphan R2 cleanup after Mongo TTL removals.
  */
 export function startStoryCleanupCron() {
@@ -190,7 +314,47 @@ export function startStoryCleanupCron() {
             { timezone: "UTC" }
         );
     }
-    console.log("⏰ [cron] Story cleanup (hourly) + R2 orphan scan (daily 05:30 UTC) scheduled.");
+    if (!deletedUserFeedCleanupTask) {
+        deletedUserFeedCleanupTask = cron.schedule(
+            "0 2 * * *",
+            () => {
+                runDeletedUserFeedCleanup().catch((e) => {
+                    console.error("[cron/deleted-cleanup] Job error:", e?.message || e);
+                });
+            },
+            { timezone: "UTC" }
+        );
+    }
+    if (!oldBehaviorCleanupTask) {
+        oldBehaviorCleanupTask = cron.schedule(
+            "0 3 * * *",
+            () => {
+                runOldBehaviorCleanup().catch(() => {});
+            },
+            { timezone: "UTC" }
+        );
+        cron.schedule(
+            "30 3 * * *",
+            () => {
+                runOrphanFeedPostCleanup().catch(() => {});
+            },
+            { timezone: "UTC" }
+        );
+    }
+    if (!studyJourneyPurgeTask) {
+        studyJourneyPurgeTask = cron.schedule(
+            "0 4 * * *",
+            () => {
+                runStudyJourneyDataPurge().catch(() => {});
+            },
+            { timezone: "UTC" }
+        );
+    }
+    console.log(
+        "⏰ [cron] Story cleanup (hourly) · Deleted-user feed cleanup (02:00 UTC) · " +
+        "Behavior cleanup (03:00 UTC) · Orphan FeedPost cleanup (03:30 UTC) · " +
+        "Study Journey purge (04:00 UTC) · R2 orphan scan (05:30 UTC) scheduled."
+    );
 }
 
 export function stopStoryCleanupCron() {
@@ -198,4 +362,19 @@ export function stopStoryCleanupCron() {
     storyCleanupTask = null;
     r2OrphanCleanupTask?.stop();
     r2OrphanCleanupTask = null;
+    deletedUserFeedCleanupTask?.stop();
+    deletedUserFeedCleanupTask = null;
+    oldBehaviorCleanupTask?.stop();
+    oldBehaviorCleanupTask = null;
+    studyJourneyPurgeTask?.stop();
+    studyJourneyPurgeTask = null;
 }
+
+/** Admin-triggered runs — same logic as cron jobs (safe to call manually). */
+export {
+    runExpiredStoryCleanup,
+    runDeletedUserFeedCleanup,
+    runOldBehaviorCleanup,
+    runOrphanFeedPostCleanup,
+    runOrphanR2StoriesCleanup,
+};

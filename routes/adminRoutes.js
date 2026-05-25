@@ -74,6 +74,7 @@ import {
     proxyPutLiveAppPublicSettings,
 } from '../controllers/agoraLiveProxyController.js';
 import { getAiUsageSummary, getIapSummary } from '../controllers/adminAnalyticsController.js';
+import { getAiMcqUsageSummary } from '../controllers/aiMcqAdminController.js';
 import {
     uploadZipMiddleware,
     uploadAsset,
@@ -91,11 +92,17 @@ import {
     getAiTokenStatsHandler,
     resetAiTokenStatsHandler,
 } from '../controllers/adminAiController.js';
+import {
+    postAdminPyqBulkImport,
+    postAdminPyqBackfillEmbeddings,
+} from '../controllers/adminPyqController.js';
 import { listAdminQuestionReports, patchAdminQuestionReport } from '../controllers/reportController.js';
 import {
     listAdminUserReports,
     listAdminPostReports,
     listAdminBlocks,
+    listAdminExamCountdownReviews,
+    resolveAdminExamCountdownReview,
 } from '../controllers/adminModerationController.js';
 import { listSupportTickets, patchSupportTicket } from '../controllers/adminSupportTicketController.js';
 import {
@@ -109,6 +116,9 @@ import {
   listAppCrashes,
   listAppCrashUserSummary,
   deleteAppCrash,
+  bulkDeleteAppCrashes,
+  deleteAllAppCrashes,
+  purgeNoiseAppCrashes,
 } from '../controllers/adminAppCrashController.js';
 import {
   adminCrashlyticsBqStatus,
@@ -128,9 +138,15 @@ import {
     adminSetEngagement,
     adminToggleHidePost,
     adminDeletePost,
+    adminListStories,
+    adminDeleteStory,
 } from '../controllers/adminEngagementController.js';
 import { getAdminAppContent, putAdminAppContent } from '../controllers/appContentAdminController.js';
 import { listKbcWinners, patchKbcWinner } from '../controllers/kbcWinnerAdminController.js';
+import {
+    getDynamicSystemConfig,
+    putDynamicSystemConfig,
+} from '../controllers/adminConfigController.js';
 
 const router = express.Router();
 
@@ -191,6 +207,8 @@ router.get('/kbc/banks', isAdmin, getAdminKbcBanks);
 router.post('/kbc/banks', isAdmin, postAdminKbcBanks);
 router.post('/kbc/clear-progress', isAdmin, postAdminKbcClearProgress);
 router.get('/server-logs', isAdmin, getAdminServerLogs);
+router.post('/pyq/import', isAdmin, postAdminPyqBulkImport);
+router.post('/pyq/backfill-embeddings', isAdmin, postAdminPyqBackfillEmbeddings);
 
 router.use(adminPanel);
 
@@ -282,6 +300,9 @@ router.patch('/support-tickets/:id', requireAdminPermission('support'), patchSup
 router.get('/app-content', requireAdminPermission('settings'), getAdminAppContent);
 router.put('/app-content', requireAdminPermission('settings'), putAdminAppContent);
 
+router.get('/system-config/dynamic', requireAdminPermission('settings'), getDynamicSystemConfig);
+router.put('/system-config/dynamic', requireAdminPermission('settings'), putDynamicSystemConfig);
+
 // ── Question issue reports (embedded bank questions) ──────────────────────────
 router.get('/reports', requireAdminPermission('moderation'), listAdminQuestionReports);
 router.patch('/reports/:id', requireAdminPermission('moderation'), patchAdminQuestionReport);
@@ -289,6 +310,8 @@ router.patch('/reports/:id', requireAdminPermission('moderation'), patchAdminQue
 // ── User moderation: reports + feed post reports + blocks ─────────────────────
 router.get('/user-reports', requireAdminPermission('moderation'), listAdminUserReports);
 router.get('/post-reports', requireAdminPermission('moderation'), listAdminPostReports);
+router.get('/exam-countdown-reviews', requireAdminPermission('moderation'), listAdminExamCountdownReviews);
+router.post('/exam-countdown/:postId/resolve', requireAdminPermission('moderation'), resolveAdminExamCountdownReview);
 router.get('/user-blocks', requireAdminPermission('moderation'), listAdminBlocks);
 
 // ── Results ───────────────────────────────────────────────────────────────────
@@ -312,6 +335,9 @@ router.get(
   listAppCrashUserSummary
 );
 router.get('/app-crashes', requireAdminPermission('analytics'), listAppCrashes);
+router.post('/app-crashes/bulk-delete', requireAdminPermission('analytics'), bulkDeleteAppCrashes);
+router.delete('/app-crashes/all', requireAdminPermission('analytics'), deleteAllAppCrashes);
+router.delete('/app-crashes/noise', requireAdminPermission('analytics'), purgeNoiseAppCrashes);
 router.delete('/app-crashes/:id', requireAdminPermission('analytics'), deleteAppCrash);
 
 // ── Firebase Crashlytics (BigQuery export — native SDK crashes / ANRs / non-fatals) ──
@@ -353,6 +379,7 @@ router.put('/live-app-public-settings', requireAdminPermission('settings'), prox
 
 // ── Usage & IAP analytics (main API DB) ───────────────────────────────────────
 router.get('/ai-usage/summary', requireAdminPermission('analytics'), getAiUsageSummary);
+router.get('/ai-mcq/summary', requireAdminPermission('analytics'), getAiMcqUsageSummary);
 router.get('/iap/summary', requireAdminPermission('analytics'), getIapSummary);
 
 // ── OTA assets (ZIP → R2 raw buffer; client extracts) ─────────────────────────
@@ -365,6 +392,8 @@ router.post('/publish', requireAdminPermission('content'), handlePublishUpload, 
 
 // ── Feed Post Engagement (manual admin control) ───────────────────────────────
 router.get('/posts',                    requireAdminPermission('moderation'), adminListPosts);
+router.get('/stories',                  requireAdminPermission('moderation'), adminListStories);
+router.delete('/stories/:storyId',      requireAdminPermission('moderation'), adminDeleteStory);
 router.get('/posts/:id',                requireAdminPermission('moderation'), adminGetPost);
 router.post('/posts/:id/engagement',    requireAdminPermission('moderation'), adminSetEngagement);
 router.patch('/posts/:id/hide',         requireAdminPermission('moderation'), adminToggleHidePost);
@@ -375,5 +404,57 @@ router.get('/coin-offers',        requireAdminPermission('settings'), adminGetAl
 router.post('/coin-offers',       requireAdminPermission('settings'), createCoinOffer);
 router.put('/coin-offers/:id',    requireAdminPermission('settings'), updateCoinOffer);
 router.delete('/coin-offers/:id', requireAdminPermission('settings'), deleteCoinOffer);
+
+// ── Motivation Script Management ──────────────────────────────────────────────
+import {
+    adminGetMotivationStats,
+    adminBulkGenerate,
+    adminListMotivationScripts,
+    adminPatchMotivationScript,
+} from '../controllers/motivationAdminController.js';
+
+router.get ('/motivation/stats',           requireAdminPermission('settings'), adminGetMotivationStats);
+router.post('/motivation/bulk-generate',   requireAdminPermission('settings'), adminBulkGenerate);
+router.get ('/motivation/scripts',         requireAdminPermission('settings'), adminListMotivationScripts);
+router.patch('/motivation/scripts/:id',    requireAdminPermission('settings'), adminPatchMotivationScript);
+
+// ── Study Journey (admin control + analytics) ─────────────────────────────────
+import {
+    adminGetStudyJourneyConfig,
+    adminPutStudyJourneyConfig,
+    adminGetStudyJourneyStats,
+    adminGetStudyJourneyEvents,
+    adminGetStudyJourneyUsers,
+    adminResetUserStudyJourney,
+    adminPurgeOldStudyJourneyData,
+} from '../controllers/studyJourneyAdminController.js';
+
+router.get('/study-journey/config', requireAdminPermission('settings'), adminGetStudyJourneyConfig);
+router.put('/study-journey/config', requireAdminPermission('settings'), adminPutStudyJourneyConfig);
+router.get('/study-journey/stats', requireAdminPermission('analytics'), adminGetStudyJourneyStats);
+router.get('/study-journey/events', requireAdminPermission('analytics'), adminGetStudyJourneyEvents);
+router.get('/study-journey/users', requireAdminPermission('analytics'), adminGetStudyJourneyUsers);
+router.post('/study-journey/users/:userId/reset', requireAdminPermission('users'), adminResetUserStudyJourney);
+router.post('/study-journey/purge', requireAdminPermission('settings'), adminPurgeOldStudyJourneyData);
+
+import {
+    adminPreviewJunkData,
+    adminPurgeJunkData,
+} from '../controllers/adminMaintenanceController.js';
+
+router.get('/maintenance/junk-preview', requireAdminPermission('settings'), adminPreviewJunkData);
+router.post('/maintenance/purge-junk', requireAdminPermission('settings'), adminPurgeJunkData);
+
+import {
+    adminGetFocusGuardConfig,
+    adminPutFocusGuardConfig,
+    adminGetFocusGuardStatsHandler,
+    adminGetFocusGuardUsersHandler,
+} from '../controllers/focusGuardAdminController.js';
+
+router.get('/focus-guard/config', requireAdminPermission('settings'), adminGetFocusGuardConfig);
+router.put('/focus-guard/config', requireAdminPermission('settings'), adminPutFocusGuardConfig);
+router.get('/focus-guard/stats', requireAdminPermission('analytics'), adminGetFocusGuardStatsHandler);
+router.get('/focus-guard/users', requireAdminPermission('analytics'), adminGetFocusGuardUsersHandler);
 
 export default router;
