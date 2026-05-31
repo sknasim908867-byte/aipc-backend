@@ -76,6 +76,11 @@ import {
 import { getAiUsageSummary, getIapSummary } from '../controllers/adminAnalyticsController.js';
 import { getAiMcqUsageSummary } from '../controllers/aiMcqAdminController.js';
 import {
+    getAiActivitySummary,
+    getAiActivityUsers,
+    getAiActivityUserDetail,
+} from '../controllers/adminAiActivityController.js';
+import {
     uploadZipMiddleware,
     uploadAsset,
     listAssets,
@@ -380,6 +385,9 @@ router.put('/live-app-public-settings', requireAdminPermission('settings'), prox
 // ── Usage & IAP analytics (main API DB) ───────────────────────────────────────
 router.get('/ai-usage/summary', requireAdminPermission('analytics'), getAiUsageSummary);
 router.get('/ai-mcq/summary', requireAdminPermission('analytics'), getAiMcqUsageSummary);
+router.get('/ai-activity/summary', requireAdminPermission('analytics'), getAiActivitySummary);
+router.get('/ai-activity/users', requireAdminPermission('analytics'), getAiActivityUsers);
+router.get('/ai-activity/users/:id', requireAdminPermission('analytics'), getAiActivityUserDetail);
 router.get('/iap/summary', requireAdminPermission('analytics'), getIapSummary);
 
 // ── OTA assets (ZIP → R2 raw buffer; client extracts) ─────────────────────────
@@ -418,6 +426,14 @@ router.post('/motivation/bulk-generate',   requireAdminPermission('settings'), a
 router.get ('/motivation/scripts',         requireAdminPermission('settings'), adminListMotivationScripts);
 router.patch('/motivation/scripts/:id',    requireAdminPermission('settings'), adminPatchMotivationScript);
 
+import {
+    adminDailyExamPushStats,
+    adminTriggerDailyExamPush,
+} from '../controllers/dailyExamPushAdminController.js';
+
+router.get('/daily-exam-push/stats', requireAdminPermission('notifications'), adminDailyExamPushStats);
+router.post('/daily-exam-push/run', requireAdminPermission('notifications'), adminTriggerDailyExamPush);
+
 // ── Study Journey (admin control + analytics) ─────────────────────────────────
 import {
     adminGetStudyJourneyConfig,
@@ -440,10 +456,14 @@ router.post('/study-journey/purge', requireAdminPermission('settings'), adminPur
 import {
     adminPreviewJunkData,
     adminPurgeJunkData,
+    adminPreviewFeedDemoData,
+    adminPurgeFeedDemoData,
 } from '../controllers/adminMaintenanceController.js';
 
 router.get('/maintenance/junk-preview', requireAdminPermission('settings'), adminPreviewJunkData);
 router.post('/maintenance/purge-junk', requireAdminPermission('settings'), adminPurgeJunkData);
+router.get('/maintenance/feed-demo-preview', requireAdminPermission('moderation'), adminPreviewFeedDemoData);
+router.post('/maintenance/purge-feed-demo', requireAdminPermission('moderation'), adminPurgeFeedDemoData);
 
 import {
     adminGetFocusGuardConfig,
