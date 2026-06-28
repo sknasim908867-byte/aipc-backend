@@ -152,6 +152,104 @@ export const APP_CHEAT_SHEET = {
                 route: "/battles",
             }
         ),
+        createRule(
+            "pk-unlock-study-game",
+            "pk_battle_rules",
+            "Unlocking PK Battle (Study = Game)",
+            "Solve 10 real MCQs today from mocks, question bank, or Study Journey — then PK Battle and live duels unlock on the dashboard. This is real prep progress, not fake XP.",
+            {
+                keywords: ["pk", "unlock", "10 mcq", "study journey", "study game", "dashboard", "daily"],
+                screenHints: ["battles", "pk", "home", "studyjourney"],
+                actionText: "Open PK Battles",
+                route: "/battles",
+            }
+        ),
+        createRule(
+            "pk-quiz-timer",
+            "pk_battle_rules",
+            "PK quiz round timer",
+            "Each live PK quiz question runs on a 15-second server timer. Answers lock when time ends; correct answers are revealed after the round.",
+            {
+                keywords: ["pk", "timer", "15 seconds", "quiz", "round", "time"],
+                screenHints: ["battles", "pk", "live"],
+                actionText: "Open PK Battles",
+                route: "/battles",
+            }
+        ),
+    ],
+    ai_tutor_rules: [
+        createRule(
+            "ai-tutor-voice",
+            "ai_tutor_rules",
+            "AI Tutor voice explanations",
+            "After a mock, question bank MCQ, or PK round reveal, open AI Tutor for a step-by-step text explanation. Tap Listen and the same voice pipeline as Customer Support reads aloud in Hindi, English, Bengali, or your app language.",
+            {
+                keywords: ["ai tutor", "tutor", "voice", "listen", "tts", "speak", "explain", "hindi", "bengali", "bangla"],
+                screenHints: ["support", "exams", "question-bank", "pk", "analytics"],
+                actionText: "Open AI Support",
+                route: "/support",
+            }
+        ),
+        createRule(
+            "ai-tutor-languages",
+            "ai_tutor_rules",
+            "AI Tutor language choice",
+            "AI Tutor can reply and speak in English, Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia, Assamese, Urdu, and more — pick in voice settings or let the app detect from the question.",
+            {
+                keywords: ["language", "hindi", "bengali", "tamil", "telugu", "regional", "bangla", "marathi"],
+                screenHints: ["support", "settings", "profile"],
+                actionText: "Open Settings",
+                route: "/settings",
+            }
+        ),
+        createRule(
+            "kbc-quiz-ladder",
+            "ai_tutor_rules",
+            "Daily Quiz Ladder and KBC rules",
+            "Daily GK and Quiz Ladder offer 15 MCQs per IST day with safe zones at Q5, Q10, and Q15. Lifelines include 50:50, Gang Help, and AI Hint (optional voice clue). Daily GK hides the correct answer until you submit.",
+            {
+                keywords: ["kbc", "quiz ladder", "daily gk", "lifeline", "50:50", "gang help", "ai hint", "gold"],
+                screenHints: ["home", "kbc", "quiz"],
+                actionText: "Open Home",
+                route: "/home",
+            }
+        ),
+        createRule(
+            "study-journey-pk-unlock",
+            "ai_tutor_rules",
+            "Study Journey and PK unlock",
+            "Study Journey tracks your daily MCQ target and streak. MCQs from mocks, HUB, and Study Journey count toward the 10-question PK Battle unlock for the day.",
+            {
+                keywords: ["study journey", "streak", "daily target", "pk unlock", "10 mcq", "duel"],
+                screenHints: ["home", "studyjourney", "battles"],
+                actionText: "Open Home",
+                route: "/home",
+            }
+        ),
+        createRule(
+            "exam-challenge-friend",
+            "ai_tutor_rules",
+            "Challenge a friend after exam",
+            "After a mock result, use the challenge link to invite a friend to the same test or send a PK invite. Study Journey duels race 24-hour MCQ totals with one friend on the same exam.",
+            {
+                keywords: ["challenge", "friend", "invite", "mock link", "pk invite", "duel", "rematch"],
+                screenHints: ["challenges", "battles", "exams"],
+                actionText: "Open Challenges",
+                route: "/challenges",
+            }
+        ),
+        createRule(
+            "ai-customer-support",
+            "ai_tutor_rules",
+            "AI Customer Support in app",
+            "Open Customer Support from profile or More menu. Tap FAQ chips for mocks, wallet, PK, KBC, or type in your language. The assistant mirrors Hindi, Bengali, English, and regional languages; escalates to a human ticket when unsure.",
+            {
+                keywords: ["customer support", "support", "faq", "help", "ticket", "human", "assistant"],
+                screenHints: ["support", "profile"],
+                actionText: "Open AI Support",
+                route: "/support",
+            }
+        ),
     ],
     challenge_modes: [
         createRule(
@@ -407,6 +505,9 @@ function scoreRule(rule, query, currentScreen) {
         score += 4;
     }
     if (/\b(pk|battle|duel|opponent)\b/.test(normalizedQuery) && rule.category === "pk_battle_rules") {
+        score += 4;
+    }
+    if (/\b(tutor|voice|listen|kbc|quiz ladder|ai hint|explain)\b/.test(normalizedQuery) && rule.category === "ai_tutor_rules") {
         score += 4;
     }
     if (/\b(challenge|leaderboard|prize|entry)\b/.test(normalizedQuery) && rule.category === "challenge_modes") {
