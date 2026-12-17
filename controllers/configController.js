@@ -12,6 +12,7 @@
 
 import SystemConfig from "../models/SystemConfig.js";
 import { configService } from "../services/ConfigCache.js";
+import { refreshTutorEconomyCacheForEnvironment } from "../services/systemTutorConfig.js";
 
 /**
  * 🌍 PUBLIC: GET CONFIG
@@ -188,6 +189,13 @@ export const updateSystemConfig = async (req, res) => {
         }
 
         configService.clearCache(environment);
+
+        if (
+            Object.prototype.hasOwnProperty.call($set, "freeTutorDailyLimit") ||
+            Object.prototype.hasOwnProperty.call($set, "tutorSilverCostPerQuestion")
+        ) {
+            await refreshTutorEconomyCacheForEnvironment(environment);
+        }
 
         res.status(200).json({
             success: true,

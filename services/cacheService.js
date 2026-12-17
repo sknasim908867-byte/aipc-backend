@@ -62,6 +62,10 @@ export function setCachedFeed(key, value) {
     feedCache.set(key, value);
 }
 
+export function deleteCachedFeed(key) {
+    feedCache.delete(key);
+}
+
 /** Drop all smart-feed LRU entries after a teacher publish (invalidation). */
 export function clearSmartFeedLruCache() {
     feedCache.clear();

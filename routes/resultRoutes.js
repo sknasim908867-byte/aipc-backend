@@ -291,6 +291,15 @@ router.get(
     getResultReport
 );
 
+// Student deletes a single result (ownership-checked) — alias for mobile clients
+// URL: DELETE /api/v1/results/:id
+router.delete(
+    "/:id",
+    protect,
+    submitLimiter,
+    deleteMyResult
+);
+
 // URL: GET /api/results/:id  (supports ObjectIds, SESS_*, res_*, RES-* etc.)
 router.get(
     "/:id",

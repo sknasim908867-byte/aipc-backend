@@ -129,7 +129,7 @@ const resultSchema = new mongoose.Schema({
     // ==================================================================================
     // 📋 6. DETAILED ANSWER REPORT
     // ==================================================================================
-    // Stores per-question breakdown when questions fit in MongoDB (≤25 questions).
+    // Stores per-question breakdown when questions fit in MongoDB (≤10 questions).
     // For larger exams the full report is offloaded to R2 and isHeavyDataOnCloud = true.
     answers: { type: Array, default: [] },
 

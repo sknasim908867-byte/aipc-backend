@@ -122,6 +122,49 @@ const systemConfigSchema = new mongoose.Schema({
         retryCount: { type: Number, default: 3, max: 5 }
     },
 
+    /**
+     * AI Tutor — dynamic pricing / free tier (admin-managed; Redis cache via systemTutorConfig).
+     * 0 free questions/day means every cache-miss explanation is paid (silver/gold path).
+     */
+    freeTutorDailyLimit: {
+        type: Number,
+        default: 2,
+        min: 0,
+        max: 500,
+    },
+    tutorSilverCostPerQuestion: {
+        type: Number,
+        default: 1,
+        min: 0,
+        max: 100000,
+    },
+
+    /**
+     * YouTube InnerTube extraction — PO token / visitor data / proxy (admin-managed).
+     * Redis cache via systemYoutubeConfig.js; env vars remain fallback.
+     */
+    youtubeExtraction: {
+        poToken: { type: String, default: '', trim: true },
+        visitorData: { type: String, default: '', trim: true },
+        proxyUrl: {
+            type: String,
+            default: '',
+            trim: true,
+            validate: {
+                validator(v) {
+                    if (!v) return true;
+                    try {
+                        const u = new URL(v);
+                        return ['http:', 'https:', 'socks5:'].includes(u.protocol);
+                    } catch {
+                        return false;
+                    }
+                },
+                message: 'Proxy URL must be http://, https://, or socks5://',
+            },
+        },
+    },
+
     // 📞 SUPPORT
     support: {
         email: { 

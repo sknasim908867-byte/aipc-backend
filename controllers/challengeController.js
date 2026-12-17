@@ -15,11 +15,18 @@ import Result from "../models/resultModel.js";
 import Post from "../models/Post.js";
 import User from "../models/userModel.js";
 import QuestionBank from "../models/QuestionBank.js";
+import Question from "../models/Question.js";
 import SocialNotification from "../models/SocialNotification.js";
 import redis from "../config/redis.js";
 import { createBullMQConnection } from "../config/redis.js";
 import { Queue } from "bullmq";
 import { sendMulticastPush } from "../services/pushNotification.js";
+import {
+    pushEngagementToUserIds,
+    challengeCreatedPayload,
+    friendJoinedChallengePayload,
+} from "../services/engagementPushService.js";
+import { resolveUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
 
 // ── BullMQ queue for challenge expiry / prize distribution ─────────────────
 // Uses a dedicated connection with enableOfflineQueue:true so BullMQ's
@@ -46,6 +53,18 @@ try {
 
 const MAX_PARTICIPANTS = 10_000; // configurable cap per challenge
 const LB_TTL = 180; // Redis leaderboard cache TTL in seconds (was 60; fewer refresh GETs during traffic)
+const lbCacheKey = (challengeId) => `challenge:lb:v4:${challengeId}`;
+const FOLLOWING_CACHE_MS = 60_000;
+const _followingCache = new Map(); // userId → { set, at }
+
+async function invalidateLeaderboardCache(challengeId) {
+    const id = String(challengeId);
+    await redis.del(
+        `challenge:lb:${id}`,
+        `challenge:lb:v2:${id}`,
+        lbCacheKey(id),
+    ).catch(() => {});
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -71,6 +90,27 @@ function normalizeChallengeDurationDays(durationDays, duration) {
         return Math.min(30, Math.max(1, Math.ceil(asNum / (60 * 24))));
     }
     return 7;
+}
+
+/** Denormalized challenge card fields for feed posts (create + join viral loop). */
+function challengeMetaForFeedPost(challenge, { prizePool = 0, prizeUnit = "silver" } = {}) {
+    const bm = challenge?.bankMeta || {};
+    const cs = challenge?.creatorScore || {};
+    const meta = {
+        shareToken:       challenge.shareToken,
+        title:            challenge.title,
+        type:             challenge.type || "free",
+        participantCount: challenge.participantCount ?? 0,
+        expiresAt:        challenge.expiresAt ?? null,
+        questionCount:    Number(bm.questionCount) || 0,
+        bankTitle:        String(bm.title || bm.subject || "").trim(),
+        creatorCorrect:   Number(cs.correct) || 0,
+    };
+    if (challenge.type === "paid") {
+        meta.prizePool = Number(prizePool ?? challenge.prizePoolTotal) || 0;
+        meta.prizeUnit = prizeUnit || (challenge.entryFee?.unit === "gold" ? "gold" : "silver");
+    }
+    return meta;
 }
 
 /**
@@ -102,6 +142,177 @@ export function rankParticipants(participants) {
 
 function getParticipantCorrectAnswers(participant) {
     return Number(participant?.correctAnswers) || 0;
+}
+
+/** Drop soft-deleted accounts from challenge leaderboards (safety net if cleanup lagged). */
+async function filterActiveParticipants(participants) {
+    const ids = [...new Set(
+        (participants || []).map((p) => p.userId).filter(Boolean),
+    )];
+    if (!ids.length) return [];
+    const active = await User.find({ _id: { $in: ids }, accountDeletedAt: null })
+        .select("_id")
+        .lean();
+    const activeSet = new Set(active.map((u) => u._id.toString()));
+    return (participants || []).filter((p) => activeSet.has(p.userId?.toString()));
+}
+
+/** Completed participants plus creator bench score when they are not yet in participants[]. */
+function getCompletedWithCreator(challenge) {
+    const completed = (challenge.participants || []).filter(p => p.hasCompleted);
+    const creatorId = challenge.creator?.toString();
+    if (!creatorId) return completed;
+    if (completed.some(p => p.userId?.toString() === creatorId)) return completed;
+
+    const cs = challenge.creatorScore;
+    if (!cs) return completed;
+
+    const score = Number(cs.score) || 0;
+    const correct = Number(cs.correct) || 0;
+    const wrong = Number(cs.wrong) || 0;
+    const timeTaken = Number(cs.timeTakenSeconds) || 0;
+    if (score === 0 && correct === 0 && wrong === 0 && timeTaken === 0) return completed;
+
+    return [...completed, {
+        userId: challenge.creator,
+        score,
+        correctAnswers: correct,
+        wrongAnswers: wrong,
+        timeTaken,
+        hasCompleted: true,
+    }];
+}
+
+/** Persist creator's existing exam attempt as a completed participant row. */
+async function enrollCreatorAsParticipant(challengeId, userId, resultId, creatorScore) {
+    const exists = await Challenge.exists({
+        _id: challengeId,
+        "participants.userId": userId,
+    });
+    if (exists) return;
+
+    let participant = null;
+
+    if (resultId && mongoose.isValidObjectId(String(resultId))) {
+        const examResult = await Result.findById(resultId)
+            .select("studentId score stats timeTakenSeconds submittedAt")
+            .lean();
+        if (examResult && String(examResult.studentId) === String(userId)) {
+            participant = {
+                userId,
+                resultId: examResult._id,
+                score: Number(examResult.score) || 0,
+                correctAnswers: Number(examResult.stats?.correct) || 0,
+                wrongAnswers: Number(examResult.stats?.wrong) || 0,
+                timeTaken: Number(examResult.timeTakenSeconds) || 0,
+                hasCompleted: true,
+                completedAt: examResult.submittedAt || new Date(),
+                joinedAt: new Date(),
+            };
+        }
+    }
+
+    if (!participant && creatorScore) {
+        const score = Number(creatorScore.score) || 0;
+        const correct = Number(creatorScore.correct) || 0;
+        const wrong = Number(creatorScore.wrong) || 0;
+        const timeTaken = Number(creatorScore.timeTakenSeconds) || 0;
+        if (score > 0 || correct > 0 || wrong > 0 || timeTaken > 0) {
+            participant = {
+                userId,
+                resultId:
+                    resultId && mongoose.isValidObjectId(String(resultId))
+                        ? resultId
+                        : null,
+                score,
+                correctAnswers: correct,
+                wrongAnswers: wrong,
+                timeTaken,
+                hasCompleted: true,
+                completedAt: new Date(),
+                joinedAt: new Date(),
+            };
+        }
+    }
+
+    if (!participant) return;
+
+    await Challenge.findByIdAndUpdate(challengeId, {
+        $push: { participants: participant },
+        $inc: { participantCount: 1 },
+    });
+    await invalidateLeaderboardCache(challengeId);
+}
+
+function mapLeaderboardRow(p, userMap, challenge, followingSet = null) {
+    const correct = getParticipantCorrectAnswers(p);
+    const uid = p.userId?.toString();
+    const meta = challenge?.creatorMeta;
+    const isCreator = uid && uid === challenge?.creator?.toString();
+    return {
+        rank:           p.rank,
+        userId:         p.userId,
+        name:           userMap[uid]?.name || (isCreator ? meta?.name : null) || "Student",
+        photoUrl:       resolveUserPhotoUrl(
+            userMap[uid]?.photoUrl || (isCreator ? meta?.photoUrl : null) || null,
+        ),
+        score:          p.score,
+        correct,
+        correctAnswers: correct,
+        wrongAnswers:   p.wrongAnswers,
+        wrong:          p.wrongAnswers,
+        timeTaken:      p.timeTaken,
+        isCreator:      !!isCreator,
+        isFollowing:    followingSet ? followingSet.has(uid) : false,
+    };
+}
+
+async function getViewerFollowingSet(userId) {
+    if (!userId) return new Set();
+    const key = String(userId);
+    const now = Date.now();
+    const hit = _followingCache.get(key);
+    if (hit && now - hit.at < FOLLOWING_CACHE_MS) return hit.set;
+    const viewer = await User.findById(userId).select("following").lean();
+    const set = new Set((viewer?.following || []).map(id => id.toString()));
+    _followingCache.set(key, { set, at: now });
+    if (_followingCache.size > 500) {
+        const oldest = _followingCache.keys().next().value;
+        if (oldest) _followingCache.delete(oldest);
+    }
+    return set;
+}
+
+function applyFollowingToLeaderboard(rows, followingSet) {
+    if (!Array.isArray(rows) || !followingSet) return rows;
+    return rows.map(row => ({
+        ...row,
+        isFollowing: followingSet.has(String(row.userId)),
+    }));
+}
+
+async function buildUserMapForChallenge(userIds, challenge) {
+    const ids = [...new Set(userIds.map(id => String(id)).filter(Boolean))];
+    const creatorId = challenge?.creator?.toString();
+    if (creatorId && !ids.includes(creatorId)) ids.push(creatorId);
+
+    const users = ids.length
+        ? await User.find({ _id: { $in: ids }, accountDeletedAt: null }).select("name photoUrl").lean()
+        : [];
+    const userMap = Object.fromEntries(users.map(u => [u._id.toString(), u]));
+
+    if (creatorId && challenge?.creatorMeta && userMap[creatorId]) {
+        userMap[creatorId] = {
+            name:     userMap[creatorId]?.name || challenge.creatorMeta.name || "Student",
+            photoUrl: resolveUserPhotoUrl(
+                userMap[creatorId]?.photoUrl || challenge.creatorMeta.photoUrl || null,
+            ),
+        };
+    } else if (creatorId && challenge?.creatorMeta && !userMap[creatorId]) {
+        // Creator deleted their account — omit from leaderboard name map
+        delete userMap[creatorId];
+    }
+    return userMap;
 }
 
 async function sendChallengeNotif({ recipients, sender, type, challengeId, shareToken, message }) {
@@ -210,6 +421,12 @@ export const createChallenge = async (req, res) => {
         if (!bank.isPublished) {
             return res.status(400).json({ success: false, message: "Bank must be published before creating a challenge." });
         }
+        if (bank.config?.isOnboardingDiagnostic === true) {
+            return res.status(400).json({
+                success: false,
+                message: "Welcome test question banks cannot be used for challenges.",
+            });
+        }
 
         // Optional: same ordered paper as an existing result (creator's attempt)
         let paperQuestionIds = [];
@@ -262,7 +479,7 @@ export const createChallenge = async (req, res) => {
 
         // Fetch creator for meta
         const creator = await User.findById(userId)
-            .select("name photoUrl silverBalance goldBalance following")
+            .select("name photoUrl silverBalance goldBalance followers")
             .lean();
 
         // Count creator's historical free challenges
@@ -357,6 +574,14 @@ export const createChallenge = async (req, res) => {
             })
         });
 
+        // Creator already took the exam — add them to the leaderboard participants list
+        await enrollCreatorAsParticipant(
+            challenge._id,
+            userId,
+            resultIdForPaper || resultId,
+            creatorScore
+        );
+
         // Post to feed
         let feedPost = null;
         if (postToFeed) {
@@ -366,15 +591,10 @@ export const createChallenge = async (req, res) => {
                 type: "challenge",
                 visibility: "public",
                 challengeId: challenge._id,
-                challengeMeta: {
-                    shareToken:       challenge.shareToken,
-                    title:            challenge.title,
-                    type:             challenge.type,
-                    participantCount: 0,
-                    expiresAt:        challenge.expiresAt,
-                    prizePool:        type === "paid" ? (finalPrizeDistribution?.reduce((s, p) => s + p.amount, 0) || 0) : 0,
-                    prizeUnit:        entryFeeForDb.unit || "silver"
-                }
+                challengeMeta: challengeMetaForFeedPost(challenge, {
+                    prizePool: type === "paid" ? (finalPrizeDistribution?.reduce((s, p) => s + p.amount, 0) || 0) : 0,
+                    prizeUnit: entryFeeForDb.unit || "silver",
+                }),
             });
             await Challenge.findByIdAndUpdate(challenge._id, { feedPostId: feedPost._id });
         }
@@ -393,8 +613,8 @@ export const createChallenge = async (req, res) => {
             }
         }
 
-        // Notify followers
-        const followerIds = creator.following?.slice(0, 200) || []; // cap notification blast
+        // Notify followers (people who follow the creator — not creator's following list)
+        const followerIds = creator.followers?.slice(0, 500) || [];
         if (followerIds.length > 0) {
             await sendChallengeNotif({
                 recipients: followerIds,
@@ -402,8 +622,18 @@ export const createChallenge = async (req, res) => {
                 type: "challenge_created",
                 challengeId: challenge._id,
                 shareToken: challenge.shareToken,
-                message: `${creator.name} created a new ${type} challenge: ${title}`
+                message: `${creator.name} created a new ${type} challenge: ${title}`,
             });
+            const creatorForPush = {
+                _id: userId,
+                name: creator.name,
+                photoUrl: resolveUserPhotoUrl(creator.photoUrl),
+            };
+            pushEngagementToUserIds(
+                followerIds,
+                challengeCreatedPayload(creatorForPush, challenge),
+                { actorId: String(userId) },
+            ).catch(() => {});
         }
 
         return res.status(201).json({
@@ -459,27 +689,11 @@ export const getPublicChallenge = async (req, res) => {
             return res.status(404).json({ success: false, message: "Challenge not found or has expired." });
         }
 
-        // Build leaderboard preview (top 10 completed)
-        const completed = challenge.participants.filter(p => p.hasCompleted);
+        // Build leaderboard preview (top 10 completed, includes creator bench score)
+        const completed = await filterActiveParticipants(getCompletedWithCreator(challenge));
         const ranked = rankParticipants(completed).slice(0, 10);
-
-        // Populate user display info for leaderboard rows
-        const userIds = ranked.map(p => p.userId);
-        const users = await User.find({ _id: { $in: userIds } })
-            .select("name photoUrl")
-            .lean();
-        const userMap = Object.fromEntries(users.map(u => [u._id.toString(), u]));
-
-        const leaderboard = ranked.map(p => ({
-            rank:         p.rank,
-            userId:       p.userId,
-            name:         userMap[p.userId?.toString()]?.name || "Student",
-            photoUrl:     userMap[p.userId?.toString()]?.photoUrl || null,
-            score:        p.score,
-            wrongAnswers: p.wrongAnswers,
-            timeTaken:    p.timeTaken,
-            hasCompleted: p.hasCompleted
-        }));
+        const userMap = await buildUserMapForChallenge(ranked.map(p => p.userId), challenge);
+        const leaderboard = ranked.map(p => mapLeaderboardRow(p, userMap, challenge));
 
         return res.json({
             success: true,
@@ -495,6 +709,7 @@ export const getPublicChallenge = async (req, res) => {
                 participantCount: challenge.participantCount,
                 bankMeta:         challenge.bankMeta,
                 bankId:           challenge.bankId,
+                paperQuestionIds: challenge.paperQuestionIds,
                 creatorMeta:      challenge.creatorMeta,
                 creatorScore:     challenge.creatorScore,
                 creator:          challenge.creator,
@@ -528,7 +743,7 @@ export const joinChallenge = async (req, res) => {
         // We never need the full array here; a targeted index hit replaces the O(n) scan.
         // .lean() removes Mongoose hydration overhead (~2× faster for pure reads).
         const challenge = await Challenge.findById(id)
-            .select("status type entryFee participantCount creator shareToken title bankId expiresAt")
+            .select("status type entryFee participantCount creator shareToken title bankId expiresAt bankMeta creatorScore prizePoolTotal")
             .lean();
 
         if (!challenge) {
@@ -645,7 +860,7 @@ export const joinChallenge = async (req, res) => {
         }).catch(() => {});
 
         // Invalidate leaderboard cache
-        await redis.del(`challenge:lb:${id}`).catch(() => {});
+        await invalidateLeaderboardCache(id);
 
         // ── STEP B: Viral Loop — async feed post + FCM to joiner's followers ─
         // Fire-and-forget so the join response returns instantly.
@@ -665,13 +880,7 @@ export const joinChallenge = async (req, res) => {
                         type:         "challenge_activity",
                         visibility:   "public",
                         challengeId:  challenge._id,
-                        challengeMeta: {
-                            shareToken:       challenge.shareToken,
-                            title:            challenge.title,
-                            type:             challenge.type,
-                            participantCount: challenge.participantCount,
-                            expiresAt:        challenge.expiresAt
-                        }
+                        challengeMeta: challengeMetaForFeedPost(challenge),
                     }).catch(e => console.warn("⚠️ [joinChallenge] feed post error:", e.message));
                 }
 
@@ -686,23 +895,18 @@ export const joinChallenge = async (req, res) => {
                         message:     `${joinerName} just joined the "${challenge.title}" battle! Join now to beat them!`
                     });
 
-                    // FCM push notification to followers
-                    const followerDocs = await User.find({ _id: { $in: followerIds } })
-                        .select("+fcmToken")
-                        .lean();
-                    const tokens = followerDocs.map(u => u.fcmToken).filter(Boolean);
-                    if (tokens.length > 0) {
-                        await sendMulticastPush(tokens, {
-                            title: "⚔️ Challenge Activity!",
-                            body:  `${joinerName} just joined the "${challenge.title}" battle! Join now to beat them!`,
-                            type:  "challenge_activity",
-                            link:  `/challenge/c/${challenge.shareToken}`,
-                            data:  {
-                                challengeId: String(challenge._id),
-                                shareToken:  challenge.shareToken
-                            }
-                        }).catch(e => console.warn("⚠️ [joinChallenge] FCM error:", e.message));
-                    }
+                    const joinerForPush = {
+                        _id: userId,
+                        name: joiner.name,
+                        photoUrl: resolveUserPhotoUrl(joiner.photoUrl),
+                    };
+                    pushEngagementToUserIds(
+                        followerIds,
+                        friendJoinedChallengePayload(joinerForPush, challenge),
+                        { actorId: String(userId) },
+                    ).catch((e) =>
+                        console.warn("⚠️ [joinChallenge] FCM error:", e.message),
+                    );
                 }
             } catch (e) {
                 console.warn("⚠️ [joinChallenge] Viral loop error (non-fatal):", e.message);
@@ -798,42 +1002,42 @@ export const getChallengeLeaderboard = async (req, res) => {
             return res.status(400).json({ success: false, message: "Invalid challenge ID." });
         }
 
-        const cacheKey = `challenge:lb:${id}`;
+        const cacheKey = lbCacheKey(id);
 
-        // Try Redis cache first
+        // Try Redis cache first (before any Mongo lookups)
         const cached = await redis.get(cacheKey).catch(() => null);
         if (cached) {
-            return res.json({ success: true, ...JSON.parse(cached), fromCache: true });
+            const followingSet = await getViewerFollowingSet(req.user._id);
+            const parsed = JSON.parse(cached);
+            if (parsed.leaderboard) {
+                parsed.leaderboard = applyFollowingToLeaderboard(parsed.leaderboard, followingSet);
+            }
+            if (parsed.creatorEntry) {
+                parsed.creatorEntry = {
+                    ...parsed.creatorEntry,
+                    isFollowing: followingSet.has(String(parsed.creatorEntry.userId)),
+                };
+            }
+            return res.json({ success: true, ...parsed, fromCache: true });
         }
 
+        const followingSet = await getViewerFollowingSet(req.user._id);
+
         const challenge = await Challenge.findById(id)
-            .select("participants participantCount title status expiresAt type prizeDistribution")
+            .select("participants participantCount title status expiresAt type prizeDistribution creator creatorMeta creatorScore")
             .lean();
 
         if (!challenge) {
             return res.status(404).json({ success: false, message: "Challenge not found." });
         }
 
-        const completed = challenge.participants.filter(p => p.hasCompleted);
+        const completed = await filterActiveParticipants(getCompletedWithCreator(challenge));
         const ranked = rankParticipants(completed);
 
-        // Populate names/photos (top 50 only for performance)
-        const top50 = ranked.slice(0, 50);
-        const userIds = top50.map(p => p.userId);
-        const users = await User.find({ _id: { $in: userIds } })
-            .select("name photoUrl")
-            .lean();
-        const userMap = Object.fromEntries(users.map(u => [u._id.toString(), u]));
-
-        const leaderboard = top50.map(p => ({
-            rank:         p.rank,
-            userId:       p.userId,
-            name:         userMap[p.userId?.toString()]?.name || "Student",
-            photoUrl:     userMap[p.userId?.toString()]?.photoUrl || null,
-            score:        p.score,
-            wrongAnswers: p.wrongAnswers,
-            timeTaken:    p.timeTaken
-        }));
+        const top40 = ranked.slice(0, 40);
+        const userMap = await buildUserMapForChallenge(top40.map(p => p.userId), challenge);
+        const leaderboard = top40.map(p => mapLeaderboardRow(p, userMap, challenge, followingSet));
+        const creatorEntry = leaderboard.find(e => e.isCreator) || null;
 
         // Find current user's rank
         const myUserId = req.user._id.toString();
@@ -841,13 +1045,16 @@ export const getChallengeLeaderboard = async (req, res) => {
 
         const payload = {
             leaderboard,
+            creatorEntry,
             myRank:           myEntry?.rank || null,
             totalCompleted:   completed.length,
             totalParticipants:challenge.participantCount,
-            prizeDistribution:challenge.prizeDistribution
+            prizeDistribution:challenge.prizeDistribution,
+            creatorMeta:      challenge.creatorMeta || null,
+            creatorId:        challenge.creator || null,
         };
 
-        await redis.set(cacheKey, JSON.stringify(payload), { EX: LB_TTL }).catch(() => {});
+        await redis.set(cacheKey, JSON.stringify(payload), 'EX', LB_TTL).catch(() => {});
 
         return res.json({ success: true, ...payload });
 
@@ -944,7 +1151,7 @@ export const recordChallengeResult = async (req, res) => {
         await challenge.save();
 
         // Invalidate leaderboard cache
-        await redis.del(`challenge:lb:${id}`).catch(() => {});
+        await invalidateLeaderboardCache(id);
 
         // Get fresh rank for this user
         const completed = challenge.participants.filter(p => p.hasCompleted);
@@ -1223,7 +1430,7 @@ export const expireChallengeJob = async (challengeId) => {
         }
 
         // Invalidate leaderboard cache
-        await redis.del(`challenge:lb:${challengeId}`).catch(() => {});
+        await invalidateLeaderboardCache(challengeId);
 
         console.log(`✅ [CHALLENGE] Expired & distributed prizes (${100 - (challenge.platformRake ?? 30)}% payout) for: ${challengeId}`);
 
@@ -1250,39 +1457,38 @@ export const getChallengeDetail = async (req, res) => {
         }
 
         const challenge = await Challenge.findById(id)
-            .select("-participants.resultId -__v")
+            .select("title description type entryFee prizeDistribution prizePoolTotal platformRake publishDate status expiresAt participantCount bankMeta bankId creatorMeta creator creatorScore shareToken participants.userId participants.score participants.correctAnswers participants.wrongAnswers participants.timeTaken participants.hasCompleted participants.rank participants.joinedAt participants.completedAt createdAt")
             .lean();
 
         if (!challenge) {
             return res.status(404).json({ success: false, message: "Challenge not found." });
         }
 
-        // Build ranked leaderboard (top 50)
-        const completed = challenge.participants.filter(p => p.hasCompleted);
+        // Build ranked leaderboard (top 50, includes creator bench score)
+        const completed = await filterActiveParticipants(getCompletedWithCreator(challenge));
         const ranked = rankParticipants(completed);
 
         const top50 = ranked.slice(0, 50);
-        const userIds = top50.map(p => p.userId);
-        const users = await User.find({ _id: { $in: userIds } })
-            .select("name photoUrl")
-            .lean();
-        const userMap = Object.fromEntries(users.map(u => [u._id.toString(), u]));
+        const userMap = await buildUserMapForChallenge(top50.map(p => p.userId), challenge);
+        const leaderboard = top50.map(p => mapLeaderboardRow(p, userMap, challenge));
 
-        const leaderboard = top50.map(p => ({
-            rank:         p.rank,
-            userId:       p.userId,
-            name:         userMap[p.userId?.toString()]?.name || "Student",
-            photoUrl:     userMap[p.userId?.toString()]?.photoUrl || null,
-            score:        p.score,
-            correct:      getParticipantCorrectAnswers(p),
-            wrongAnswers: p.wrongAnswers,
-            timeTaken:    p.timeTaken
-        }));
-
-        // Current user's participation
-        const myPart = challenge.participants.find(
+        // Current user's participation (creator may only exist via creatorScore on legacy rows)
+        let myPart = challenge.participants.find(
             p => p.userId?.toString() === userId.toString()
         );
+        const isCreator = challenge.creator?.toString() === userId.toString();
+        if (isCreator && !myPart?.hasCompleted && challenge.creatorScore) {
+            const cs = challenge.creatorScore;
+            myPart = {
+                hasCompleted: true,
+                completedAt:  new Date(),
+                joinedAt:     challenge.createdAt || new Date(),
+                score:        Number(cs.score) || 0,
+                correctAnswers: Number(cs.correct) || 0,
+                wrongAnswers: Number(cs.wrong) || 0,
+                timeTaken:    Number(cs.timeTakenSeconds) || 0,
+            };
+        }
         const myRanked = ranked.find(p => p.userId?.toString() === userId.toString());
 
         // Follow status
@@ -1303,7 +1509,7 @@ export const getChallengeDetail = async (req, res) => {
                 rank:        p.rank,
                 userId:      p.userId,
                 name:        userMap[p.userId?.toString()]?.name     || "Student",
-                photoUrl:    userMap[p.userId?.toString()]?.photoUrl || null,
+                photoUrl:    resolveUserPhotoUrl(userMap[p.userId?.toString()]?.photoUrl || null),
                 score:       p.score,
                 correct:     correctAnswers,
                 wrong:       p.wrongAnswers,
@@ -1336,10 +1542,12 @@ export const getChallengeDetail = async (req, res) => {
                 bankId:           challenge.bankId,
                 creatorMeta:      challenge.creatorMeta,
                 creator:          challenge.creator,
+                creatorScore:     challenge.creatorScore || null,
                 shareToken:       challenge.shareToken,
                 participants:     leaderboard,
                 isFollowingCreator
             },
+            isCreator,
             myParticipation: myPart ? {
                 hasCompleted: myPart.hasCompleted,
                 completedAt:  myPart.completedAt,
@@ -1380,7 +1588,7 @@ export const joinChallengeByToken = async (req, res) => {
 
         // P-1 FIX: No participants array — uses the same optimisations as joinChallenge.
         const challenge = await Challenge.findOne({ shareToken })
-            .select("_id status type entryFee participantCount creator title bankId expiresAt shareToken")
+            .select("_id status type entryFee participantCount creator title bankId expiresAt shareToken bankMeta creatorScore prizePoolTotal")
             .lean();
 
         if (!challenge) {
@@ -1485,7 +1693,7 @@ export const joinChallengeByToken = async (req, res) => {
             link:      `/challenge/c/${challenge.shareToken}`
         }).catch(() => {});
 
-        await redis.del(`challenge:lb:${challenge._id}`).catch(() => {});
+        await invalidateLeaderboardCache(challenge._id);
 
         // ── STEP B: Viral Loop (mirrors joinChallenge) ────────────────────────
         // joiner is already in closure scope — no extra DB fetch needed (P-3).
@@ -1503,13 +1711,7 @@ export const joinChallengeByToken = async (req, res) => {
                         type:         "challenge_activity",
                         visibility:   "public",
                         challengeId:  challenge._id,
-                        challengeMeta: {
-                            shareToken:       challenge.shareToken,
-                            title:            challenge.title,
-                            type:             challenge.type,
-                            participantCount: challenge.participantCount,
-                            expiresAt:        challenge.expiresAt
-                        }
+                        challengeMeta: challengeMetaForFeedPost(challenge),
                     }).catch(e => console.warn("⚠️ [joinChallengeByToken] feed post error:", e.message));
                 }
 
@@ -1523,22 +1725,18 @@ export const joinChallengeByToken = async (req, res) => {
                         message:     `${joinerName} just joined the "${challenge.title}" battle! Join now to beat them!`
                     });
 
-                    const followerDocs = await User.find({ _id: { $in: followerIds } })
-                        .select("+fcmToken")
-                        .lean();
-                    const tokens = followerDocs.map(u => u.fcmToken).filter(Boolean);
-                    if (tokens.length > 0) {
-                        await sendMulticastPush(tokens, {
-                            title: "⚔️ Challenge Activity!",
-                            body:  `${joinerName} just joined the "${challenge.title}" battle! Join now to beat them!`,
-                            type:  "challenge_activity",
-                            link:  `/challenge/c/${challenge.shareToken}`,
-                            data:  {
-                                challengeId: String(challenge._id),
-                                shareToken:  challenge.shareToken
-                            }
-                        }).catch(e => console.warn("⚠️ [joinChallengeByToken] FCM error:", e.message));
-                    }
+                    const joinerForPush = {
+                        _id: userId,
+                        name: joiner.name,
+                        photoUrl: resolveUserPhotoUrl(joiner.photoUrl),
+                    };
+                    pushEngagementToUserIds(
+                        followerIds,
+                        friendJoinedChallengePayload(joinerForPush, challenge),
+                        { actorId: String(userId) },
+                    ).catch((e) =>
+                        console.warn("⚠️ [joinChallengeByToken] FCM error:", e.message),
+                    );
                 }
             } catch (e) {
                 console.warn("⚠️ [joinChallengeByToken] Viral loop error (non-fatal):", e.message);
@@ -1559,6 +1757,63 @@ export const joinChallengeByToken = async (req, res) => {
 
 // ── 12. GET COMPETITOR ANALYSIS ───────────────────────────────────────────────
 
+function mapAnswerToQuestionDetail(ans, idx, questionMap = {}) {
+    const qidRaw = ans?.questionId || ans?._id;
+    const questionId = qidRaw ? String(qidRaw) : `q-${idx}`;
+    const bankQ = questionMap[questionId] || {};
+
+    const rawOptions = Array.isArray(ans?.options) && ans.options.length
+        ? ans.options
+        : (Array.isArray(bankQ.options) ? bankQ.options : []);
+
+    const options = rawOptions.map((o, i) => ({
+        id:        String(o.id || o._id || `opt${i + 1}`),
+        text:      o.text || o.optionText || "",
+        isCorrect: o.isCorrect,
+    }));
+
+    const correctFromOptions = options.find(o => o.isCorrect);
+
+    return {
+        questionId,
+        question:         ans.question || ans.questionText || bankQ.questionText || bankQ.text || "",
+        questionText:     ans.questionText || ans.question || bankQ.questionText || bankQ.text || "",
+        options,
+        selectedOptionId: ans.selectedOptionId || ans.chosenOption || null,
+        selectedText:     ans.selectedText || ans.userAns || "",
+        correctOptionId:  ans.correctOptionId || ans.correctOption || bankQ.correctOption || bankQ.answer || "",
+        correctText:      ans.correctText || ans.realAns || bankQ.correctText || correctFromOptions?.text || "",
+        solution:         ans.solution || ans.explanation || bankQ.solution || bankQ.explanation || "",
+        status:           ans.status,
+    };
+}
+
+const OPT_LETTERS = ["A", "B", "C", "D", "E"];
+
+function resolveAnswerLabel(ans, options = []) {
+    if (!ans) return "Skipped";
+    const text = ans.selectedText || ans.userAns;
+    if (text && String(text).trim() && String(text).trim() !== "—") {
+        return String(text).trim();
+    }
+    const raw = ans.selectedOptionId ?? ans.chosenOption ?? ans.myAnswer;
+    if (raw == null || raw === "") return "Skipped";
+    const rawStr = String(raw).trim();
+    for (let i = 0; i < options.length; i++) {
+        const oid = String(options[i].id || `opt${i + 1}`);
+        if (oid === rawStr) {
+            const letter = OPT_LETTERS[i] || String(i + 1);
+            const optText = options[i].text;
+            return optText ? `${letter}. ${optText}` : letter;
+        }
+        if (OPT_LETTERS[i] && OPT_LETTERS[i] === rawStr.toUpperCase()) {
+            const optText = options[i].text;
+            return optText ? `${OPT_LETTERS[i]}. ${optText}` : OPT_LETTERS[i];
+        }
+    }
+    return rawStr;
+}
+
 /**
  * GET /api/v1/challenges/:id/competitors
  * Returns competitor analysis for a challenge participant who has completed.
@@ -1574,16 +1829,28 @@ export const getCompetitorAnalysis = async (req, res) => {
         }
 
         const challenge = await Challenge.findById(id)
-            .select("participants participantCount bankId status title")
+            .select("participants participantCount bankId status title creator creatorScore creatorMeta")
             .lean();
 
         if (!challenge) {
             return res.status(404).json({ success: false, message: "Challenge not found." });
         }
 
-        const myPart = challenge.participants.find(
+        let myPart = challenge.participants.find(
             p => p.userId?.toString() === userId.toString()
         );
+
+        const isCreator = challenge.creator?.toString() === userId.toString();
+        if (isCreator && !myPart?.hasCompleted && challenge.creatorScore) {
+            const cs = challenge.creatorScore;
+            myPart = {
+                score:          Number(cs.score) || 0,
+                correctAnswers: Number(cs.correct) || 0,
+                wrongAnswers:   Number(cs.wrong) || 0,
+                timeTaken:      Number(cs.timeTakenSeconds) || 0,
+                hasCompleted:   true,
+            };
+        }
 
         if (!myPart?.hasCompleted) {
             return res.status(400).json({
@@ -1592,7 +1859,7 @@ export const getCompetitorAnalysis = async (req, res) => {
             });
         }
 
-        const completed = challenge.participants.filter(p => p.hasCompleted);
+        const completed = await filterActiveParticipants(getCompletedWithCreator(challenge));
         const ranked = rankParticipants(completed);
         const myRanked = ranked.find(p => p.userId?.toString() === userId.toString());
 
@@ -1616,7 +1883,7 @@ export const getCompetitorAnalysis = async (req, res) => {
         const buildEntry = (p) => ({
             userId:           p.userId,
             name:             userMap[p.userId?.toString()]?.name || "Student",
-            photoUrl:         userMap[p.userId?.toString()]?.photoUrl || null,
+            photoUrl:         resolveUserPhotoUrl(userMap[p.userId?.toString()]?.photoUrl || null),
             rank:             p.rank,
             score:            p.score,
             correct:          getParticipantCorrectAnswers(p),
@@ -1663,7 +1930,33 @@ export const getCompetitorAnalysis = async (req, res) => {
             const myResult = results.find(r => r._id.toString() === myPart.resultId?.toString());
             const otherResults = results.filter(r => r._id.toString() !== myPart.resultId?.toString());
 
+            const extraIds = [...new Set(
+                otherResults.map(r => String(r.studentId || "")).filter(id => id && mongoose.isValidObjectId(id))
+            )];
+            const missingIds = extraIds.filter(id => !userMap[id]);
+            if (missingIds.length) {
+                const extraUsers = await User.find({ _id: { $in: missingIds } })
+                    .select("name photoUrl")
+                    .lean();
+                extraUsers.forEach(u => { userMap[String(u._id)] = u; });
+            }
+
             if (myResult?.answers?.length) {
+                const qIds = [...new Set(
+                    myResult.answers
+                        .map(a => a?.questionId)
+                        .filter(id => id && mongoose.isValidObjectId(String(id)))
+                        .map(String)
+                )];
+                const questionDocs = qIds.length
+                    ? await Question.find({ _id: { $in: qIds } })
+                        .select("questionText text options correctOption answer solution explanation")
+                        .lean()
+                    : [];
+                const questionMap = Object.fromEntries(
+                    questionDocs.map(q => [String(q._id), q])
+                );
+
                 perQuestionStats = myResult.answers.slice(0, 50).map((ans, idx) => {
                     const qStats = otherResults.map(r => {
                         const otherAns = r.answers?.[idx];
@@ -1680,22 +1973,46 @@ export const getCompetitorAnalysis = async (req, res) => {
                         ? Math.round(qStats.reduce((s, q) => s + q.timeTaken, 0) / totalOthers)
                         : 0;
 
+                    const questionDetail = mapAnswerToQuestionDetail(ans, idx, questionMap);
+
+                    const competitorAnswers = otherResults.map(r => {
+                        const otherAns = r.answers?.[idx];
+                        if (!otherAns) return null;
+                        const uid = String(r.studentId || "");
+                        const u = userMap[uid] || {};
+                        return {
+                            userId:           uid,
+                            name:             u.name || "Student",
+                            photoUrl:         resolveUserPhotoUrl(u.photoUrl || null),
+                            isCorrect:        !!otherAns.isCorrect,
+                            timeTaken:        otherAns.timeTaken || 0,
+                            selectedOptionId: otherAns.selectedOptionId || otherAns.chosenOption || null,
+                            selectedText:     otherAns.selectedText || otherAns.userAns || "",
+                            answerLabel:      resolveAnswerLabel(otherAns, questionDetail.options),
+                        };
+                    }).filter(Boolean).sort((a, b) => {
+                        if (a.isCorrect !== b.isCorrect) return (b.isCorrect ? 1 : 0) - (a.isCorrect ? 1 : 0);
+                        return (a.timeTaken || 0) - (b.timeTaken || 0);
+                    });
+
                     return {
                         questionIndex:  idx,
-                        myAnswer:       ans.chosenOption,
+                        myAnswer:       ans.chosenOption || ans.selectedOptionId,
                         isCorrect:      ans.isCorrect || false,
                         myTimeTaken:    ans.timeTaken || 0,
+                        myAnswerLabel:  resolveAnswerLabel(ans, questionDetail.options),
                         othersCorrect,
                         totalOthers,
                         avgTimeOthers:  avgTime,
-                        // Avatar stack of who got it right (first 3)
                         correctUsers: qStats
                             .filter(q => q.isCorrect)
                             .slice(0, 3)
                             .map(q => ({
-                                photoUrl: userMap[q.userId?.toString()]?.photoUrl || null,
+                                photoUrl: resolveUserPhotoUrl(userMap[q.userId?.toString()]?.photoUrl || null),
                                 name:     userMap[q.userId?.toString()]?.name || "?"
-                            }))
+                            })),
+                        competitorAnswers,
+                        ...questionDetail,
                     };
                 });
             }

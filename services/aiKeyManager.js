@@ -12,10 +12,10 @@ import redis from "../config/redis.js";
 const REDIS_HASH = "aipc:admin:ai:keys";
 
 export const MANAGED_KEY_NAMES = [
-    "GROQ_KEY_1", "GROQ_KEY_2", "GROQ_KEY_3", "GROQ_KEY_4",
+    "GROQ_KEY_1", "GROQ_KEY_2", "GROQ_KEY_3", "GROQ_KEY_4", "GROQ_KEY_5",
     "GEMINI_KEY_1", "GEMINI_KEY_2", "GEMINI_KEY_3", "GEMINI_KEY_4",
     "OPENROUTER_KEY_1", "OPENROUTER_KEY_2", "OPENROUTER_KEY_3", "OPENROUTER_KEY_4",
-    "SAMBANOVA_KEY_1", "SAMBANOVA_KEY_2", "SAMBANOVA_KEY_3", "SAMBANOVA_KEY_4",
+    "SAMBANOVA_KEY_1", "SAMBANOVA_KEY_2", "SAMBANOVA_KEY_3", "SAMBANOVA_KEY_4", "SAMBANOVA_KEY_5",
     "GROQ_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "SAMBANOVA_API_KEY",
 ];
 
@@ -41,13 +41,15 @@ export async function saveAiKeys(updates) {
     const toDelete = [];
     for (const [name, val] of Object.entries(updates)) {
         if (!MANAGED_KEY_NAMES.includes(name)) continue;
-        if (!val || !String(val).trim()) {
+        // Only clear a slot when admin explicitly sends empty string for THAT slot.
+        if (val === '' || val === null) {
             toDelete.push(name);
             delete process.env[name];
-        } else {
+        } else if (String(val).trim()) {
             toSet[name] = String(val).trim();
             process.env[name] = String(val).trim();
         }
+        // undefined / omitted keys: leave Redis + process.env unchanged
     }
     if (Object.keys(toSet).length)  await redis.hset(REDIS_HASH, toSet);
     if (toDelete.length)            await redis.hdel(REDIS_HASH, ...toDelete);
@@ -68,10 +70,10 @@ export function getAiKeyStatus() {
 
 export function getAiKeysSummary() {
     const providers = {
-        groq:       ["GROQ_KEY_1", "GROQ_KEY_2", "GROQ_KEY_3", "GROQ_KEY_4"],
+        groq:       ["GROQ_KEY_1", "GROQ_KEY_2", "GROQ_KEY_3", "GROQ_KEY_4", "GROQ_KEY_5"],
         gemini:     ["GEMINI_KEY_1", "GEMINI_KEY_2", "GEMINI_KEY_3", "GEMINI_KEY_4"],
         openrouter: ["OPENROUTER_KEY_1", "OPENROUTER_KEY_2", "OPENROUTER_KEY_3", "OPENROUTER_KEY_4"],
-        sambanova:  ["SAMBANOVA_KEY_1", "SAMBANOVA_KEY_2", "SAMBANOVA_KEY_3", "SAMBANOVA_KEY_4"],
+        sambanova:  ["SAMBANOVA_KEY_1", "SAMBANOVA_KEY_2", "SAMBANOVA_KEY_3", "SAMBANOVA_KEY_4", "SAMBANOVA_KEY_5"],
     };
     const summary = {};
     for (const [provider, names] of Object.entries(providers)) {

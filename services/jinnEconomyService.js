@@ -6,10 +6,14 @@ import {
     getJinnFeatureDefinition,
     getJinnLaunchPlan,
 } from "./jinnFeatureRegistry.js";
+import { getTutorEconomyConfig } from "./systemTutorConfig.js";
+import { AI_MCQ_MIN_QUESTIONS, AI_MCQ_MAX_QUESTIONS, clampAiMcqQuestionCount } from "../constants/aiMcqLimits.js";
 
 const GUIDE_DAILY_FREE_LIMIT = 10;
 /** Paid guide LLM calls after the free tier (11th+ in an IST calendar day). */
 const GUIDE_POST_FREE_SILVER_COST = 2;
+/** Must match billingController / wallet swap rate (1 Gold ↔ N Silver). */
+export const SILVER_PER_GOLD = 10;
 const PERSONAL_FREE_DEFAULT = 10;
 
 /**
@@ -121,18 +125,26 @@ async function logJinnTransaction(
     }
 }
 
-/** Paid AI tutor explanation (after free daily quota): 1 Silver, or 0.2 Gold if Silver is insufficient. */
-export const TUTOR_EXPLAIN_SILVER_COST = 1;
+/** Legacy constant — tutor silver cost is dynamic via {@link getTutorEconomyConfig}. */
+export const TUTOR_EXPLAIN_SILVER_COST = 2;
+/** Paid tutor fallback when silver balance is insufficient (fixed ratio vs legacy UX). */
 export const TUTOR_EXPLAIN_GOLD_FALLBACK = 0.2;
 
 /**
  * For tutor/explain cache misses beyond the free daily quota.
- * Tries silver first, then gold. Throws JinnEconomyError code INSUFFICIENT_SILVER (402) if neither covers the cost.
+ * Tries silver first (amount from SystemConfig), then gold fallback.
+ *
+ * @param {string} userId
+ * @param {string} [featureKey]
+ * @param {string} [description]
+ * @param {object} [opts]
+ * @param {number} [opts.silverCostOverride] - Override the system config silver cost (e.g. for non-English 2× pricing)
  */
 export async function reserveTutorExplainPaidCharge(
     userId,
     featureKey = "tutor_explain",
-    description = "AI tutor explanation"
+    description = "AI tutor explanation",
+    { silverCostOverride } = {}
 ) {
     const uid = String(userId || "").trim();
     if (!uid) {
@@ -142,22 +154,39 @@ export async function reserveTutorExplainPaidCharge(
         });
     }
 
+    const { tutorSilverCostPerQuestion } = await getTutorEconomyConfig();
+    const baseCost  = Math.max(0, Math.round(Number(tutorSilverCostPerQuestion) || 0));
+    // silverCostOverride allows the caller to apply a language multiplier
+    const silverCost = (silverCostOverride != null && Number.isFinite(Number(silverCostOverride)))
+        ? Math.max(0, Math.round(Number(silverCostOverride)))
+        : baseCost;
+
+    if (silverCost <= 0) {
+        const user = await getJinnUserSnapshot(uid);
+        return {
+            chargeType: "none",
+            wallet: buildWalletSnapshot(user),
+            user,
+        };
+    }
+
     const silverCharged = await User.findOneAndUpdate(
         {
             _id: uid,
-            $expr: { $gte: [{ $ifNull: ["$silverBalance", 0] }, TUTOR_EXPLAIN_SILVER_COST] },
+            $expr: { $gte: [{ $ifNull: ["$silverBalance", 0] }, silverCost] },
         },
-        { $inc: { silverBalance: -TUTOR_EXPLAIN_SILVER_COST } },
+        { $inc: { silverBalance: -silverCost } },
         { new: true, select: JINN_PROFILE_FIELDS }
     ).lean();
 
     if (silverCharged) {
-        await logJinnTransaction(uid, featureKey, -TUTOR_EXPLAIN_SILVER_COST, description, {
+        await logJinnTransaction(uid, featureKey, -silverCost, description, {
             featureKey,
             channel: "tutor_explain_silver",
+            silverCost,
         });
         console.log(
-            `[GLOBAL-SILVER-AUDIT] Context: JINN_TUTOR (${featureKey}) | User: ${uid} | Deducted: ${TUTOR_EXPLAIN_SILVER_COST} | Remaining: ${getSilver(silverCharged)}`
+            `[GLOBAL-SILVER-AUDIT] Context: JINN_TUTOR (${featureKey}) | User: ${uid} | Deducted: ${silverCost} | Remaining: ${getSilver(silverCharged)}`
         );
         return {
             chargeType: "silver",
@@ -184,6 +213,7 @@ export async function reserveTutorExplainPaidCharge(
             {
                 featureKey,
                 channel: "tutor_explain_gold",
+                silverCostAttempted: silverCost,
             },
             "Gold"
         );
@@ -198,7 +228,7 @@ export async function reserveTutorExplainPaidCharge(
     }
 
     throw new JinnEconomyError(
-        "You need at least 1 Silver or 0.2 Gold for an AI explanation. Watch a reward ad to earn Silver, or try again tomorrow.",
+        `You need at least ${silverCost} Silver or ${TUTOR_EXPLAIN_GOLD_FALLBACK} Gold for an AI explanation. Watch a reward ad to earn Silver, or try again tomorrow.`,
         { code: "INSUFFICIENT_SILVER", statusCode: 402 }
     );
 }
@@ -528,8 +558,14 @@ export async function refundFlatSilverCharge(
     };
 }
 
+/** When true, skips Silver/Gold charge on generate (default false — generator pays). */
+export function isAiMcqFreeForAll() {
+    return String(process.env.AI_MCQ_FREE_FOR_ALL ?? "false").toLowerCase() === "true";
+}
+
 export function computeAiMcqSilverCostForUsage(requestedQuestions, freeUsedToday) {
-    const questionCount = Math.min(100, Math.max(1, Number(requestedQuestions) || 0));
+    if (isAiMcqFreeForAll()) return 0;
+    const questionCount = clampAiMcqQuestionCount(requestedQuestions);
     const alreadyUsed = Math.max(0, Math.min(10, Number(freeUsedToday) || 0));
     const remainingFree = Math.max(0, 10 - alreadyUsed);
     const freeThisRequest = Math.min(questionCount, remainingFree);
@@ -537,9 +573,78 @@ export function computeAiMcqSilverCostForUsage(requestedQuestions, freeUsedToday
     return Math.max(0, Math.ceil(chargeable * (10 / 15)));
 }
 
+/** 1 Gold ≡ SILVER_PER_GOLD Silver for MCQ generation affordability. */
+export function computeAiMcqTotalSilverEquivalent(silver, gold) {
+    const s = Math.max(0, toFiniteNumber(silver, 0));
+    const g = Math.max(0, toFiniteNumber(gold, 0));
+    return s + Math.floor(g * SILVER_PER_GOLD);
+}
+
+/**
+ * Max questions user can afford (10–200) from Silver + Gold + daily free quota.
+ */
+export function computeMaxAffordableAiMcqQuestions(silver, gold, freeUsedToday) {
+    if (isAiMcqFreeForAll()) {
+        return {
+            maxQuestions: AI_MCQ_MAX_QUESTIONS,
+            minQuestions: AI_MCQ_MIN_QUESTIONS,
+            totalSilverEquivalent: computeAiMcqTotalSilverEquivalent(silver, gold),
+            freeRemainingToday: 200,
+            reason: "free_for_all",
+        };
+    }
+    const freeUsed = Math.max(0, Math.min(10, toFiniteNumber(freeUsedToday, 0)));
+    const goldBal = Math.max(0, toFiniteNumber(gold, 0));
+    const totalSilverEquiv = computeAiMcqTotalSilverEquivalent(silver, goldBal);
+
+    if (goldBal < 1) {
+        const freeRemaining = Math.max(0, 10 - freeUsed);
+        let maxFreeOnly = 0;
+        for (let q = AI_MCQ_MAX_QUESTIONS; q >= AI_MCQ_MIN_QUESTIONS; q -= 1) {
+            if (computeAiMcqSilverCostForUsage(q, freeUsed) === 0) {
+                maxFreeOnly = q;
+                break;
+            }
+        }
+        if (maxFreeOnly >= AI_MCQ_MIN_QUESTIONS) {
+            return {
+                maxQuestions: maxFreeOnly,
+                minQuestions: AI_MCQ_MIN_QUESTIONS,
+                totalSilverEquivalent: totalSilverEquiv,
+                freeRemainingToday: freeRemaining,
+                reason: "free_quota",
+            };
+        }
+        return {
+            maxQuestions: 0,
+            minQuestions: AI_MCQ_MIN_QUESTIONS,
+            totalSilverEquivalent: totalSilverEquiv,
+            freeRemainingToday: freeRemaining,
+            reason: "gold_gate",
+        };
+    }
+
+    let maxQ = 0;
+    for (let q = AI_MCQ_MAX_QUESTIONS; q >= AI_MCQ_MIN_QUESTIONS; q -= 1) {
+        const cost = computeAiMcqSilverCostForUsage(q, freeUsed);
+        if (cost <= totalSilverEquiv) {
+            maxQ = q;
+            break;
+        }
+    }
+
+    return {
+        maxQuestions: maxQ,
+        minQuestions: AI_MCQ_MIN_QUESTIONS,
+        totalSilverEquivalent: totalSilverEquiv,
+        freeRemainingToday: Math.max(0, 10 - freeUsed),
+        reason: maxQ >= AI_MCQ_MIN_QUESTIONS ? "ok" : "insufficient_coins",
+    };
+}
+
 export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
     const uid = String(userId || "").trim();
-    const reqCount = Math.min(100, Math.max(1, parseInt(String(requestedQuestions), 10) || 0));
+    const reqCount = clampAiMcqQuestionCount(requestedQuestions, 0);
     const day = String(ymd || "").trim();
 
     if (!uid || !day || !reqCount) {
@@ -547,6 +652,25 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
             code: "AI_MCQ_INVALID_REQUEST",
             statusCode: 400,
         });
+    }
+
+    if (isAiMcqFreeForAll()) {
+        const preview = await User.findById(uid)
+            .select("goldBalance silverBalance aiMcqDaily")
+            .lean();
+        if (!preview) {
+            throw new JinnEconomyError("User not found.", {
+                code: "AI_MCQ_USER_NOT_FOUND",
+                statusCode: 404,
+            });
+        }
+        return {
+            serverCost: 0,
+            silverDeduct: 0,
+            goldDeduct: 0,
+            freeThisRequest: reqCount,
+            wallet: buildWalletSnapshot(preview),
+        };
     }
 
     const preview = await User.findById(uid)
@@ -564,25 +688,49 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
         preview?.aiMcqDaily?.ymd === day ? toFiniteNumber(preview.aiMcqDaily.freeUsed, 0) : 0;
     const serverCost = computeAiMcqSilverCostForUsage(reqCount, freeUsedToday);
     const freeThisRequest = Math.min(reqCount, Math.max(0, 10 - freeUsedToday));
+    const silverBal = getSilver(preview);
+    const goldBal = getGold(preview);
+    const totalSilverEquiv = computeAiMcqTotalSilverEquivalent(silverBal, goldBal);
 
-    if (getGold(preview) < 1) {
+    if (serverCost > 0 && getGold(preview) < 1) {
         throw new JinnEconomyError("You need at least 1 Gold Coin to use AI Magic.", {
             code: "AI_MCQ_GOLD_REQUIRED",
             statusCode: 403,
         });
     }
 
+    if (serverCost > 0 && serverCost > totalSilverEquiv) {
+        throw new JinnEconomyError(
+            "Insufficient Balance — watch a reward ad to earn Silver, or upload manually via ChatGPT paste (free).",
+            {
+                code: "AI_MCQ_PAYMENT_REQUIRED",
+                statusCode: 400,
+            },
+        );
+    }
+
+    const silverDeduct = Math.min(silverBal, serverCost);
+    const goldDeduct = Math.max(0, (serverCost - silverDeduct) / SILVER_PER_GOLD);
+
     const reserveQuery = {
         _id: uid,
-        goldBalance: { $gte: 1 },
+        goldBalance: { $gte: goldDeduct },
         $or: [
             { "aiMcqDaily.ymd": { $ne: day } },
             { "aiMcqDaily.freeUsed": { $lte: 10 - freeThisRequest } },
         ],
+        $expr: {
+            $gte: [
+                {
+                    $add: [
+                        { $ifNull: ["$silverBalance", 0] },
+                        { $multiply: [{ $ifNull: ["$goldBalance", 0] }, SILVER_PER_GOLD] },
+                    ],
+                },
+                serverCost,
+            ],
+        },
     };
-    if (serverCost > 0) {
-        reserveQuery.silverBalance = { $gte: serverCost };
-    }
 
     const reserveUpdate = [
         {
@@ -598,7 +746,10 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
                 ...(serverCost > 0
                     ? {
                           silverBalance: {
-                              $subtract: [{ $ifNull: ["$silverBalance", 0] }, serverCost],
+                              $subtract: [{ $ifNull: ["$silverBalance", 0] }, silverDeduct],
+                          },
+                          goldBalance: {
+                              $subtract: [{ $ifNull: ["$goldBalance", 0] }, goldDeduct],
                           },
                       }
                     : {}),
@@ -619,16 +770,24 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
     }
 
     if (serverCost > 0) {
-        await logJinnTransaction(uid, "ai_mcq_generation", -serverCost, "AI MCQ generation", {
+        await logJinnTransaction(uid, "ai_mcq_generation", -silverDeduct, "AI MCQ generation", {
             requestedQuestions: reqCount,
             freeThisRequest,
             ymd: day,
+            goldDeduct,
         });
-        console.log(`[GLOBAL-SILVER-AUDIT] Context: AI_MCQ_GENERATION | User: ${uid} | Deducted: ${serverCost} | Remaining: ${getSilver(reserved)}`);
+        if (goldDeduct > 0) {
+            console.log(
+                `[GLOBAL-GOLD-AUDIT] Context: AI_MCQ_GENERATION | User: ${uid} | Gold Deducted: ${goldDeduct} | Remaining: ${getGold(reserved)}`,
+            );
+        }
+        console.log(`[GLOBAL-SILVER-AUDIT] Context: AI_MCQ_GENERATION | User: ${uid} | Deducted: ${silverDeduct} | Remaining: ${getSilver(reserved)}`);
     }
 
     return {
         serverCost,
+        silverDeduct,
+        goldDeduct,
         freeThisRequest,
         wallet: {
             silver: getSilver(reserved),
@@ -637,14 +796,16 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
     };
 }
 
-export async function refundAiMcqGeneration(userId, silverCost, freeThisRequest) {
+export async function refundAiMcqGeneration(userId, silverCost, freeThisRequest, goldCost = 0) {
     const uid = String(userId || "").trim();
     const silverRefund = Math.max(0, Math.trunc(Number(silverCost) || 0));
+    const goldRefund = Math.max(0, Number(goldCost) || 0);
     const freeRollback = Math.max(0, Math.trunc(Number(freeThisRequest) || 0));
-    if (!uid || (silverRefund <= 0 && freeRollback <= 0)) return null;
+    if (!uid || (silverRefund <= 0 && goldRefund <= 0 && freeRollback <= 0)) return null;
 
     const inc = {};
     if (silverRefund > 0) inc.silverBalance = silverRefund;
+    if (goldRefund > 0) inc.goldBalance = goldRefund;
     if (freeRollback > 0) inc["aiMcqDaily.freeUsed"] = -freeRollback;
 
     const refunded = await User.findByIdAndUpdate(uid, { $inc: inc }, { new: true }).lean();
@@ -677,11 +838,18 @@ function buildFeatureAvailability(feature, userLike) {
     };
 }
 
-export function buildJinnCatalogFromUser(userLike) {
+export async function buildJinnCatalogFromUser(userLike) {
     const wallet = buildWalletSnapshot(userLike);
     const featureCards = getJinnCatalogDefinitions().map((feature) =>
         buildFeatureAvailability(feature, userLike)
     );
+
+    const tutorEco = await getTutorEconomyConfig();
+    const tutorSilver = Math.max(0, Math.round(Number(tutorEco.tutorSilverCostPerQuestion) || 0));
+    const canPayTutor =
+        tutorSilver <= 0 ||
+        wallet.silver >= tutorSilver ||
+        wallet.gold + Number.EPSILON >= TUTOR_EXPLAIN_GOLD_FALLBACK;
 
     const agentLockedReason =
         wallet.freePersonalQueries > 0 || wallet.silver > 0
@@ -713,10 +881,15 @@ export function buildJinnCatalogFromUser(userLike) {
                 key: "tutor_explain",
                 title: "Tutor Explain",
                 visible: true,
-                locked: wallet.silver < 1,
-                lockedReason: wallet.silver < 1 ? "Need 1 Silver" : null,
-                affordable: wallet.silver >= 1,
-                priceLabel: "1 Silver",
+                locked: !canPayTutor,
+                lockedReason: !canPayTutor
+                    ? tutorSilver > 0
+                        ? `Need ${tutorSilver} Silver or ${TUTOR_EXPLAIN_GOLD_FALLBACK} Gold`
+                        : `Need ${TUTOR_EXPLAIN_GOLD_FALLBACK} Gold`
+                    : null,
+                affordable: canPayTutor,
+                priceLabel:
+                    tutorSilver <= 0 ? "Free (paid tier)" : `${tutorSilver} Silver`,
             },
         },
         features: featureCards,

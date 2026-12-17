@@ -6,6 +6,7 @@ import {
 } from "../services/engagementService.js";
 import Post from "../models/Post.js";
 import { getCachedBlockedUsers } from "../services/blockCacheService.js";
+import { userBlockedYouPayload, youBlockedUserPayload } from "../utils/blockHelpers.js";
 
 function invalidPostId(postId) {
     const s = String(postId || "").trim();
@@ -49,9 +50,11 @@ export const engageLike = async (req, res) => {
         ]);
         const authorStr = String(authorId);
         const userStr = String(userId);
-        const isBlocked = myBlocked.includes(authorStr) || authorBlocked.includes(userStr);
-        if (isBlocked) {
-            return res.status(403).json({ success: false, message: "Not allowed." });
+        if (authorBlocked.includes(userStr)) {
+            return res.status(403).json(userBlockedYouPayload());
+        }
+        if (myBlocked.includes(authorStr)) {
+            return res.status(403).json(youBlockedUserPayload());
         }
 
         const result = await toggleLike(postId, userId);
@@ -84,11 +87,13 @@ export const engageComment = async (req, res) => {
                 getCachedBlockedUsers(userId),
                 getCachedBlockedUsers(authorId),
             ]);
-            const isBlocked =
-                myBlocked.includes(String(authorId)) ||
-                authorBlocked.includes(String(userId));
-            if (isBlocked) {
-                return res.status(403).json({ success: false, message: "Not allowed." });
+            const authorStr = String(authorId);
+            const userStr = String(userId);
+            if (authorBlocked.includes(userStr)) {
+                return res.status(403).json(userBlockedYouPayload());
+            }
+            if (myBlocked.includes(authorStr)) {
+                return res.status(403).json(youBlockedUserPayload());
             }
         }
 

@@ -4,6 +4,7 @@
  */
 import jwt from "jsonwebtoken";
 import redis from "../config/redis.js";
+import User from "../models/userModel.js";
 
 const NS = "/social-messages";
 const PRESENCE_PREFIX = "aipc:social:msg:presence:";
@@ -57,6 +58,7 @@ export function initSocialMessagingSocket(io) {
           }
           lastPresenceRedisWriteMs = now;
           await redis.set(presenceKey(uid), "1", "EX", PRESENCE_TTL_SEC);
+          User.findByIdAndUpdate(uid, { lastActive: new Date(now) }).catch(() => {});
         }
       } catch {
         /* ignore */

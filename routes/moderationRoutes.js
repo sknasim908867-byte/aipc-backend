@@ -6,11 +6,12 @@
 
 import express from "express";
 import { protect } from "../middleware/authMiddleware.js";
-import { reportUserOrContent, blockUser } from "../controllers/moderationController.js";
+import { reportUserOrContent, blockUser, unblockUser } from "../controllers/moderationController.js";
 
 const router = express.Router();
 
 router.post("/report", protect, reportUserOrContent);
 router.post("/block", protect, blockUser);
+router.delete("/block/:targetId", protect, unblockUser);
 
 export default router;

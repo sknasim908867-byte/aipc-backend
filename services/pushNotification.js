@@ -9,9 +9,94 @@
 
 import admin from "../config/firebase.js";
 import User from "../models/userModel.js";
+import {
+    ROUTES,
+    userProfileRoute,
+    postRoute,
+    pkBattleRoute,
+} from "../utils/notificationDeepLinks.js";
 
 const AIPC_MESSAGING_CATEGORY = "aipc_messaging";
-const AIPC_ANDROID_CHANNEL = "default";
+const AIPC_PROMO_CATEGORY = "aipc_promo";
+const AIPC_ANDROID_CHANNEL_DEFAULT = "aipc-default";
+const AIPC_ANDROID_CHANNEL_MESSAGING = "aipc-messaging";
+const AIPC_ANDROID_CHANNEL_PROMO = "aipc-promo";
+
+const MESSAGING_TYPES = new Set(["follow", "like", "comment", "message", "message_request", "bank_import"]);
+const PROMO_TYPES = new Set([
+    "admin_promo",
+    "welcome_broadcast",
+    "admin_broadcast",
+    "study_journey_engagement",
+    "promo_video",
+    "inactivity",
+    "job_alert",
+    "kbc_daily_ca_reset",
+    "exam_daily_update",
+]);
+
+/** Firebase Admin must be initialized (FIREBASE_SERVICE_ACCOUNT in .env). */
+function isFirebaseReady() {
+    return admin.apps.length > 0;
+}
+export function isValidFcmDeviceToken(token) {
+    const t = String(token || "").trim();
+    if (!t || t.length < 20 || t.length > 4096) return false;
+    if (/^ExponentPushToken/i.test(t) || /^ExpoPushToken/i.test(t)) return false;
+    return true;
+}
+
+/** Collect every valid FCM token from legacy field + multi-device map. */
+export function collectFcmTokensFromLeanUser(u) {
+    const out = new Set();
+    const legacy = u?.fcmToken && String(u.fcmToken).trim();
+    if (legacy && isValidFcmDeviceToken(legacy)) out.add(legacy);
+    const ft = u?.fcmTokens;
+    if (!ft || typeof ft !== "object") return [...out];
+    if (ft instanceof Map) {
+        for (const v of ft.values()) {
+            const x = v && String(v).trim();
+            if (x && isValidFcmDeviceToken(x)) out.add(x);
+        }
+    } else {
+        for (const v of Object.values(ft)) {
+            const x = v && String(v).trim();
+            if (x && isValidFcmDeviceToken(x)) out.add(x);
+        }
+    }
+    return [...out];
+}
+
+/** Send push to all devices registered for a user document. */
+export async function sendPushToUser(userLean, payload) {
+    const tokens = collectFcmTokensFromLeanUser(userLean);
+    if (!tokens.length) return;
+    if (tokens.length === 1) {
+        await sendPushNotification(tokens[0], payload);
+        return;
+    }
+    await sendMulticastPush(tokens, payload);
+}
+
+function resolveAndroidChannelId(payload) {
+    if (payload?.channelId) return String(payload.channelId);
+    const t = String(payload?.type ?? "").toLowerCase();
+    if (MESSAGING_TYPES.has(t)) return AIPC_ANDROID_CHANNEL_MESSAGING;
+    if (PROMO_TYPES.has(t)) return AIPC_ANDROID_CHANNEL_PROMO;
+    return AIPC_ANDROID_CHANNEL_DEFAULT;
+}
+
+function resolveMessagingCategory(payload) {
+    const t = String(payload?.type ?? "").toLowerCase();
+    if (PROMO_TYPES.has(t) || payload?.categoryId === AIPC_PROMO_CATEGORY) {
+        return AIPC_PROMO_CATEGORY;
+    }
+    if (MESSAGING_TYPES.has(t) || payload?.categoryId === AIPC_MESSAGING_CATEGORY) {
+        return AIPC_MESSAGING_CATEGORY;
+    }
+    if (payload?.categoryId) return String(payload.categoryId);
+    return null;
+}
 
 /** Firebase Admin `FirebaseMessagingError.errorInfo.code` values that mean the token must be dropped. */
 const FCM_DEAD_TOKEN_CODES = new Set([
@@ -34,6 +119,7 @@ export function isUnregisteredFcmError(err) {
     if (blob.includes("unregistered")) return true;
     if (blob.includes("registration-token-not-registered")) return true;
     if (blob.includes("invalid-registration-token")) return true;
+    if (blob.includes("not a valid fcm registration token")) return true;
     return false;
 }
 
@@ -100,53 +186,106 @@ export async function removeDeadFcmTokenFromDb(rawToken) {
  * Maps `payload.type` to `user.notificationPrefs` key.
  * `null` = do not block (account/security/system messages).
  */
-function notificationTypeToPrefKey(type) {
+export function notificationTypeToPrefKey(type) {
     const t = String(type || "system").toLowerCase();
     const map = {
         like: "likes",
         comment: "comments",
         follow: "follows",
+        competitor_suggest: "follows",
         bank_publish: "newPosts",
-        room_created: "newPosts",
+        new_post: "newPosts",
+        post_created: "newPosts",
+        room_created: "live",
+        room_live: "live",
+        pk_room_live: "live",
+        yolo_live: "live",
         bank_import: "newPosts",
+        challenge_created: "challenges",
+        challenge_joined: "challenges",
+        challenge_activity: "friendActivity",
+        challenge_result: "challenges",
+        friend_activity: "friendActivity",
+        exam_alert: "exams",
+        exam_daily_update: "exams",
+        exam_countdown: "exams",
+        yolo_live: "live",
+        pk_battle: "live",
+        classroom_live: "live",
+        battle_alert: "live",
+        silver_daily: "coins",
+        gold_loot: "coins",
+        daily_reward: "coins",
+        promo_video: "coins",
         inactivity: "marketing",
-        daily_reward: "marketing",
         job_alert: "marketing",
-        battle_alert: "marketing",
-        friend_activity: "marketing",
-        yolo_live: "marketing",
-        pk_battle: "marketing",
+        study_journey_engagement: "marketing",
+        study_journey_sprint: "marketing",
+        study_journey_morning: "exams",
+        study_journey_rescue: "exams",
+        study_journey_friend_beat: "friendActivity",
+        study_journey_timetable_slot: "exams",
+        focus_guard_waste: "exams",
+        focus_guard_slot_block: "exams",
+        admin_promo: "marketing",
+        welcome_broadcast: "marketing",
+        admin_broadcast: "marketing",
     };
     return map[t] ?? null;
 }
 
-async function recipientAllowsNotificationType(fcmToken, payloadType) {
+/** Policy: master off + per-category off. System/account pushes always allowed. */
+export function userAllowsNotificationPush(prefs, payloadType) {
+    const p = prefs && typeof prefs === "object" ? prefs : {};
+    if (p.pushAll === false) return false;
     const prefKey = notificationTypeToPrefKey(payloadType);
     if (!prefKey) return true;
+    return p[prefKey] !== false;
+}
 
-    const user = await User.findOne({ fcmToken: String(fcmToken).trim() })
-        .select("notificationPrefs")
+async function findUsersForFcmTokens(tokens) {
+    const tokenSet = new Set(tokens.map((t) => String(t).trim()).filter(Boolean));
+    if (!tokenSet.size) return [];
+
+    const users = await User.find({
+        $or: [
+            { fcmToken: { $in: [...tokenSet] } },
+            { fcmTokens: { $exists: true, $ne: {} } },
+        ],
+    })
+        .select("+fcmToken +fcmTokens notificationPrefs")
         .lean();
-    if (!user) return true;
 
-    const prefs = user.notificationPrefs || {};
-    return prefs[prefKey] !== false;
+    return users.filter((u) => {
+        for (const t of collectFcmTokensFromLeanUser(u)) {
+            if (tokenSet.has(t)) return true;
+        }
+        return false;
+    });
+}
+
+async function recipientAllowsNotificationType(fcmToken, payloadType) {
+    const users = await findUsersForFcmTokens([fcmToken]);
+    const user = users[0];
+    if (!user) return true;
+    return userAllowsNotificationPush(user.notificationPrefs, payloadType);
 }
 
 async function filterTokensByNotificationPrefs(tokens, payloadType) {
-    const prefKey = notificationTypeToPrefKey(payloadType);
-    if (!prefKey || !tokens.length) return tokens;
+    if (!tokens.length) return tokens;
 
-    const users = await User.find({ fcmToken: { $in: tokens } })
-        .select("+fcmToken notificationPrefs")
-        .lean();
+    const users = await findUsersForFcmTokens(tokens);
+    const tokenToUser = new Map();
+    for (const u of users) {
+        for (const t of collectFcmTokensFromLeanUser(u)) {
+            if (!tokenToUser.has(t)) tokenToUser.set(t, u);
+        }
+    }
 
-    const byToken = new Map(users.filter((u) => u.fcmToken).map((u) => [u.fcmToken, u]));
     return tokens.filter((t) => {
-        const u = byToken.get(t);
+        const u = tokenToUser.get(t);
         if (!u) return true;
-        const prefs = u.notificationPrefs || {};
-        return prefs[prefKey] !== false;
+        return userAllowsNotificationPush(u.notificationPrefs, payloadType);
     });
 }
 
@@ -163,10 +302,16 @@ function buildDataPayload(payload) {
     const data = {
         link: stringifyDataValue(payload.link ?? "/notifications"),
         type: stringifyDataValue(payload.type ?? "system"),
-        click_action: "FLUTTER_NOTIFICATION_CLICK",
     };
     if (payload.route != null && payload.route !== "") {
         data.route = stringifyDataValue(payload.route);
+        data.url = stringifyDataValue(payload.url ?? payload.route);
+    }
+    if (payload.campaignId != null && payload.campaignId !== "") {
+        data.campaignId = stringifyDataValue(payload.campaignId);
+    }
+    if (payload.examName != null && payload.examName !== "") {
+        data.examName = stringifyDataValue(payload.examName);
     }
     if (payload.postId != null && payload.postId !== "") {
         data.postId = stringifyDataValue(payload.postId);
@@ -182,18 +327,28 @@ function buildDataPayload(payload) {
             data[k] = stringifyDataValue(v);
         }
     }
-    // After data merge so categoryId cannot be clobbered by nested `data`
-    if (String(payload.type ?? "") === "follow") {
-        data.categoryId = stringifyDataValue(AIPC_MESSAGING_CATEGORY);
+    const img = richNotificationImageUrl(payload);
+    if (img) {
+        data.imageUrl = stringifyDataValue(img);
+        data.senderAvatar = stringifyDataValue(img);
+        data.avatarUrl = stringifyDataValue(img);
     }
-    if (payload.categoryId != null && payload.categoryId !== "") {
+    const cat = resolveMessagingCategory(payload);
+    if (cat) {
+        data.categoryId = stringifyDataValue(cat);
+    } else if (payload.categoryId != null && payload.categoryId !== "") {
         data.categoryId = stringifyDataValue(payload.categoryId);
-    }
-    if (payload.imageUrl != null && payload.imageUrl !== "") {
-        data.imageUrl = stringifyDataValue(payload.imageUrl);
     }
     if (payload.videoUrl != null && payload.videoUrl !== "") {
         data.videoUrl = stringifyDataValue(payload.videoUrl);
+    }
+    if (payload.subtitle != null && payload.subtitle !== "") {
+        data.subtitle = stringifyDataValue(payload.subtitle);
+    }
+    const pushType = String(payload.type ?? "").toLowerCase();
+    const threadPeerId = payload.senderId || payload.data?.senderId;
+    if (threadPeerId && (pushType === "message" || pushType === "message_request")) {
+        data.tag = stringifyDataValue(`dm-${threadPeerId}`);
     }
     return data;
 }
@@ -216,15 +371,99 @@ function richNotificationImageUrl(payload) {
     return avatarUrl(payload);
 }
 
-async function sendFCMSingle(token, payload) {
+function buildApnsPayload(payload, img) {
+    const category = resolveMessagingCategory(payload);
+    const title = payload.title || "AIPC";
+    const body = payload.body || "You have a new notification";
+    const aps = {
+        alert: { title, body },
+        sound: "default",
+        ...(img ? { "mutable-content": 1 } : {}),
+        ...(category ? { category } : {}),
+    };
+    return {
+        payload: { aps },
+        ...(img ? { fcmOptions: { imageUrl: img } } : {}),
+    };
+}
+
+function buildExpoFcmDataPayload(payload) {
+    const title = payload.title || "AIPC";
+    const body = payload.body || "You have a new notification";
+    const bigText =
+        payload.data && typeof payload.data === "object" && payload.data.bigText
+            ? String(payload.data.bigText)
+            : "";
+    const displayBody = bigText.trim() || body;
+    const channelId = resolveAndroidChannelId(payload);
+    const cat = resolveMessagingCategory(payload);
     const data = buildDataPayload(payload);
+
+    // expo-notifications reads title/message/channelId/categoryId from data (not FCM notification block).
+    data.title = stringifyDataValue(title);
+    data.message = stringifyDataValue(displayBody);
+    data.channelId = stringifyDataValue(channelId);
+    if (cat) data.categoryId = stringifyDataValue(cat);
+    if (payload.subtitle != null && payload.subtitle !== "") {
+        data.subtitle = stringifyDataValue(payload.subtitle);
+    }
+
+    return data;
+}
+
+/** Types rendered by expo-notifications (Reply / Follow actions need data-only Android FCM). */
+function shouldUseExpoDataOnlyAndroid(payload) {
+    const t = String(payload?.type ?? "").toLowerCase();
+    if (MESSAGING_TYPES.has(t)) return true;
+    if (payload?.categoryId === AIPC_MESSAGING_CATEGORY) return true;
+    return false;
+}
+
+/**
+ * Android FCM config.
+ * Messaging/social: data-only so expo-notifications presents with category actions (Reply).
+ * Promos/system: include notification block for reliable display when app is killed.
+ */
+function buildAndroidFcmConfig(payload, img) {
+    const base = { priority: "high", ttl: 86400 };
+    if (shouldUseExpoDataOnlyAndroid(payload)) {
+        return base;
+    }
+
+    const title = payload.title || "AIPC";
+    const body = payload.body || "You have a new notification";
+    const bigText =
+        payload.data && typeof payload.data === "object" && payload.data.bigText
+            ? String(payload.data.bigText)
+            : "";
+    const displayBody = bigText.trim() || body;
+    const channelId = resolveAndroidChannelId(payload);
+
+    return {
+        ...base,
+        notification: {
+            title,
+            body: displayBody,
+            channelId,
+            ...(img ? { imageUrl: img } : {}),
+        },
+    };
+}
+
+async function sendFCMSingle(token, payload) {
+    if (!isFirebaseReady()) {
+        console.error("[FCM] Firebase Admin not initialized — push skipped (check FIREBASE_SERVICE_ACCOUNT)");
+        return;
+    }
+    const data = buildExpoFcmDataPayload(payload);
     const title = payload.title || "AIPC";
     const body = payload.body || "You have a new notification";
     const img = richNotificationImageUrl(payload);
+    const apns = buildApnsPayload(payload, img);
 
     const message = {
         token,
-        notification: { title, body },
+        // Data-only on mobile — expo-notifications renders with lock-screen actions + tap handling.
         data,
         webpush: {
             notification: {
@@ -239,32 +478,8 @@ async function sendFCMSingle(token, payload) {
                 link: payload.link || "/notifications",
             },
         },
-        android: {
-            priority: "high",
-            notification: {
-                channelId: AIPC_ANDROID_CHANNEL,
-                defaultSound: true,
-                defaultVibrateTimings: true,
-                sound: "default",
-                click_action: "FLUTTER_NOTIFICATION_CLICK",
-                ...(img ? { imageUrl: img } : {}),
-            },
-        },
-        ...(img
-            ? {
-                  apns: {
-                      payload: {
-                          aps: {
-                              "mutable-content": 1,
-                              sound: "default",
-                          },
-                      },
-                      fcmOptions: {
-                          imageUrl: img,
-                      },
-                  },
-              }
-            : {}),
+        android: buildAndroidFcmConfig(payload, img),
+        ...(Object.keys(apns.payload.aps).length ? { apns } : {}),
     };
 
     try {
@@ -278,14 +493,18 @@ async function sendFCMSingle(token, payload) {
 }
 
 async function sendFCMMulticast(tokens, payload) {
-    const data = buildDataPayload(payload);
+    if (!isFirebaseReady()) {
+        console.error("[FCM] Firebase Admin not initialized — multicast skipped");
+        return;
+    }
+    const data = buildExpoFcmDataPayload(payload);
     const title = payload.title || "AIPC";
     const body = payload.body || "You have a new notification";
     const img = richNotificationImageUrl(payload);
+    const apns = buildApnsPayload(payload, img);
 
     const message = {
         tokens,
-        notification: { title, body },
         data,
         webpush: {
             notification: {
@@ -298,30 +517,8 @@ async function sendFCMMulticast(tokens, payload) {
                 link: payload.link || "/notifications",
             },
         },
-        android: {
-            priority: "high",
-            notification: {
-                channelId: AIPC_ANDROID_CHANNEL,
-                defaultSound: true,
-                defaultVibrateTimings: true,
-                ...(img ? { imageUrl: img } : {}),
-            },
-        },
-        ...(img
-            ? {
-                  apns: {
-                      payload: {
-                          aps: {
-                              "mutable-content": 1,
-                              sound: "default",
-                          },
-                      },
-                      fcmOptions: {
-                          imageUrl: img,
-                      },
-                  },
-              }
-            : {}),
+        android: buildAndroidFcmConfig(payload, img),
+        ...(Object.keys(apns.payload.aps).length ? { apns } : {}),
     };
 
     try {
@@ -364,14 +561,23 @@ export const sendPushNotification = async (fcmToken, payload) => {
  */
 export const sendMulticastPush = async (tokens, payload) => {
     if (!tokens || tokens.length === 0) return;
+    if (!isFirebaseReady()) {
+        console.error("[FCM] Firebase Admin not initialized — batch push skipped");
+        return;
+    }
 
-    const batch = tokens.slice(0, 500).filter((t) => t && typeof t === "string" && t.trim());
-    if (batch.length === 0) return;
+    const CHUNK = 500;
+    for (let i = 0; i < tokens.length; i += CHUNK) {
+        const batch = tokens
+            .slice(i, i + CHUNK)
+            .filter((t) => t && typeof t === "string" && t.trim());
+        if (batch.length === 0) continue;
 
-    const afterPrefs = await filterTokensByNotificationPrefs(batch, payload?.type);
-    if (afterPrefs.length === 0) return;
+        const afterPrefs = await filterTokensByNotificationPrefs(batch, payload?.type);
+        if (afterPrefs.length === 0) continue;
 
-    await sendFCMMulticast(afterPrefs, payload);
+        await sendFCMMulticast(afterPrefs, payload);
+    }
 };
 
 /**
@@ -379,7 +585,28 @@ export const sendMulticastPush = async (tokens, payload) => {
  * @param {string} recipientFcmToken
  * @param {string|{ senderName: string, senderId?: string, senderAvatar?: string }} senderOrData
  */
-export const notifyFollow = async (recipientFcmToken, senderOrData) => {
+function resolveRecipientTokens(recipientOrToken) {
+    if (!recipientOrToken) return [];
+    if (typeof recipientOrToken === "string") {
+        const t = recipientOrToken.trim();
+        return t ? [t] : [];
+    }
+    if (typeof recipientOrToken === "object") {
+        return collectFcmTokensFromLeanUser(recipientOrToken);
+    }
+    return [];
+}
+
+async function dispatchToTokens(tokens, payload) {
+    if (!tokens.length) return;
+    if (tokens.length === 1) {
+        await sendPushNotification(tokens[0], payload);
+        return;
+    }
+    await sendMulticastPush(tokens, payload);
+}
+
+export const notifyFollow = async (recipientOrToken, senderOrData) => {
     const senderName =
         typeof senderOrData === "string" ? senderOrData : senderOrData?.senderName || "Someone";
     const senderId =
@@ -390,13 +617,15 @@ export const notifyFollow = async (recipientFcmToken, senderOrData) => {
         typeof senderOrData === "object" && senderOrData?.senderAvatar
             ? String(senderOrData.senderAvatar).trim()
             : "";
-    await sendPushNotification(recipientFcmToken, {
-        title: `${senderName} started following you`,
-        body: "Tap to view their profile",
-        link: "/notifications",
+    const tokens = resolveRecipientTokens(recipientOrToken);
+    await dispatchToTokens(tokens, {
+        title: `👋 ${senderName} started following you!`,
+        body: "Congratulations! View their profile and follow back to practice together 🎉",
+        link: userProfileRoute(senderId),
+        route: userProfileRoute(senderId),
         type: "follow",
         categoryId: AIPC_MESSAGING_CATEGORY,
-        channelId: "aipc-messaging",
+        channelId: AIPC_ANDROID_CHANNEL_MESSAGING,
         senderId,
         ...(senderAvatar ? { senderAvatar } : {}),
     });
@@ -405,12 +634,33 @@ export const notifyFollow = async (recipientFcmToken, senderOrData) => {
 /**
  * Notify a user about a like on their post
  */
-export const notifyLike = async (recipientFcmToken, senderName) => {
-    await sendPushNotification(recipientFcmToken, {
-        title: `${senderName} liked your post`,
-        body: "Your post is getting traction!",
-        link: "/notifications",
+export const notifyLike = async (recipientOrToken, senderOrData) => {
+    const senderName =
+        typeof senderOrData === "string" ? senderOrData : senderOrData?.senderName || "Someone";
+    const postId =
+        typeof senderOrData === "object" && senderOrData?.postId != null
+            ? String(senderOrData.postId)
+            : "";
+    const senderId =
+        typeof senderOrData === "object" && senderOrData?.senderId != null
+            ? String(senderOrData.senderId)
+            : "";
+    const senderAvatar =
+        typeof senderOrData === "object" && senderOrData?.senderAvatar
+            ? String(senderOrData.senderAvatar).trim()
+            : "";
+    const tokens = resolveRecipientTokens(recipientOrToken);
+    await dispatchToTokens(tokens, {
+        title: `❤️ ${senderName.split(/\s+/)[0] || senderName} liked your post!`,
+        body: "Your post is getting heat — tap to see who reacted 🔥",
+        link: postRoute(postId),
+        route: postRoute(postId),
         type: "like",
+        categoryId: AIPC_MESSAGING_CATEGORY,
+        channelId: AIPC_ANDROID_CHANNEL_MESSAGING,
+        postId,
+        senderId,
+        ...(senderAvatar ? { senderAvatar } : {}),
     });
 };
 
@@ -419,25 +669,32 @@ export const notifyLike = async (recipientFcmToken, senderName) => {
  * @param {string} recipientFcmToken
  * @param {string|{ senderName: string, postId: string, senderAvatar?: string }} senderOrData
  */
-export const notifyComment = async (recipientFcmToken, senderOrData) => {
+export const notifyComment = async (recipientOrToken, senderOrData) => {
     const senderName =
         typeof senderOrData === "string" ? senderOrData : senderOrData?.senderName || "Someone";
     const postId =
         typeof senderOrData === "object" && senderOrData?.postId != null
             ? String(senderOrData.postId)
             : "";
+    const senderId =
+        typeof senderOrData === "object" && senderOrData?.senderId != null
+            ? String(senderOrData.senderId)
+            : "";
     const senderAvatar =
         typeof senderOrData === "object" && senderOrData?.senderAvatar
             ? String(senderOrData.senderAvatar).trim()
             : "";
-    await sendPushNotification(recipientFcmToken, {
-        title: `${senderName} commented on your post`,
-        body: "Check out what they said",
-        link: "/notifications",
+    const tokens = resolveRecipientTokens(recipientOrToken);
+    await dispatchToTokens(tokens, {
+        title: `💬 ${senderName.split(/\s+/)[0] || senderName} commented!`,
+        body: "They left a message on your post — tap to read & reply 🔥",
+        link: postRoute(postId),
+        route: postRoute(postId),
         type: "comment",
         categoryId: AIPC_MESSAGING_CATEGORY,
-        channelId: "aipc-messaging",
+        channelId: AIPC_ANDROID_CHANNEL_MESSAGING,
         postId,
+        senderId,
         ...(senderAvatar ? { senderAvatar } : {}),
     });
 };
@@ -448,14 +705,21 @@ export const notifyComment = async (recipientFcmToken, senderOrData) => {
  * @param {object} data - { importerName, importerPhoto, bankTitle, postId, importerId }
  */
 export const notifyBankImport = async (sharerToken, data) => {
-    const { importerName, bankTitle, postId, importerId } = data;
+    const { importerName, bankTitle, postId, importerId, importerPhoto } = data;
+    const avatar =
+        typeof importerPhoto === "string" && importerPhoto.trim() ? importerPhoto.trim() : "";
     await sendPushNotification(sharerToken, {
         title: `📥 ${importerName} imported your bank!`,
         body: `"${bankTitle}" — tap to follow them back`,
-        link: `/notifications`,
+        link: ROUTES.notifications,
+        route: ROUTES.notifications,
         type: "bank_import",
+        categoryId: AIPC_MESSAGING_CATEGORY,
+        channelId: AIPC_ANDROID_CHANNEL_MESSAGING,
         postId: postId || "",
+        senderId: importerId || "",
         importerId: importerId || "",
+        ...(avatar ? { senderAvatar: avatar } : {}),
     });
 };
 
@@ -465,9 +729,10 @@ export const notifyBankImport = async (sharerToken, data) => {
 export const notifyBankPublish = async (followerTokens, data) => {
     const { publisherName, bankTitle, questionCount, postId } = data;
     await sendMulticastPush(followerTokens, {
-        title: `📚 New bank from ${publisherName}`,
-        body: `"${bankTitle}" • ${questionCount} questions — tap to import!`,
-        link: `/feed`,
+        title: `📚 ${publisherName} shared a question bank!`,
+        body: `"${bankTitle}" • ${questionCount} Qs — tap to import & practice now 🚀`,
+        link: ROUTES.feed,
+        route: ROUTES.feed,
         type: "bank_publish",
         postId: postId || "",
     });
@@ -527,7 +792,8 @@ export const notifyRoomCreated = async (followerTokens, data) => {
         body: topic
             ? `Topic: ${topic} — Join now and compete live!`
             : "A live battle room just opened — join now!",
-        link: `/live/${roomId}`,
+        link: pkBattleRoute(roomId),
+        route: pkBattleRoute(roomId),
         type: "room_created",
     });
 };
@@ -581,7 +847,7 @@ export const broadcastPkBattleJoin = async (followerTokens, data) => {
         route, // consumed by extractRoute() in usePushNotifications
         type: "pk_battle",
         senderAvatar: userAvatar,
-        channelId: "default",
+        channelId: AIPC_ANDROID_CHANNEL_DEFAULT,
         data: {
             roomId,
             action,

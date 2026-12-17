@@ -16,6 +16,7 @@ import mongoose from "mongoose";
 import PkBattle from "../models/PkBattle.js";
 import User     from "../models/userModel.js";
 import { serror } from "../utils/structuredLog.js";
+import { applyPkBattleScore, shapePkOutcome } from "../utils/pkBattleOutcome.js";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -39,7 +40,11 @@ function shapePending(battle, meId) {
         _id:       battle._id,
         direction: isChallenger ? "outgoing" : "incoming",
         status:    battle.status,
-        bankId:    battle.bankId,
+        bankId:    battle.bankId?._id
+            ? String(battle.bankId._id)
+            : battle.bankId
+                ? String(battle.bankId)
+                : null,
         opponent: {
             _id:    opponent._id,
             name:   opponent.name || opponent.username || "Student",
@@ -92,7 +97,7 @@ export async function getPendingBattles(req, res) {
 
         const battles = await PkBattle.find({
             $or: [{ challenger: meId }, { opponent: meId }],
-            status: "pending",
+            status: { $in: ["pending", "active"] },
         })
             .sort({ createdAt: -1 })
             .limit(50)
@@ -244,7 +249,16 @@ export async function acceptBattle(req, res) {
         battle.acceptedAt = new Date();
         await battle.save();
 
-        return res.json({ success: true, battle });
+        const populated = await PkBattle.findById(battle._id)
+            .populate("challenger", USER_FIELDS)
+            .populate("opponent", USER_FIELDS)
+            .lean();
+
+        return res.json({
+            success: true,
+            battle: populated,
+            bankId: String(populated.bankId),
+        });
     } catch (err) {
         serror("pkBattleController", "acceptBattle", err, { userId: String(req.user?._id ?? ""), battleId: req.params?.id });
         return res.status(500).json({ success: false, message: "Server error." });
@@ -289,6 +303,63 @@ export async function declineBattle(req, res) {
         return res.json({ success: true });
     } catch (err) {
         serror("pkBattleController", "declineBattle", err, { userId: String(req.user?._id ?? ""), battleId: req.params?.id });
+        return res.status(500).json({ success: false, message: "Server error." });
+    }
+}
+
+/**
+ * POST /pk-battles/:id/submit
+ * Body: { score: number }
+ * Records the caller's exam score; completes the duel when both players have submitted.
+ */
+export async function submitBattleResult(req, res) {
+    try {
+        const meId      = req.user._id;
+        const battleOid = toObjectId(req.params.id);
+        const score     = req.body?.score;
+
+        if (!battleOid) {
+            return res.status(400).json({ success: false, message: "Invalid battle ID." });
+        }
+
+        const battle = await PkBattle.findById(battleOid);
+        if (!battle) {
+            return res.status(404).json({ success: false, message: "Battle not found." });
+        }
+
+        const applied = applyPkBattleScore(battle.toObject(), meId, score);
+        if (!applied.ok) {
+            const status = applied.code === "FORBIDDEN" ? 403
+                : applied.code === "ALREADY_SUBMITTED" ? 409
+                : 400;
+            return res.status(status).json({ success: false, message: applied.message });
+        }
+
+        const next = applied.battle;
+        battle.challengerScore = next.challengerScore;
+        battle.opponentScore   = next.opponentScore;
+        battle.winner          = next.winner;
+        battle.status          = next.status;
+        battle.completedAt     = next.completedAt ?? battle.completedAt;
+        await battle.save();
+
+        const populated = await PkBattle.findById(battle._id)
+            .populate("challenger", USER_FIELDS)
+            .populate("opponent", USER_FIELDS)
+            .lean();
+
+        const outcome = shapePkOutcome(populated, meId);
+
+        return res.json({
+            success: true,
+            battle:  populated,
+            outcome,
+        });
+    } catch (err) {
+        serror("pkBattleController", "submitBattleResult", err, {
+            userId:   String(req.user?._id ?? ""),
+            battleId: req.params?.id,
+        });
         return res.status(500).json({ success: false, message: "Server error." });
     }
 }

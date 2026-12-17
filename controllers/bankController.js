@@ -43,11 +43,16 @@ import SocialNotification from "../models/SocialNotification.js";
 import Result from "../models/resultModel.js";
 import User from "../models/userModel.js";
 import PracticeProgress from "../models/StudentProgress.js";
+import { selectPracticeQuestions, clearSeenQuestions } from "../services/practiceSeenRedis.js";
 import { populateMainUser } from "../utils/crossDbPopulate.js";
 import ActivityService from "../services/UserActivityService.js";
 import { cacheWallet } from "../services/activityTracker.js";
 import redis from "../config/redis.js";
 import { invalidate as invalidateSuperCache } from "../middleware/superCache.js";
+import { clearSmartFeedLruCache } from "../services/cacheService.js";
+import { ONBOARDING_DIAGNOSTIC_QUESTION_COUNT } from "../constants/onboardingDiagnostic.js";
+import { findSemanticDuplicatesForUser, indexBankQuestionsEmbeddings } from "../services/semanticSearchService.js";
+import { normalizeExamKey } from "../services/examIntelligenceService.js";
 import { notifyBankImport, notifyBankPublish, notifyBankPurchase, notifyBankFlagged, notifyBankBanned } from "../services/pushNotification.js";
 import { trackEvent } from "../services/PsychProfilerService.js";
 import { isStaffAdmin, canStaffModerate } from "../middleware/authMiddleware.js";
@@ -95,6 +100,79 @@ const UNLOCK_BANK_SILVER_COST = 5;
 const UNLOCK_BANK_GOLD_COST = 0.05;
 
 const getCacheKey = (domain, id, scope = 'public') => `aipc:v221:${domain}:${id}:${scope}`;
+
+function isAiGeneratedCommunityBank(bank) {
+    const tags = bank?.tags;
+    return Array.isArray(tags) && tags.some((t) => String(t).toLowerCase() === 'ai generated');
+}
+
+/** Auth cache exposes `id`; legacy handlers used `_id` — normalize for bank ownership queries. */
+function resolveAuthUserId(req) {
+    const raw = req.user?._id ?? req.user?.id;
+    if (raw == null || raw === '') return null;
+    const idStr = String(raw);
+    if (!mongoose.isValidObjectId(idStr)) return null;
+    return new mongoose.Types.ObjectId(idStr);
+}
+
+function getAuthUserIdStr(req) {
+    const uid = resolveAuthUserId(req);
+    return uid ? uid.toString() : '';
+}
+
+function bankOwnedByUser(bank, req) {
+    const userIdStr = getAuthUserIdStr(req);
+    if (!userIdStr || !bank) return false;
+    const createdByStr = (bank.createdBy?._id ?? bank.createdBy)?.toString?.() ?? '';
+    const legacyUserStr = bank.user?.toString?.() ?? '';
+    return createdByStr === userIdStr || legacyUserStr === userIdStr;
+}
+
+/** Recycle Bin — exclude soft-deleted banks from normal list/detail queries. */
+const NOT_DELETED_FILTER = { isDeleted: { $ne: true } };
+const RECYCLE_BIN_TTL_MS = 24 * 60 * 60 * 1000;
+
+function escapeRegex(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Multi-field bank search (title, subject, category, tags, slug, description) for exam hub at scale. */
+function mergeBankListSearchFilter(baseQuery, searchRaw) {
+    const term = String(searchRaw || '').trim();
+    if (!term) return baseQuery;
+    const rx = new RegExp(escapeRegex(term), 'i');
+    const searchClause = {
+        $or: [
+            { title: rx },
+            { subject: rx },
+            { category: rx },
+            { description: rx },
+            { slug: rx },
+            { tags: rx },
+        ],
+    };
+    if (baseQuery.$and) {
+        return { ...baseQuery, $and: [...baseQuery.$and, searchClause] };
+    }
+    return { $and: [baseQuery, searchClause] };
+}
+
+/** Category filter — matches indexed `category` field or any tag (exam-wise discovery). */
+function mergeBankListCategoryFilter(baseQuery, categoryRaw) {
+    const cat = String(categoryRaw || '').trim();
+    if (!cat || cat.toLowerCase() === 'all') return baseQuery;
+    const rx = new RegExp(escapeRegex(cat), 'i');
+    const categoryClause = {
+        $or: [
+            { category: rx },
+            { tags: { $elemMatch: { $regex: escapeRegex(cat), $options: 'i' } } },
+        ],
+    };
+    if (baseQuery.$and) {
+        return { ...baseQuery, $and: [...baseQuery.$and, categoryClause] };
+    }
+    return { $and: [baseQuery, categoryClause] };
+}
 
 async function hasActiveChallengeAccess({ challengeId, userId, bankId }) {
     if (!challengeId || !userId || !bankId) return false;
@@ -288,18 +366,21 @@ const sanitizeBankResponse = (bank) => {
         if (!list || !Array.isArray(list)) return [];
         return list.map(q => ({
             _id: q._id,
+            id: q.id || q._id,
             text: q.text || q.question,
             image: q.image,
             type: q.type,
             marks: q.marks,
+            negativeMarks: q.negativeMarks,
             topic: q.topic,
+            correctAnswer: q.correctAnswer,
             options: (q.options || []).map(opt => ({
                 id: opt.id,
                 text: opt.text,
                 image: opt.image,
-                isCorrect: opt.isCorrect
+                isCorrect: opt.isCorrect,
             })),
-            solution: q.solution
+            solution: q.solution,
         }));
     };
 
@@ -579,7 +660,13 @@ export const uploadBank = async (req, res) => {
                 chunkStore.set(uploadGroupId, {
                     title: title || "Untitled", questions: [],
                     receivedChunks: new Set(), totalChunks: Number(totalChunks),
-                    startTime: Date.now(), user: req.user._id
+                    startTime: Date.now(), user: req.user._id,
+                    onboardingDiagnostic: req.body?.onboardingDiagnostic === true,
+                    outputLanguage: req.body?.outputLanguage || '',
+                    targetExam: req.body?.targetExam || '',
+                    subject: subject || 'General',
+                    description: description || '',
+                    tags: Array.isArray(tags) ? tags : [],
                 });
             }
 
@@ -588,6 +675,9 @@ export const uploadBank = async (req, res) => {
                 session.questions.push(...questions);
                 session.receivedChunks.add(chunkIndex);
                 if (title) session.title = title;
+                if (Array.isArray(tags) && tags.length) session.tags = tags;
+                if (subject) session.subject = subject;
+                if (description) session.description = description;
             }
 
             if (session.receivedChunks.size !== session.totalChunks) {
@@ -599,6 +689,12 @@ export const uploadBank = async (req, res) => {
 
             req.body.questions = session.questions;
             req.body.title = session.title;
+            req.body.onboardingDiagnostic = session.onboardingDiagnostic === true;
+            if (session.outputLanguage) req.body.outputLanguage = session.outputLanguage;
+            if (session.targetExam) req.body.targetExam = session.targetExam;
+            if (session.subject) req.body.subject = session.subject;
+            if (session.description) req.body.description = session.description;
+            if (Array.isArray(session.tags) && session.tags.length) req.body.tags = session.tags;
             chunkStore.delete(uploadGroupId);
             log.info("📦 File Reconstructed");
         }
@@ -620,24 +716,45 @@ export const uploadBank = async (req, res) => {
             return new mongoose.Types.ObjectId();
         };
 
-        const normalizeQuestion = (q) => ({
-            _id: makeQId(q),
-            text: q.text || q.question,
-            image: q.image || "",          // ← question-level image (diagram / reasoning image)
-            type: q.type || "MCQ",
-            topic: q.topic || subject || "General",
-            difficulty: q.difficulty || "Moderate",
-            marks: q.marks || 4,
-            negativeMarks: q.negativeMarks || 1,
-            tags: Array.isArray(q.tags) ? q.tags : ["General"],
-            options: (q.options || []).map((opt, idx) => ({
+        const normalizeQuestion = (q) => {
+            const options = (q.options || []).map((opt, idx) => ({
                 id: makeOptId(),
                 text: typeof opt === 'object' ? opt.text : opt,
                 image: typeof opt === 'object' ? (opt.image || "") : "",
-                isCorrect: isOptionCorrect(opt, idx, q)
-            })),
-            solution: { text: q.solution?.text || q.explanation || "" }
-        });
+                isCorrect: isOptionCorrect(opt, idx, q),
+            }));
+            const correctIdx = options.findIndex((o) => o.isCorrect === true);
+            const correctLetter = correctIdx >= 0 ? String.fromCharCode(65 + correctIdx) : '';
+            const correctOptId = correctIdx >= 0 ? options[correctIdx].id : '';
+            const answerKey =
+                (typeof q.correctAnswer === 'string' && q.correctAnswer.trim())
+                || (typeof q.answer === 'string' && q.answer.trim())
+                || (typeof q.correct === 'string' && q.correct.trim())
+                || correctLetter
+                || '';
+            return {
+                _id: makeQId(q),
+                text: q.text || q.question,
+                image: q.image || "",
+                type: q.type || "MCQ",
+                topic: q.topic || subject || "General",
+                difficulty: q.difficulty || "Moderate",
+                marks: (q.marks != null && Number(q.marks) > 0) ? Number(q.marks) : (Number(req.body?.marksPerQuestion) > 0 ? Number(req.body.marksPerQuestion) : 4),
+                negativeMarks: (q.negativeMarks != null && String(q.negativeMarks).trim() !== '' && Number.isFinite(Number(q.negativeMarks)))
+                    ? Number(q.negativeMarks)
+                    : (q.negative != null && String(q.negative).trim() !== '' && Number.isFinite(Number(q.negative)))
+                        ? Number(q.negative)
+                        : ((req.body?.negativeMarks != null && String(req.body.negativeMarks).trim() !== '' && Number.isFinite(Number(req.body.negativeMarks)))
+                            ? Number(req.body.negativeMarks)
+                            : 1),
+                correctAnswer: answerKey,
+                right_ans: q.right_ans || answerKey,
+                correctOption: correctOptId || answerKey,
+                tags: Array.isArray(q.tags) ? q.tags : ["General"],
+                options,
+                solution: { text: q.solution?.text || q.explanation || "" },
+            };
+        };
 
         let finalSections = [], finalRootQuestions = [];
         if (rawSections.length > 0) {
@@ -651,6 +768,30 @@ export const uploadBank = async (req, res) => {
         const totalCount = finalSections.reduce((acc, s) => acc + s.questions.length, 0) + finalRootQuestions.length;
         log.info(`💾 Total Parsed: ${totalCount}`);
 
+        const isOnboardingBank = req.body.onboardingDiagnostic === true;
+        const minBankQuestions = isOnboardingBank
+            ? ONBOARDING_DIAGNOSTIC_QUESTION_COUNT
+            : 30;
+
+        if (isOnboardingBank) {
+            const diagUser = await User.findById(req.user._id)
+                .select('hasCompletedOnboardingDiagnostic onboardingDiagnosticBankId')
+                .lean();
+            if (diagUser?.hasCompletedOnboardingDiagnostic) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Welcome test already completed.',
+                });
+            }
+            if (diagUser?.onboardingDiagnosticBankId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Welcome test bank already exists. Open it from your dashboard.',
+                    bankId: String(diagUser.onboardingDiagnosticBankId),
+                });
+            }
+        }
+
         // CRIT-05: Storage limit — 200 banks FREE; extra slots require bankStorageSubscription
         const bankCount = await QuestionBank.countDocuments({ createdBy: req.user._id });
         if (bankCount >= 200) {
@@ -662,11 +803,13 @@ export const uploadBank = async (req, res) => {
             }
         }
 
-        // ── REWARD GATE A: Minimum 30 questions required ──────────────────────────
-        if (totalCount < 30) {
+        // ── REWARD GATE A: Minimum questions required ──────────────────────────
+        if (totalCount < minBankQuestions) {
             return res.status(400).json({
                 success: false,
-                message: "Reward failed: Minimum 30 questions required per bank."
+                message: isOnboardingBank
+                    ? `Welcome test needs at least ${minBankQuestions} questions.`
+                    : "Reward failed: Minimum 30 questions required per bank."
             });
         }
 
@@ -690,11 +833,37 @@ export const uploadBank = async (req, res) => {
             });
         }
 
-        // ── REWARD GATE C: Duplicate question check (per-user scope only) ────────
-        // Memory-safe: we hash question texts and query the lightweight
-        // `questionHashes` index — never download R2 zips to compare text.
+        // ── IN-BATCH DEDUP: collapse accidental copy-paste duplicates in this upload ─
+        // Cross-bank overlap is allowed (e.g. AIIMS CRE set 1 vs set 5 may share stems).
         const normalizeText = (str) => str.toLowerCase().replace(/[^a-z0-9]/g, '');
         const makeHash = (text) => crypto.createHash('md5').update(normalizeText(text)).digest('hex');
+        const seenInBatch = new Set();
+        const dedupeWithinBatch = (questions) => {
+            const kept = [];
+            for (const q of questions) {
+                const text = q?.text;
+                if (!text) continue;
+                const hash = makeHash(text);
+                if (seenInBatch.has(hash)) continue;
+                seenInBatch.add(hash);
+                kept.push(q);
+            }
+            return kept;
+        };
+
+        const preDedupeCount = finalSections.reduce((acc, s) => acc + s.questions.length, 0) + finalRootQuestions.length;
+        if (finalSections.length > 0) {
+            finalSections = finalSections.map((sec) => ({
+                ...sec,
+                questions: dedupeWithinBatch(sec.questions || []),
+            }));
+        } else {
+            finalRootQuestions = dedupeWithinBatch(finalRootQuestions);
+        }
+        const postDedupeCount = finalSections.reduce((acc, s) => acc + s.questions.length, 0) + finalRootQuestions.length;
+        if (preDedupeCount !== postDedupeCount) {
+            log.info(`🧹 In-batch dedup removed ${preDedupeCount - postDedupeCount} duplicate question(s)`);
+        }
 
         const allIncomingTexts = [
             ...finalRootQuestions.map(q => q.text).filter(Boolean),
@@ -702,14 +871,13 @@ export const uploadBank = async (req, res) => {
         ];
         const incomingHashes = allIncomingTexts.map(makeHash);
 
-        if (incomingHashes.length > 0) {
-            const duplicateFound = await QuestionBank.exists({
-                createdBy: req.user._id,
-                questionHashes: { $in: incomingHashes }
+        if (postDedupeCount < minBankQuestions) {
+            return res.status(400).json({
+                success: false,
+                message: isOnboardingBank
+                    ? `Welcome test needs at least ${minBankQuestions} unique questions after deduplication.`
+                    : `Minimum ${minBankQuestions} unique questions required (${postDedupeCount} after removing in-batch duplicates).`,
             });
-            if (duplicateFound) {
-                return res.status(400).json({ success: false, message: "repeat question found in your account" });
-            }
         }
 
         // --- 2. R2 UPLOAD (gzip compressed) ---
@@ -721,6 +889,35 @@ export const uploadBank = async (req, res) => {
         }
 
         // --- 3. MONGODB SAVE (lean when R2 active) ---
+        const tagList = Array.isArray(tags) ? tags : [];
+        const questionHasAiTag = (q) =>
+            Array.isArray(q?.tags) && q.tags.some((t) => String(t).toLowerCase() === 'ai generated');
+        const isAiGeneratedBank =
+            tagList.some((t) => String(t).toLowerCase() === 'ai generated')
+            || finalRootQuestions.some(questionHasAiTag)
+            || finalSections.some((s) => (s.questions || []).some(questionHasAiTag));
+        if (isAiGeneratedBank && !tagList.some((t) => String(t).toLowerCase() === 'ai generated')) {
+            tagList.unshift('AI Generated', 'Unique MCQs');
+        }
+        const bankConfig = {
+            ...config,
+            totalQuestions: totalCount,
+            marksPerQuestion: (config?.marksPerQuestion != null && Number(config.marksPerQuestion) > 0)
+                ? Number(config.marksPerQuestion)
+                : (Number(req.body?.marksPerQuestion) > 0 ? Number(req.body.marksPerQuestion) : 4),
+            negativeMarks: (config?.negativeMarks != null && String(config.negativeMarks).trim() !== '' && Number.isFinite(Number(config.negativeMarks)))
+                ? Number(config.negativeMarks)
+                : ((req.body?.negativeMarks != null && String(req.body.negativeMarks).trim() !== '' && Number.isFinite(Number(req.body.negativeMarks)))
+                    ? Number(req.body.negativeMarks)
+                    : 1),
+            ...(isOnboardingBank
+                ? {
+                    isOnboardingDiagnostic: true,
+                    outputLanguage: config?.outputLanguage || req.body.outputLanguage || '',
+                    targetExam: config?.targetExam || req.body.targetExam || finalTitle,
+                }
+                : {}),
+        };
         const newBank = new QuestionBank({
             title: finalTitle,
             slug: finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + uuidv4().slice(0, 6),
@@ -729,20 +926,41 @@ export const uploadBank = async (req, res) => {
             sections:  fileUrl ? [] : finalSections,
             questions: fileUrl ? [] : finalRootQuestions,
             fileUrl,
-            config: { ...config, totalQuestions: totalCount, marksPerQuestion: 4 },
+            config: bankConfig,
             totalMarks: totalCount * 4,
             thumbnailUrl: thumbnail,
-            tags: tags || [],
+            tags: tagList,
             questionHashes: incomingHashes,
             isActive: true, isPublished: true,
+            isGlobal: isAiGeneratedBank,
+            paidConfig: isAiGeneratedBank
+                ? { isPaid: false, priceGold: 0, freePreviewCount: 9999 }
+                : undefined,
             createdBy: req.user._id,
             user: req.user._id,
             createdAt: new Date()
         });
 
         await newBank.save();
+        if (isOnboardingBank) {
+            await User.findByIdAndUpdate(req.user._id, {
+                $set: { onboardingDiagnosticBankId: newBank._id },
+            });
+        }
         await invalidateBankCache(null);
         if (ActivityService) ActivityService.log(req, { userId: req.user._id, type: "SYSTEM", action: "BANK_CREATED", meta: { bankId: newBank._id } });
+
+        // Async semantic index — powers near-duplicate detection & future search at scale
+        const flatQuestionsForIndex = [
+            ...finalRootQuestions,
+            ...finalSections.flatMap((s) => s.questions || []),
+        ];
+        indexBankQuestionsEmbeddings({
+            userId: req.user._id,
+            bankId: newBank._id,
+            examKey: normalizeExamKey(finalTitle, subject || 'General'),
+            questions: flatQuestionsForIndex,
+        }).catch((e) => log.warn("Semantic bank index failed (non-fatal):", e.message));
 
         // ── REWARD: Grant exactly 2 Silver Coins; handle day-rollover reset ──────
         try {
@@ -790,7 +1008,7 @@ export const getBankById = async (req, res) => {
         // CRIT-01 FIX: userId is appended to isolate caches per user, preventing a
         // privileged user's warm cache from being served to an unprivileged user
         // (paywall bypass / cache-poisoning attack vector).
-        const userId = req.user?._id?.toString();
+        const userId = getAuthUserIdStr(req);
         const challengeId = typeof req.query?.challengeId === "string"
             ? req.query.challengeId.trim()
             : "";
@@ -820,7 +1038,9 @@ export const getBankById = async (req, res) => {
             }
         }
 
-        const query = mongoose.isValidObjectId(id) ? { _id: id } : { slug: id };
+        const query = mongoose.isValidObjectId(id)
+            ? { _id: id, ...NOT_DELETED_FILTER }
+            : { slug: id, ...NOT_DELETED_FILTER };
         const bank = await QuestionBank.findOne(query)
             .select("+questions +questions.options.isCorrect +questions.solution +sections +sections.questions +sections.questions.options.isCorrect +sections.questions.solution +fileUrl")
             .populate('createdBy', 'name')
@@ -846,12 +1066,17 @@ export const getBankById = async (req, res) => {
                 }
             } catch (r2Err) {
                 log.error("🔥 [VIEW] R2 fetch failed:", r2Err.message);
-                return res.status(502).json({ error: "Failed to load question data from cloud storage." });
+                const embeddedCount = (bank.questions || []).length
+                    + (bank.sections || []).flatMap((s) => s.questions || []).length;
+                if (embeddedCount === 0) {
+                    return res.status(502).json({ error: "Failed to load question data from cloud storage." });
+                }
+                log.warn(`⚠️ [VIEW] R2 failed — serving ${embeddedCount} embedded question(s) from MongoDB`);
             }
         }
 
         // Track view/study event for psychology profiling
-        trackEvent(req.user._id, 'STUDY_BANK', {
+        trackEvent(getAuthUserIdStr(req) || req.user?.id, 'STUDY_BANK', {
             tags: bank.tags || [],
             keywords: [bank.title, ...(bank.tags || [])],
             contentType: 'bank'
@@ -867,7 +1092,8 @@ export const getBankById = async (req, res) => {
         });
 
         let paidMeta = { isPaid: false };
-        if (bank.paidConfig?.isPaid && !isOwner && !hasChallengeAccess) {
+        const communityAiBank = isAiGeneratedCommunityBank(bank);
+        if (bank.paidConfig?.isPaid && !isOwner && !hasChallengeAccess && !communityAiBank) {
             const [marketplacePurchase, currencyUnlock] = await Promise.all([
                 MarketplaceBankPurchase.findOne({ bankId: bank._id, buyerId: userId }).lean(),
                 BankPurchase.findOne({ bankId: bank._id, userId }).lean(),
@@ -930,6 +1156,24 @@ export const getBankById = async (req, res) => {
                         safeBank.totalQuestions = next.length;
                         if (!safeBank.config) safeBank.config = {};
                         safeBank.config.totalQuestions = next.length;
+                        const mpq = Number(safeBank.config.marksPerQuestion) || 4;
+                        safeBank.totalMarks = next.length * mpq;
+                        safeBank.maxMarks = safeBank.totalMarks;
+                        const fullQ = qs.length;
+                        if (fullQ > next.length) {
+                            const fullDurSec =
+                                Number(safeBank.meta?.totalTimeSec) ||
+                                (Number(safeBank.config.totalDuration) > 0
+                                    ? Number(safeBank.config.totalDuration) * 60
+                                    : fullQ * 60);
+                            const paperDurSec = Math.max(
+                                Math.round((fullDurSec * next.length) / fullQ),
+                                next.length * 60,
+                            );
+                            if (!safeBank.meta) safeBank.meta = {};
+                            safeBank.meta.totalTimeSec = paperDurSec;
+                            safeBank.config.totalDuration = Math.max(Math.ceil(paperDurSec / 60), 1);
+                        }
                     }
                 }
             } catch (chErr) {
@@ -963,8 +1207,16 @@ export const getBankById = async (req, res) => {
 export const getAllBanks = async (req, res) => {
     try {
         const { page = 1, limit = 10, search, category } = req.query;
+        const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+        /** Cap list page size — large limits + inline R2 repair caused nginx 502 timeouts on 1GB VPS. */
+        const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
         const isAdmin = isStaffAdmin(req.user);
-        const userId  = req.user?._id;
+        const userId  = resolveAuthUserId(req);
+        const userIdStr = userId ? userId.toString() : '';
+
+        if (!isAdmin && !userId) {
+            return res.status(401).json({ success: false, error: 'User context required' });
+        }
 
         let cacheVersion = "1";
         if (redis && redis.status === 'ready') {
@@ -973,8 +1225,10 @@ export const getAllBanks = async (req, res) => {
             } catch (e) { /* non-fatal */ }
         }
 
-        const userScope = isAdmin ? 'admin' : String(userId);
-        const cacheKey = getCacheKey('list', `v${cacheVersion}_u${userScope}_p${page}_s${search || ''}_c${category || ''}`);
+        const userScope = isAdmin ? 'admin' : userIdStr;
+        const scopeFlag = req.query.scope === 'all' ? 'all' : 'mine';
+        const hubTab = String(req.query.hubTab || 'mcq').toLowerCase();
+        const cacheKey = getCacheKey('list', `v${cacheVersion}_u${userScope}_s${scopeFlag}_t${hubTab}_p${pageNum}_l${limitNum}_q${search || ''}_c${category || ''}`);
 
         if (redis && redis.status === 'ready') {
             try {
@@ -986,79 +1240,119 @@ export const getAllBanks = async (req, res) => {
             } catch (e) { /* non-fatal */ }
         }
 
-        // ── Build query: own banks + imported banks (+ optional platform isGlobal when scope=all) ──
+        // ── Build query by hub tab: mcq | ai | import | exam ──
         let importedBankMeta = []; // [{ bankId, importedFrom }]
-        let query = { isActive: true };
+        let importedIds = [];
+        let query = { isActive: true, ...NOT_DELETED_FILTER };
         const scopeAll = req.query.scope === 'all';
 
-        if (!isAdmin) {
+        if (!isAdmin && userId) {
             const userImportRecords = await BankImport.find({ importedBy: userId })
                 .select('bankId importedFrom')
                 .lean();
             importedBankMeta = userImportRecords;
-            const importedIds = userImportRecords.map(i => i.bankId);
+            importedIds = userImportRecords.map((i) => i.bankId).filter(Boolean);
+        }
 
-            const orClauses = [
-                { createdBy: userId },
-                { _id: { $in: importedIds } },
-            ];
-            // Never list other tenants’ private banks. `scope=all` adds platform banks only (isGlobal), not “all published”.
-            if (scopeAll) {
-                orClauses.push({ isGlobal: true });
+        if (hubTab === 'ai') {
+            // Public AI gallery — all users' AI banks, free for everyone (case + legacy isGlobal)
+            query = {
+                isActive: true,
+                isPublished: { $ne: false },
+                $or: [
+                    { tags: { $elemMatch: { $regex: /^ai\s*generated$/i } } },
+                    { tags: { $elemMatch: { $regex: /^unique\s*mcqs$/i } } },
+                    { isGlobal: true },
+                ],
+            };
+        } else if (hubTab === 'exam') {
+            // Mock test / exam builder — own + imported + global + community AI gallery
+            if (!isAdmin) {
+                const examOr = [
+                    { createdBy: userId },
+                    { user: userId },
+                    { isGlobal: true },
+                    { tags: { $elemMatch: { $regex: /^ai\s*generated$/i } } },
+                    { tags: { $elemMatch: { $regex: /^unique\s*mcqs$/i } } },
+                ];
+                if (importedIds.length) {
+                    examOr.push({ _id: { $in: importedIds } });
+                }
+                query = {
+                    isActive: true,
+                    isPublished: { $ne: false },
+                    $or: examOr,
+                };
+            }
+        } else if (!isAdmin) {
+            if (hubTab === 'import') {
+                query = {
+                    isActive: true,
+                    _id: { $in: importedIds.length ? importedIds : [] },
+                };
+            } else {
+                // mcq — user's own manual uploads (exclude AI-generated)
+                query = {
+                    isActive: true,
+                    $or: [{ createdBy: userId }, { user: userId }],
+                    tags: { $nin: ['AI Generated'] },
+                };
             }
 
-            query = { isActive: true, $or: orClauses };
+            if (scopeAll && hubTab === 'mcq') {
+                query = {
+                    isActive: true,
+                    $or: [
+                        { createdBy: userId },
+                        { user: userId },
+                        { isGlobal: true },
+                    ],
+                    tags: { $nin: ['AI Generated'] },
+                };
+            }
         }
 
-        if (search) query.title = { $regex: search, $options: "i" };
-        if (category && category !== "All") query.tags = category;
+        query = { ...query, ...NOT_DELETED_FILTER };
 
-        const banks = await QuestionBank.find(query)
-            .select("title slug description totalMarks config thumbnailUrl tags createdAt createdBy isActive isPremium fileUrl paidConfig totalEarnings adminStatus")
-            .populate("createdBy", "name photoUrl userId")
-            .sort({ createdAt: -1 })
-            .skip((page - 1) * limit)
-            .limit(parseInt(limit))
-            .lean();
-
-        // ── Auto-Repair: fix R2 banks with missing totalQuestions ──
-        const broken = banks.filter(b => b.fileUrl && isCloudEnabled && r2 && !(b.config?.totalQuestions > 0));
-        if (broken.length > 0) {
-            log.info(`🔧 [AUTO-REPAIR] Found ${broken.length} R2 banks with missing count — repairing inline…`);
-            await Promise.all(broken.map(async (bank) => {
-                try {
-                    const r2Data = await fetchQuestionsFromR2(bank.fileUrl);
-                    const repaired = (r2Data.questions || []).length +
-                        (r2Data.sections || []).flatMap(s => s.questions || []).length;
-                    if (repaired > 0) {
-                        bank.config = { ...(bank.config || {}), totalQuestions: repaired };
-                        bank.totalQuestions = repaired;
-                        QuestionBank.findByIdAndUpdate(bank._id, {
-                            'config.totalQuestions': repaired,
-                            totalMarks: repaired * (bank.config?.marksPerQuestion || 4)
-                        }).exec().catch(e => log.warn('Repair persist failed:', e.message));
-                    }
-                } catch (e) {
-                    log.warn(`⚠️ [AUTO-REPAIR] Could not repair bank ${bank._id}:`, e.message);
-                }
-            }));
+        if (search) query = mergeBankListSearchFilter(query, search);
+        if (category && category !== "All") {
+            if (hubTab === 'ai') {
+                query = {
+                    ...query,
+                    tags: { $all: ['AI Generated', category] },
+                };
+            } else {
+                query = mergeBankListCategoryFilter(query, category);
+            }
         }
 
-        // ── Fetch importer summary for all banks in one query ──
-        const bankIds = banks.map(b => b._id);
-        const allImports = await BankImport.find({ bankId: { $in: bankIds } })
-            .select('bankId importedBy')
-            .populate('importedBy', 'name photoUrl userId')
-            .lean();
+        const skip = (pageNum - 1) * limitNum;
+        const [banks, totalCount] = await Promise.all([
+            QuestionBank.find(query)
+                .select("title slug subject category description totalMarks config thumbnailUrl tags createdAt createdBy isActive isPremium paidConfig totalEarnings adminStatus")
+                .populate("createdBy", "name photoUrl userId")
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limitNum)
+                .lean(),
+            QuestionBank.countDocuments(query),
+        ]);
 
-        // Group importers by bankId (deduplicated)
+        // ── Importer avatars (skip on AI gallery tab — faster list paint) ──
+        const bankIds = banks.map((b) => b._id);
         const importersByBank = {};
-        for (const imp of allImports) {
-            if (!imp.bankId) continue;
-            const key = imp.bankId.toString();
-            if (!importersByBank[key]) importersByBank[key] = new Map();
-            if (imp.importedBy?._id) {
-                importersByBank[key].set(imp.importedBy._id.toString(), imp.importedBy);
+        if (hubTab !== 'ai' && bankIds.length > 0) {
+            const allImports = await BankImport.find({ bankId: { $in: bankIds } })
+                .select('bankId importedBy')
+                .populate('importedBy', 'name photoUrl userId')
+                .lean();
+            for (const imp of allImports) {
+                if (!imp.bankId) continue;
+                const key = imp.bankId.toString();
+                if (!importersByBank[key]) importersByBank[key] = new Map();
+                if (imp.importedBy?._id) {
+                    importersByBank[key].set(imp.importedBy._id.toString(), imp.importedBy);
+                }
             }
         }
 
@@ -1075,7 +1369,9 @@ export const getAllBanks = async (req, res) => {
             const importersMap = importersByBank[bankKey] || new Map();
             const uniqueImporters = [...importersMap.values()];
 
-            const isOwn = bank.createdBy?._id?.toString() === userId?.toString();
+            const createdByStr = (bank.createdBy?._id ?? bank.createdBy)?.toString?.() ?? '';
+            const legacyUserStr = bank.user?.toString?.() ?? '';
+            const isOwn = createdByStr === userIdStr || legacyUserStr === userIdStr;
             const isImported = !isOwn && myImportedSet.has(bankKey);
 
             return {
@@ -1093,7 +1389,10 @@ export const getAllBanks = async (req, res) => {
                     userId: u.userId
                 })),
                 // Paid access info (always include for frontend)
-                isPaid:       bank.paidConfig?.isPaid || false,
+                isAiBank:     Array.isArray(bank.tags) && bank.tags.some((t) => String(t).toLowerCase() === 'ai generated'),
+                isPaid:       (hubTab === 'ai' || hubTab === 'exam' || (Array.isArray(bank.tags) && bank.tags.some((t) => String(t).toLowerCase() === 'ai generated')))
+                    ? false
+                    : (bank.paidConfig?.isPaid || false),
                 priceGold:    bank.paidConfig?.priceGold || 0,
                 freePreview:  bank.paidConfig?.freePreviewCount || 10,
                 // Earnings only visible to owner
@@ -1103,8 +1402,13 @@ export const getAllBanks = async (req, res) => {
             };
         });
 
-        const count = await QuestionBank.countDocuments(query);
-        const response = { success: true, count, banks: mappedBanks };
+        const count = totalCount;
+        const response = {
+            success: true,
+            count,
+            hasMore: skip + banks.length < totalCount,
+            banks: mappedBanks,
+        };
 
         if (redis && redis.status === 'ready') {
             try {
@@ -1134,7 +1438,7 @@ export const updateBank = async (req, res) => {
         if (!existing) return res.status(404).json({ error: "Bank not found" });
 
         const isAdmin = isStaffAdmin(req.user);
-        const isOwner = existing.createdBy && existing.createdBy.toString() === req.user._id.toString();
+        const isOwner = bankOwnedByUser(existing, req);
         if (!isAdmin && !isOwner) return res.status(403).json({ error: "Not authorized" });
 
         if (meta.title) existing.title = meta.title;
@@ -1204,8 +1508,11 @@ export const updateQuestionInBank = async (req, res) => {
         const { id, questionId } = req.params;
         const { text, options, solution } = req.body;
 
-        const bank = await QuestionBank.findById(id).select("+questions +sections +fileUrl");
+        const bank = await QuestionBank.findById(id).select("+questions +sections +fileUrl createdBy user");
         if (!bank) return res.status(404).json({ error: "Bank Not Found" });
+        if (!isStaffAdmin(req.user) && !bankOwnedByUser(bank, req)) {
+            return res.status(403).json({ error: "Not authorized" });
+        }
 
         // ── R2 PATH: fetch → mutate → re-upload ──
         if (bank.fileUrl && isCloudEnabled && r2) {
@@ -1289,13 +1596,15 @@ export const deleteBank = async (req, res) => {
     try {
         const bank = await QuestionBank.findById(req.params.id);
         if (!bank) return res.status(404).json({ error: "Not found" });
+        if (bank.isDeleted) {
+            return res.status(404).json({ error: "Not found" });
+        }
 
         const isAdmin = isStaffAdmin(req.user);
-        const isOwner = bank.createdBy && bank.createdBy.toString() === req.user._id.toString();
+        const isOwner = bankOwnedByUser(bank, req);
         if (!isAdmin && !isOwner) return res.status(403).json({ error: "Not authorized" });
 
         // DELETION GUARD: A paid bank that students have already purchased cannot be deleted.
-        // This protects buyers' access and prevents revenue-fraud (sell → delete → refund dispute).
         if (bank.paidConfig?.isPaid) {
             const hasPurchases = await MarketplaceBankPurchase.exists({ bankId: bank._id });
             if (hasPurchases) {
@@ -1306,18 +1615,100 @@ export const deleteBank = async (req, res) => {
             }
         }
 
-        if (isCloudEnabled && bank.fileUrl) {
-            try {
-                const fileKey = bank.fileUrl.match(/banks\/[^/?#]+/)?.[0];
-                if (fileKey) await r2.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: fileKey }));
-            } catch (e) { log.warn("Cloud delete failed:", e.message); }
-        }
-
-        await QuestionBank.deleteOne({ _id: req.params.id });
+        bank.isDeleted = true;
+        bank.deletedAt = new Date();
+        await bank.save();
         await invalidateBankCache(req.params.id);
-        res.json({ success: true, message: "Deleted" });
+
+        res.json({
+            success: true,
+            message: "Bank moved to Recycle Bin. It will be permanently deleted in 24 hours.",
+            deletedAt: bank.deletedAt,
+        });
 
     } catch (e) { res.status(500).json({ error: "Fail" }); }
+};
+
+/**
+ * GET /banks/quarantine — soft-deleted banks for the authenticated owner (Recycle Bin).
+ */
+export const getQuarantine = async (req, res) => {
+    try {
+        const userId = resolveAuthUserId(req);
+        if (!userId) {
+            return res.status(401).json({ success: false, error: "User context required" });
+        }
+
+        const banks = await QuestionBank.find(
+            { createdBy: userId, isDeleted: true },
+            { questions: 0, sections: 0 }
+        )
+            .select("title slug subject description thumbnailUrl config tags createdAt deletedAt createdBy")
+            .sort({ deletedAt: -1 })
+            .lean();
+
+        const rows = banks.map((b) => ({
+            _id: b._id,
+            title: b.title,
+            subject: b.subject || b.title,
+            totalQuestions: b.config?.totalQuestions || 0,
+            thumbnailUrl: b.thumbnailUrl || null,
+            deletedAt: b.deletedAt,
+            expiresAt: b.deletedAt
+                ? new Date(new Date(b.deletedAt).getTime() + RECYCLE_BIN_TTL_MS)
+                : null,
+        }));
+
+        return res.json({ banks: rows, count: rows.length });
+    } catch (e) {
+        return res.status(500).json({ success: false, error: e?.message || "Server error" });
+    }
+};
+
+/**
+ * PATCH /banks/:id/restore — restore a bank from the Recycle Bin.
+ */
+export const restoreBank = async (req, res) => {
+    try {
+        if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(400).json({ success: false, error: "Invalid bank ID." });
+        }
+
+        const userId = resolveAuthUserId(req);
+        if (!userId) {
+            return res.status(401).json({ success: false, error: "User context required" });
+        }
+
+        const bank = await QuestionBank.findOne({
+            _id: req.params.id,
+            createdBy: userId,
+            isDeleted: true,
+        });
+
+        if (!bank) {
+            return res.status(404).json({
+                success: false,
+                error: "Bank not found in your Recycle Bin, or already restored.",
+            });
+        }
+
+        bank.isDeleted = false;
+        bank.deletedAt = null;
+        await bank.save();
+        await invalidateBankCache(req.params.id);
+
+        return res.json({
+            success: true,
+            message: "Bank restored successfully.",
+            bank: {
+                _id: bank._id,
+                title: bank.title,
+                subject: bank.subject || bank.title,
+            },
+        });
+    } catch (e) {
+        return res.status(500).json({ success: false, error: e?.message || "Server error" });
+    }
 };
 
 export const updateStatus = async (req, res) => {
@@ -1344,8 +1735,11 @@ export const updateStatus = async (req, res) => {
 export const deleteSingleQuestion = async (req, res) => {
     try {
         const { id, questionId } = req.params;
-        const bank = await QuestionBank.findById(id).select("+questions +sections +fileUrl");
+        const bank = await QuestionBank.findById(id).select("+questions +sections +fileUrl createdBy user");
         if (!bank) return res.status(404).json({ error: "Not Found" });
+        if (!isStaffAdmin(req.user) && !bankOwnedByUser(bank, req)) {
+            return res.status(403).json({ error: "Not authorized" });
+        }
 
         // ── R2 PATH ──
         if (bank.fileUrl && isCloudEnabled && r2) {
@@ -1465,7 +1859,7 @@ export const getPracticeQuestions = async (req, res) => {
         const _practiceUserId = req.user?._id?.toString();
         const _practiceCreatorId = (bank.createdBy?._id || bank.createdBy)?.toString();
         const _practiceIsOwner = _practiceUserId && _practiceCreatorId && _practiceUserId === _practiceCreatorId;
-        if (bank.paidConfig?.isPaid && !_practiceIsOwner) {
+        if (bank.paidConfig?.isPaid && !_practiceIsOwner && !isAiGeneratedCommunityBank(bank)) {
             const [_mpPurchase, _bpPurchase] = await Promise.all([
                 MarketplaceBankPurchase.findOne({ bankId: bank._id, buyerId: _practiceUserId }).lean(),
                 BankPurchase.findOne({ bankId: bank._id, userId: _practiceUserId }).lean(),
@@ -1494,8 +1888,8 @@ export const getPracticeQuestions = async (req, res) => {
             return res.json({ success: true, questions: [], remaining: 0, mode: 'exhausted', message: 'Bank is empty' });
         }
 
-        const unseenQuestions = await PracticeProgress.filterUnseen(studentId, bank._id, allQs);
-        if (!unseenQuestions.length) {
+        const pick = await selectPracticeQuestions(studentId, bank._id, allQs, practiceCount);
+        if (pick.mode === 'exhausted' || !pick.selected.length) {
             return res.json({
                 success: true,
                 questions: [],
@@ -1505,18 +1899,12 @@ export const getPracticeQuestions = async (req, res) => {
             });
         }
 
-        const selectedQuestions = unseenQuestions
-            .sort(() => Math.random() - 0.5)
-            .slice(0, Math.min(practiceCount, unseenQuestions.length));
-
-        await PracticeProgress.markAsSeen(studentId, bank._id, selectedQuestions.map(q => q._id));
-
         res.json({
             success: true,
-            questions: selectedQuestions,
+            questions: pick.selected,
             totalAvailable: allQs.length,
-            remaining: Math.max(unseenQuestions.length - selectedQuestions.length, 0),
-            mode: 'fresh',
+            remaining: pick.remaining,
+            mode: pick.mode,
         });
 
     } catch (e) {
@@ -1590,7 +1978,7 @@ export const resetPracticeSession = async (req, res) => {
         const query = mongoose.isValidObjectId(bankId) ? { _id: bankId } : { slug: bankId };
         const bank = await QuestionBank.findOne(query).select('_id').lean();
         if (!bank) return res.status(404).json({ success: false, message: "Bank not found" });
-        await PracticeProgress.resetProgress(studentId, bank._id);
+        await clearSeenQuestions(studentId, bank._id);
         res.json({ success: true, message: "History reset successfully" });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
@@ -1926,20 +2314,47 @@ const appendUserActivity = (userId, type, data) => {
     });
 };
 
+/** Flatten all questions from bank doc (top-level + sections). */
+function flattenBankQuestions(bank) {
+    const out = [];
+    const pushQ = (q) => {
+        if (!q || !q._id) return;
+        const opts = (q.options || []).map((o) =>
+            typeof o === "string" ? o : String(o?.text || o?.label || "").trim(),
+        ).filter(Boolean);
+        out.push({
+            _id: String(q._id),
+            question: String(q.question || q.text || "").trim(),
+            options: opts.slice(0, 6),
+        });
+    };
+    for (const q of bank.questions || []) pushQ(q);
+    for (const sec of bank.sections || []) {
+        for (const q of sec.questions || []) pushQ(q);
+    }
+    return out;
+}
+
 /**
  * @desc    Share a bank to the social feed
  * @route   POST /api/banks/:id/share
- * @body    { visibility, caption }
+ * @body    { visibility, caption, questionIds?: string[] }
  */
 export const shareBank = async (req, res) => {
     try {
         const { id } = req.params;
-        const { visibility = 'public', caption = '', keywords = '', mentions = [] } = req.body;
+        const {
+            visibility = 'public',
+            caption = '',
+            keywords = '',
+            mentions = [],
+            questionIds = [],
+        } = req.body;
         const userId = req.user._id;
 
         // Load bank metadata (lean, no questions needed)
-        const bank = await QuestionBank.findById(id)
-            .select('title config thumbnailUrl tags createdBy paidConfig adminStatus')
+        let bank = await QuestionBank.findById(id)
+            .select('title config thumbnailUrl tags createdBy paidConfig adminStatus questions sections fileUrl')
             .lean();
         if (!bank) return res.status(404).json({ success: false, message: 'Bank not found.' });
 
@@ -1967,11 +2382,48 @@ export const shareBank = async (req, res) => {
             ? mentions.filter(m => mongoose.isValidObjectId(m)).map(m => new mongoose.Types.ObjectId(m))
             : [];
 
+        let selectedIds = Array.isArray(questionIds)
+            ? questionIds.map(String).filter(Boolean)
+            : [];
+        let previewQuestions = [];
+        let selectedCount = 0;
+
+        if (selectedIds.length > 0) {
+            if (bank.fileUrl && (!bank.questions?.length && !bank.sections?.length)) {
+                try {
+                    const r2Data = await fetchQuestionsFromR2(bank.fileUrl);
+                    bank.questions = r2Data.questions || [];
+                    bank.sections = r2Data.sections || [];
+                } catch (e) {
+                    log.warn('shareBank R2 load failed:', e.message);
+                }
+            }
+            const allQs = flattenBankQuestions(bank);
+            const idSet = new Set(selectedIds);
+            const picked = allQs.filter((q) => idSet.has(q._id));
+            if (!picked.length) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'No valid questions selected from this bank.',
+                });
+            }
+            selectedIds = picked.map((q) => q._id);
+            selectedCount = picked.length;
+            previewQuestions = picked.slice(0, 5).map((q) => ({
+                question: q.question.slice(0, 300),
+                options: q.options.slice(0, 4),
+            }));
+        }
+
         const bankMeta = {
             title: bank.title,
-            questionCount: bank.config?.totalQuestions || 0,
+            questionCount: selectedCount || bank.config?.totalQuestions || 0,
             thumbnailUrl: bank.thumbnailUrl || '',
-            tags: bank.tags || []
+            tags: bank.tags || [],
+            selectedQuestionIds: selectedIds,
+            selectedCount,
+            previewQuestions,
+            attachmentKind: selectedCount > 0 ? 'bank' : 'none',
         };
 
         // Create Post document with type bank_share
@@ -2070,6 +2522,7 @@ export const shareBank = async (req, res) => {
             .populate(populateMainUser("author", "name photoUrl userId role"))
             .lean();
 
+        clearSmartFeedLruCache();
         res.status(201).json({
             success: true,
             message: 'Bank shared to feed!',
@@ -2565,7 +3018,12 @@ export const unlockBank = async (req, res) => {
         }
 
         if (outcome?.type === 'insufficient') {
-            return res.status(402).json({ success: false, message: 'INSUFFICIENT_FUNDS' });
+            return res.status(402).json({
+                success: false,
+                code: 'INSUFFICIENT_FUNDS',
+                errorType: 'INSUFFICIENT_SILVER',
+                message: 'Not enough Silver or Gold to unlock this Question Bank. Earn Silver free via Reward Ads (+10 Silver) or Daily Check-in in Wallet, or convert Gold → Silver (1 Gold = 10 Silver).',
+            });
         }
 
         if (outcome?.type === 'already') {

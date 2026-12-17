@@ -4,30 +4,39 @@ import { compressText } from "../utils/compression.js";
 /** Minimum Sørensen–Dice coefficient on word sets to treat as ~80%+ intent match. */
 export const SUPPORT_CACHE_SIMILARITY_MIN = 0.8;
 
+const SUPPORT_CACHE_LANGUAGES = new Set([
+    "English",
+    "Hindi",
+    "Bengali",
+    "Tamil",
+    "Telugu",
+    "Marathi",
+]);
+
 /**
  * @param {string | undefined | null} raw
- * @returns {'English'|'Hindi'}
+ * @returns {'English'|'Hindi'|'Bengali'|'Tamil'|'Telugu'|'Marathi'}
  */
 export function normalizeSupportPreferredLanguage(raw) {
     const s = String(raw || "English").trim();
-    if (s === "Bengali") return "English";
-    if (s === "English" || s === "Hindi") return s;
+    if (SUPPORT_CACHE_LANGUAGES.has(s)) return s;
     const lower = s.toLowerCase();
-    if (lower.startsWith("bn")) return "English";
-    if (lower.startsWith("hi")) return "Hindi";
-    if (lower.startsWith("en")) return "English";
+    if (lower.startsWith("bn") || lower.includes("bengali") || lower.includes("bangla")) return "Bengali";
+    if (lower.startsWith("hi") || lower.includes("hindi")) return "Hindi";
+    if (lower.startsWith("ta") || lower.includes("tamil")) return "Tamil";
+    if (lower.startsWith("te") || lower.includes("telugu")) return "Telugu";
+    if (lower.startsWith("mr") || lower.includes("marathi")) return "Marathi";
+    if (lower.startsWith("en") || lower.includes("english")) return "English";
     return "English";
 }
 
 /**
  * @param {{ language?: string } | null | undefined} v
- * @returns {'English'|'Hindi'}
+ * @returns {'English'|'Hindi'|'Bengali'|'Tamil'|'Telugu'|'Marathi'}
  */
 function variationEffectiveLanguage(v) {
     const t = v && typeof v.language === "string" ? v.language.trim() : "";
-    if (t === "English" || t === "Hindi") return t;
-    if (t === "Bengali") return "English";
-    return "English";
+    return normalizeSupportPreferredLanguage(t || "English");
 }
 
 /** Variations at or below this score are excluded from selection and removed after feedback */

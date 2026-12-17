@@ -9,6 +9,8 @@
  * L2     Redis          3–10 ms     Per-user data (session, wallet)
  * L3     DB / R2        50–800 ms   Cold miss (populates L1+L2)
  *
+ * User-scoped routes (verify-session, wallet) also use L1 for sub-ms hot hits.
+ *
  * Usage (inject BEFORE route in server.js):
  *   app.use('/api/v1/banks',                 cache(300));          // 5-min, global
  *   app.use('/api/v1/auth/verify-session',   cache(15, 'user'));   // 15-s, per-user
@@ -29,7 +31,9 @@ const SUPER_CACHE_L1_PUB_CHANNEL = "aipc:supercache:l1:bust";
 // ─── L1: Process-level Map (ultra-fast, evicted on restart) ─────────────────
 const L1 = new Map();       // key → { body: Buffer, exp: ms-timestamp }
 // Higher cap for shared banks/exams keys; bounded for ~1GB VPS (~2–8 MB worst case).
-const L1_MAX = 900;         // hard cap (each entry ~2-8 KB)
+// L1 cap — spike keys only (~2–12 MB on 1GB VPS)
+const L1_MAX = 1200;
+const L1_USER_TTL_CAP_MS = 20_000; // per-user L1 never exceeds 20s (fresh wallet/session)
 
 // Sweep expired L1 entries every 30 seconds (non-blocking)
 setInterval(() => {
@@ -80,7 +84,8 @@ const toL2 = (key, serialized, ttlSec) => {
 // Global:   sc:g:/api/v1/banks/all
 // Per-user: sc:u:/api/v1/auth/verify-session:AbCd1234...xYz (last 20 chars of JWT)
 const buildKey = (req, scope) => {
-    const base = `sc:${scope === "user" ? "u" : "g"}:${req.originalUrl}`;
+    const urlPath = String(req.originalUrl || req.url || "").split("?")[0];
+    const base = `sc:${scope === "user" ? "u" : "g"}:${urlPath}`;
     if (scope !== "user") return base;
     const token = req.headers.authorization || "";
     return `${base}:${token.slice(-20) || "anon"}`;
@@ -99,21 +104,23 @@ export const cache = (ttl, scope = "global") => async (req, res, next) => {
     const key   = buildKey(req, scope);
     const ttlMs = ttl * 1000;
 
-    // ── Tier 1: L1 Map check (global only) ───────────────────────────────────
-    if (scope === "global") {
+    // ── Tier 1: L1 Map check (global + per-user hot paths) ───────────────────
+    if (scope === "global" || scope === "user") {
         const hit = fromL1(key);
         if (hit) {
             res.setHeader("X-Cache", "L1");
             res.setHeader("Content-Type", "application/json; charset=utf-8");
-            return res.send(hit);       // pre-serialised string, skip re-stringify
+            return res.send(hit);
         }
     }
 
     // ── Tier 2: L2 Redis check ────────────────────────────────────────────────
     const l2Hit = await fromL2(key);
     if (l2Hit) {
-        // Warm L1 from Redis for global routes
-        if (scope === "global") toL1(key, l2Hit, ttlMs * 0.9);
+        const l1TtlMs = scope === "user"
+            ? Math.min(ttlMs * 0.9, L1_USER_TTL_CAP_MS)
+            : ttlMs * 0.9;
+        toL1(key, l2Hit, l1TtlMs);
         res.setHeader("X-Cache", "L2");
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         return res.send(l2Hit);
@@ -130,7 +137,10 @@ export const cache = (ttl, scope = "global") => async (req, res, next) => {
             if (body && body.success !== false) {
                 _stored = true;
                 const serialized = JSON.stringify(body);
-                if (scope === "global") toL1(key, serialized, ttlMs);
+                const l1TtlMs = scope === "user"
+                    ? Math.min(ttlMs, L1_USER_TTL_CAP_MS)
+                    : ttlMs;
+                toL1(key, serialized, l1TtlMs);
                 toL2(key, serialized, ttl);
             }
         }
@@ -208,8 +218,12 @@ export const invalidate = async (pattern) => {
 
     if (!isRedisLive()) return;
     try {
-        const keys = await redis.keys(`sc:*${pattern}*`);
-        if (keys.length) await redis.del(...keys);
+        let cursor = "0";
+        do {
+            const [next, keys] = await redis.scan(cursor, "MATCH", `sc:*${pattern}*`, "COUNT", 128);
+            cursor = next;
+            if (keys.length) await redis.del(...keys);
+        } while (cursor !== "0");
 
         await redis.publish(
             SUPER_CACHE_L1_PUB_CHANNEL,

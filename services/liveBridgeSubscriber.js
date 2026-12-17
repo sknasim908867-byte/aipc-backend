@@ -46,11 +46,23 @@ import {
     notifyYoloLiveFollowersPush,
     notifyPKBattleFollowersPush,
     notifyClassroomStudentsPush,
+    notifyPkRoomLiveFollowersPush,
 } from "./retentionEngine.js";
 import { wealthLevelFromXp } from "../utils/wealthXpCurve.js";
 import WalletTransaction from "../models/transactionModel.js";
 import { getRedisClient } from "../config/redis.js";
+import { getPkStateRedis, isPkStateRedisConfigured, isPkStateRedisReady } from "../config/pkStateRedis.js";
 import { applyPkExitPenaltySettlement } from "../controllers/wallet.controller.js";
+
+function getPkSettlementRedisClient() {
+    if (isPkStateRedisConfigured() && isPkStateRedisReady()) {
+        return getPkStateRedis();
+    }
+    if (!isPkStateRedisConfigured()) {
+        return getRedisClient('critical');
+    }
+    return null;
+}
 
 const LIVE_EVENTS_CH  = "aipc:live:events";
 const BACKEND_PUSH_CH = "aipc:fcm:push";   // Live Server → Backend FCM triggers
@@ -206,51 +218,16 @@ const handleRoomJoined = (data) => {
  *          Capped at 500 FCM tokens per Firebase multicast limit.
  */
 const handleRoomCreated = async (data) => {
-    const { roomId, hostUserId, hostName, topic } = data;
-    if (!roomId || !hostName) return;
+    const { roomId, hostUserId, hostName, topic, roomName } = data;
+    if (!roomId || !hostName || !hostUserId) return;
 
     try {
-        const User               = await getUser();
-        const SocialNotification = await getSocialNotification();
-        const notifyRoomCreated  = await getRoomCreatedNotifier();
-
-        // Fetch up to 500 active users with an FCM token (exclude the host)
-        const users = await User.find({
-            _id:      { $ne: hostUserId || null },
-            fcmToken: { $exists: true, $ne: null, $ne: "" }
-        })
-        .select("_id fcmToken")
-        .limit(500)
-        .lean();
-
-        if (users.length === 0) return;
-
-        const tokens = users.map(u => u.fcmToken).filter(Boolean);
-
-        // Create one system notification document per recipient is too expensive at scale;
-        // instead create a single broadcast-style notification using the host as sender
-        // for a representative sample (first 200 users) to keep write load reasonable.
-        const SAMPLE = users.slice(0, 200);
-        const notifDocs = SAMPLE.map(u => ({
-            recipient:  u._id,
-            sender:     hostUserId || u._id,
-            type:       "room_created",
-            message:    `${hostName} started a live battle room — join now!`,
-            link:       `/live/${roomId}`,
+        await notifyPkRoomLiveFollowersPush({
             roomId,
-            roomTitle:  topic || `${hostName}'s Room`,
-            isRead:     false,
-        }));
-
-        // Bulk insert — ignore duplicates, non-blocking
-        SocialNotification.insertMany(notifDocs, { ordered: false }).catch(() => {});
-
-        // Firebase multicast push (max 500 tokens per call)
-        notifyRoomCreated(tokens, { hostName, roomId, topic }).catch(() => {});
-
-        if (!IS_PROD) {
-            console.log(`[LiveBridgeSub] room:created — pushed to ${tokens.length} users for room ${roomId}`);
-        }
+            userId: hostUserId,
+            userName: hostName,
+            roomName: roomName || topic || "",
+        });
     } catch (err) {
         console.warn("[LiveBridgeSub] handleRoomCreated error:", err.message);
     }
@@ -500,18 +477,19 @@ const handlePkGameEnded = async (data) => {
     const totalPrizePool = Math.max(0, Math.trunc(Number(data?.totalPrizePool) || 0));
     if (!roomId || !settlementEventId || totalPrizePool <= 0) return;
 
-    const redis = getRedisClient('critical');
-    if (!redis) {
+    const settlementLockRedis = getRedisClient('critical');
+    const pkRoomRedis = getPkSettlementRedisClient();
+    if (!settlementLockRedis || !pkRoomRedis) {
         console.warn('[LiveBridgeSub] pk:game-ended skipped: Redis unavailable');
         return;
     }
     const redisKey = settlementRedisKey(roomId, settlementEventId);
 
     try {
-        const locked = await redis.set(redisKey, settlementEventId, 'NX', 'EX', 60 * 60 * 24 * 30);
+        const locked = await settlementLockRedis.set(redisKey, settlementEventId, 'NX', 'EX', 60 * 60 * 24 * 30);
         if (locked !== 'OK') return;
 
-        await updateRoomSettlementSnapshot(redis, roomId, (room) => {
+        await updateRoomSettlementSnapshot(pkRoomRedis, roomId, (room) => {
             room.economy = normalizeSettlementRoomEconomy(room?.economy);
             if (hostUserId && !room.economy.hostUserId) room.economy.hostUserId = hostUserId;
             room.economy.settlementEventId = settlementEventId;
@@ -637,15 +615,19 @@ const dispatch = (raw) => {
     }
 };
 
+const LIVE_BRIDGE_DEBUG = process.env.LIVE_BRIDGE_DEBUG === "1";
+
 /**
  * aipc:fcm:push — JSON body from live-server (not wrapped in { event, data }).
  * Types: YOLO_LIVE | PK_BATTLE | CLASSROOM_LIVE
  */
 const dispatchBackendPush = (raw) => {
-    console.log(
-        `[DEBUG - SUBSCRIBER] 📥 Message received on aipc:fcm:push:`,
-        typeof raw === "string" ? raw.slice(0, 800) : raw,
-    );
+    if (LIVE_BRIDGE_DEBUG) {
+        console.log(
+            `[DEBUG - SUBSCRIBER] 📥 Message received on aipc:fcm:push:`,
+            typeof raw === "string" ? raw.slice(0, 800) : raw,
+        );
+    }
 
     let parsed;
     try {
@@ -660,10 +642,14 @@ const dispatchBackendPush = (raw) => {
 
     switch (t) {
         case "YOLO_LIVE": {
-            console.log(`[DEBUG - SUBSCRIBER] 🔀 Routing → YOLO_LIVE | roomId=${data.roomId}`);
+            if (LIVE_BRIDGE_DEBUG) {
+                console.log(`[DEBUG - SUBSCRIBER] 🔀 Routing → YOLO_LIVE | roomId=${data.roomId}`);
+            }
             const { roomId, userId, userName, title, body } = data;
             if (!roomId || !userId) {
-                console.log(`[DEBUG - SUBSCRIBER] ⛔ YOLO_LIVE dropped — missing roomId or userId`);
+                if (LIVE_BRIDGE_DEBUG) {
+                    console.log(`[DEBUG - SUBSCRIBER] ⛔ YOLO_LIVE dropped — missing roomId or userId`);
+                }
                 return;
             }
             const pushTitle = title || `${userName || "Someone"} is Live! 🎙️`;
@@ -673,29 +659,50 @@ const dispatchBackendPush = (raw) => {
                 userId,
                 title: pushTitle,
                 body:  pushBody,
+                roomTitle: data.roomTitle,
             }).catch((err) => console.warn("[LiveBridgeSub] YOLO_LIVE push error:", err.message));
             break;
         }
+        case "PK_ROOM_LIVE": {
+            if (LIVE_BRIDGE_DEBUG) {
+                console.log(
+                    `[DEBUG - SUBSCRIBER] 🔀 Routing → PK_ROOM_LIVE | roomId=${data.roomId} | host=${data.userId}`,
+                );
+            }
+            notifyPkRoomLiveFollowersPush({
+                roomId: data.roomId,
+                userId: data.userId,
+                userName: data.userName,
+                roomName: data.roomName,
+            }).catch((err) => console.warn("[LiveBridgeSub] PK_ROOM_LIVE push error:", err.message));
+            break;
+        }
         case "PK_BATTLE": {
-            console.log(
-                `[DEBUG - SUBSCRIBER] 🔀 Routing → PK_BATTLE | roomId=${data.roomId} | hostA=${data.hostA} | hostB=${data.hostB}`,
-            );
+            if (LIVE_BRIDGE_DEBUG) {
+                console.log(
+                    `[DEBUG - SUBSCRIBER] 🔀 Routing → PK_BATTLE | roomId=${data.roomId} | hostA=${data.hostA} | hostB=${data.hostB}`,
+                );
+            }
             notifyPKBattleFollowersPush(data).catch((err) =>
                 console.warn("[LiveBridgeSub] PK_BATTLE push error:", err.message),
             );
             break;
         }
         case "CLASSROOM_LIVE": {
-            console.log(
-                `[DEBUG - SUBSCRIBER] 🔀 Routing → CLASSROOM_LIVE | roomId=${data.roomId} | courseId=${data.courseId || "—"} | batchId=${data.batchId || "—"}`,
-            );
+            if (LIVE_BRIDGE_DEBUG) {
+                console.log(
+                    `[DEBUG - SUBSCRIBER] 🔀 Routing → CLASSROOM_LIVE | roomId=${data.roomId} | courseId=${data.courseId || "—"} | batchId=${data.batchId || "—"}`,
+                );
+            }
             notifyClassroomStudentsPush(data).catch((err) =>
                 console.warn("[LiveBridgeSub] CLASSROOM_LIVE push error:", err.message),
             );
             break;
         }
         default: {
-            console.log(`[DEBUG - SUBSCRIBER] ⚠️ Unknown push type (ignored):`, t);
+            if (LIVE_BRIDGE_DEBUG) {
+                console.log(`[DEBUG - SUBSCRIBER] ⚠️ Unknown push type (ignored):`, t);
+            }
         }
     }
 };

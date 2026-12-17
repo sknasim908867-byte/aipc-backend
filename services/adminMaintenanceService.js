@@ -7,6 +7,7 @@ import User from "../models/userModel.js";
 import UserBehavior from "../models/UserBehavior.js";
 import FeedPost from "../models/FeedPost.js";
 import AppErrorLog from "../models/appErrorLog.model.js";
+import { buildNoiseAppCrashMongoFilter } from "../controllers/appErrorLogController.js";
 import { cleanupDeletedUserParticipation } from "../utils/softDeleteUserCleanup.js";
 import { clearActivity, invalidateWallet, invalidateUserMeta } from "../services/activityTracker.js";
 import { invalidateAuthUserCache } from "../utils/authUserCache.js";
@@ -23,15 +24,16 @@ const DELETED_USER_BATCH = Math.min(
     Math.max(1, Number(process.env.ADMIN_PURGE_DELETED_USER_BATCH) || 25)
 );
 
-const NOISE_CRASH_FILTER = {
-    $or: [
-        { message: { $regex: /RNFBAppModule not found/i } },
-        { message: { $regex: /Native module RNFBAppModule/i } },
-        { message: { $regex: /^List Fetch Error:?$/i } },
-        { appVersion: { $regex: /^5[4-9]\.\d+\.\d+$/ } },
-        { appVersion: { $regex: /^[6-9]\d\.\d+\.\d+$/ } },
-    ],
-};
+const MONGO_PURGE_MAX_MS = Math.min(
+    180000,
+    Math.max(30000, Number(process.env.ADMIN_PURGE_MAX_TIME_MS) || 120000)
+);
+
+function purgeDeleteOpts() {
+    return { maxTimeMS: MONGO_PURGE_MAX_MS };
+}
+
+const NOISE_CRASH_FILTER = buildNoiseAppCrashMongoFilter();
 
 function cutoffDays(days) {
     return new Date(Date.now() - days * 24 * 60 * 60 * 1000);
@@ -151,14 +153,18 @@ export async function runAdminJunkPurge(opts = {}) {
         const cutoff90 = cutoffDays(90);
         const cutoff30 = cutoffDays(30);
 
+        const delOpts = purgeDeleteOpts();
         const [behavior, orphanFeed, oldCrashes] = await Promise.all([
-            UserBehavior.deleteMany({ createdAt: { $lt: cutoff60 } }),
-            FeedPost.deleteMany({
-                createdAt: { $lt: cutoff30 },
-                storyId: null,
-                postId: null,
-            }),
-            AppErrorLog.deleteMany({ createdAt: { $lt: cutoff90 } }),
+            UserBehavior.deleteMany({ createdAt: { $lt: cutoff60 } }, delOpts),
+            FeedPost.deleteMany(
+                {
+                    createdAt: { $lt: cutoff30 },
+                    storyId: null,
+                    postId: null,
+                },
+                delOpts
+            ),
+            AppErrorLog.deleteMany({ createdAt: { $lt: cutoff90 } }, delOpts),
         ]);
 
         result.mongo.userBehavior = behavior.deletedCount || 0;
@@ -166,7 +172,7 @@ export async function runAdminJunkPurge(opts = {}) {
         result.mongo.appErrorLogs = oldCrashes.deletedCount || 0;
 
         if (doNoise) {
-            const noise = await AppErrorLog.deleteMany(NOISE_CRASH_FILTER);
+            const noise = await AppErrorLog.deleteMany(NOISE_CRASH_FILTER, delOpts);
             result.mongo.noiseAppCrashes = noise.deletedCount || 0;
         }
 
@@ -178,6 +184,9 @@ export async function runAdminJunkPurge(opts = {}) {
 
         await runOrphanFeedPostCleanup();
         result.mongo.orphanFeedPostCleanup = "ran";
+
+        const { runExpiredFeedHardDelete } = await import("./expiredFeedHardDeleteService.js");
+        result.mongo.expiredFeedHardDelete = await runExpiredFeedHardDelete();
 
         await runStudyJourneyDataPurge();
         result.mongo.studyJourneyPurge = "ran";

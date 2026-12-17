@@ -200,9 +200,8 @@ challengeSchema.index({ creator: 1, createdAt: -1 });
 // Participant lookup (check if user already joined)
 challengeSchema.index({ "participants.userId": 1 });
 
-// Auto-cleanup: remove expired challenges 7 days after expiry
-// (grace period so users can still see results briefly)
-challengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 });
+// Auto-cleanup: Mongo TTL removes doc 1 day after expiresAt (cron also hard-deletes feed sidecars).
+challengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 24 * 60 * 60 });
 
 // ── UTILITY METHOD ────────────────────────────────────────────────────────────
 

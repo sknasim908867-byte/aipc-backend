@@ -29,15 +29,11 @@ const feedPostSchema = new mongoose.Schema(
             type: mongoose.Schema.Types.ObjectId,
             ref: "Story",
             default: null,
-            sparse: true,
-            index: true,
         },
         postId: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "Post",
             default: null,
-            sparse: true,
-            index: true,
         },
         category: {
             type: String,
@@ -69,7 +65,7 @@ const feedPostSchema = new mongoose.Schema(
         expiresAt: { type: Date, default: null, index: true },
         feedCardType: {
             type: String,
-            enum: ['user_post', 'daily_quiz', 'did_you_know', 'poll', 'topper_spotlight', null],
+            enum: ['user_post', 'daily_quiz', 'did_you_know', 'poll', 'topper_spotlight', 'exam_countdown', null],
             default: null,
         },
     },
@@ -79,6 +75,12 @@ const feedPostSchema = new mongoose.Schema(
 feedPostSchema.index({ createdAt: -1 });
 feedPostSchema.index({ category: 1, createdAt: -1 });
 feedPostSchema.index({ userId: 1, createdAt: -1 });
+// Compound index for smart-feed query with block filter (userId $nin + sort by _id desc)
+feedPostSchema.index({ userId: 1, _id: -1 });
+// Compound index for admin story lookup and storyId-based sidecar queries
+feedPostSchema.index({ storyId: 1, _id: -1 });
+// Sparse index for postId back-reference (only set on mirrored story FeedPosts)
+feedPostSchema.index({ postId: 1 }, { sparse: true });
 /** Auto-delete feed post documents ~30 days after `createdAt` (MongoDB TTL). */
 feedPostSchema.index({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 

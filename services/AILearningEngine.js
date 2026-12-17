@@ -44,7 +44,7 @@ export async function recordPollOutcome({ userId, subjectKey, isCorrect, postDif
     }
 
     const doc = await StudentBehaviorProfile.findOne({ studentId: userId });
-    if (!doc) return;
+    if (!doc?.stats?.topicPerformance) return;
 
     if (!doc.stats.topicPerformance.has(topic)) {
         doc.stats.topicPerformance.set(topic, {

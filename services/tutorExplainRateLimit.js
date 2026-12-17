@@ -1,14 +1,12 @@
 /**
- * Per-user daily cap on cache-miss AI tutor calls (protects free-tier API quotas).
- * Set TUTOR_EXPLAIN_DAILY_AI_LIMIT>0 to enable. Unset or 0 = no limit.
+ * Per-user daily cap on cache-miss AI tutor calls (protects API quotas).
+ * Set TUTOR_EXPLAIN_DAILY_AI_LIMIT>0 to enable hard daily AI ceiling. Unset or 0 = no limit.
  *
- * Free daily quota: first TUTOR_EXPLAIN_FREE_DAILY (default 10) fresh explanations
- * each calendar day are free (no silver charged). After that, 1 silver per explanation.
+ * Free daily quota: first `freeTutorDailyLimit` fresh explanations per calendar day are
+ * silver-free — value comes from SystemConfig + Redis cache (systemTutorConfig), not .env.
  */
 import { getRedisClient, REDIS_CONFIG } from '../config/redis.js';
-
-/** Number of free AI explanations a user gets per calendar day (silver-free). */
-const FREE_DAILY_LIMIT = Math.max(0, Number(process.env.TUTOR_EXPLAIN_FREE_DAILY ?? 10));
+import { getTutorEconomyConfig } from './systemTutorConfig.js';
 
 function dailyLimitEnabled() {
     const n = Number(process.env.TUTOR_EXPLAIN_DAILY_AI_LIMIT);
@@ -83,35 +81,52 @@ export async function releaseTutorAiSlot(userId) {
 }
 
 /**
- * Consume one free daily explanation slot.
- * The first FREE_DAILY_LIMIT (default 10) fresh explanations per calendar day are
- * silver-free. Returns { free: true, remaining } when a free slot was reserved,
- * or { free: false, remaining: 0 } once the daily allowance is exhausted.
- * Falls back to { free: true } on Redis errors so users are never wrongly blocked.
- *
+ * Consume one free daily explanation slot (silver-free tier).
  * @param {string} userId
  * @returns {Promise<{ free: boolean, remaining: number }>}
  */
 export async function reserveFreeTutorSlot(userId) {
-    if (FREE_DAILY_LIMIT <= 0) return { free: false, remaining: 0 };
+    const { freeTutorDailyLimit: freeDailyLimit } = await getTutorEconomyConfig();
+
+    if (freeDailyLimit <= 0) return { free: false, remaining: 0 };
 
     const redis = getRedisClient('high_frequency');
     if (!redis || redis.status !== 'ready') {
-        return { free: true, remaining: FREE_DAILY_LIMIT };
+        return { free: true, remaining: freeDailyLimit };
     }
 
     try {
         const key = freeKey(userId);
         const used = await redis.incr(key);
         if (used === 1) await redis.expire(key, 172800); // 48 h safety TTL
-        if (used > FREE_DAILY_LIMIT) {
+        if (used > freeDailyLimit) {
             await redis.decr(key);
             return { free: false, remaining: 0 };
         }
-        return { free: true, remaining: Math.max(0, FREE_DAILY_LIMIT - used) };
+        return { free: true, remaining: Math.max(0, freeDailyLimit - used) };
     } catch (e) {
         console.warn('[tutorExplainRateLimit] free-slot reserve skipped:', e?.message || e);
-        return { free: true, remaining: FREE_DAILY_LIMIT };
+        return { free: true, remaining: freeDailyLimit };
+    }
+}
+
+/**
+ * Undo one free-slot increment when no AI explanation was delivered (429, AI error, etc.).
+ * @param {string} userId
+ */
+export async function releaseFreeTutorSlot(userId) {
+    const { freeTutorDailyLimit: freeDailyLimit } = await getTutorEconomyConfig();
+    if (freeDailyLimit <= 0) return;
+
+    const redis = getRedisClient('high_frequency');
+    if (!redis || redis.status !== 'ready') return;
+
+    try {
+        const key = freeKey(userId);
+        const v = await redis.decr(key);
+        if (v < 0) await redis.incr(key);
+    } catch (e) {
+        console.warn('[tutorExplainRateLimit] free-slot release skipped:', e?.message || e);
     }
 }
 
@@ -121,15 +136,16 @@ export async function reserveFreeTutorSlot(userId) {
  * @returns {Promise<number>}
  */
 export async function getFreeTutorRemaining(userId) {
-    if (FREE_DAILY_LIMIT <= 0) return 0;
+    const { freeTutorDailyLimit: freeDailyLimit } = await getTutorEconomyConfig();
+    if (freeDailyLimit <= 0) return 0;
 
     const redis = getRedisClient('high_frequency');
-    if (!redis || redis.status !== 'ready') return FREE_DAILY_LIMIT;
+    if (!redis || redis.status !== 'ready') return freeDailyLimit;
 
     try {
         const val = await redis.get(freeKey(userId));
-        return Math.max(0, FREE_DAILY_LIMIT - (Number(val) || 0));
+        return Math.max(0, freeDailyLimit - (Number(val) || 0));
     } catch (e) {
-        return FREE_DAILY_LIMIT;
+        return freeDailyLimit;
     }
 }

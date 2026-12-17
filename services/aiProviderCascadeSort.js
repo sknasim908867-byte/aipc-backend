@@ -10,7 +10,7 @@ export function normalizeProviderKey(name) {
         .replace(/\s+/g, '');
 }
 
-const ORDER_TIE_BREAK = ['groq', 'gemini', 'openrouter', 'sambanova'];
+const ORDER_TIE_BREAK = ['groq', 'openrouter', 'sambanova', 'gemini'];
 
 /**
  * @param {Array<{ providerName?: string, order?: number }>} rows

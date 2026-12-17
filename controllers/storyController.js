@@ -3,16 +3,31 @@ import { promises as fsp } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 import Story from "../models/Story.js";
+import { assertUploadSizeByDetectedMime, cleanupTempFile } from "../services/uploadService.js";
+import StoryView from "../models/StoryView.js";
 import FeedPost from "../models/FeedPost.js";
+import { createMirrorPostFromFeedPost } from "../services/profilePostMirror.js";
 import { decompressFeedPayload } from "../services/feedPostCodec.js";
 import { uploadStreamToR2, R2_CONTEXT_FEED, publicUrlForKey, purgeStoryMediaFromR2 } from "../services/r2Storage.js";
 import { populateMainUser } from "../utils/crossDbPopulate.js";
-import { transcodeMp4ToHlsAndUpload, trimMp4ToTempFile } from "../services/videoService.js";
+import { transcodeMp4ToHlsAndUpload, trimMp4ToTempFile, probeDurationSec } from "../services/videoService.js";
+import { extractMp4FromZipUpload, safeUnlink } from "../services/zipVideoExtract.js";
 import { setHlsStoryCache, mgetHlsStoryCache, delHlsStoryCache } from "../services/redisService.js";
 import { getCachedBlockedUsers } from "../services/blockCacheService.js";
+import { isDeletedAccount } from "../utils/activeUser.js";
+import {
+    addStoryComment,
+    getStoryComments,
+    notifyFollowersNewStory,
+    recordStoryView,
+    toggleStoryLike,
+    viewedStoryIdSet,
+} from "../services/storyEngagement.js";
 import mongoose from "mongoose";
+import Post from "../models/Post.js";
 
 const MAX_DURATION_HOURS = 24 * 7; // 7 days cap (adjust if product needs more)
+const MAX_STORY_VIDEO_SEC = 60;
 
 /** `"false"` skips server ffmpeg HLS; client should ship ready-to-play assets (e.g. zip) or accept progressive MP4 only. */
 const STORY_SERVER_HLS = process.env.STORY_SERVER_HLS_TRANSCODE !== "false";
@@ -70,49 +85,6 @@ function parseDurationHours(raw) {
 }
 
 /**
- * FLAW-01 FIX: Validate file magic bytes against its declared MIME type.
- * Prevents MIME-spoofed uploads from reaching ffmpeg and causing CPU exhaustion.
- * @param {string} filePath - absolute path to the uploaded temp file
- * @param {string} declaredMime - MIME type declared by multer / the client
- * @returns {Promise<boolean>} true if magic bytes match the declared MIME category
- */
-async function validateFileMagicBytes(filePath, declaredMime) {
-    const VIDEO_SIGNATURES = [
-        { bytes: [0x00, 0x00, 0x00, null, 0x66, 0x74, 0x79, 0x70], mime: "video/" },  // mp4/mov ftyp box
-        { bytes: [0x1a, 0x45, 0xdf, 0xa3], mime: "video/webm" },                        // WebM/MKV EBML
-        { bytes: [0x52, 0x49, 0x46, 0x46], mime: "video/avi" },                         // AVI RIFF
-    ];
-    const IMAGE_SIGNATURES = [
-        { bytes: [0xff, 0xd8, 0xff], mime: "image/jpeg" },
-        { bytes: [0x89, 0x50, 0x4e, 0x47], mime: "image/png" },
-        { bytes: [0x47, 0x49, 0x46], mime: "image/gif" },
-        { bytes: [0x52, 0x49, 0x46, 0x46], mime: "image/webp" },
-        { bytes: [0x50, 0x4b, 0x03, 0x04], mime: "application/zip" },
-    ];
-
-    let fd;
-    try {
-        fd = await fsp.open(filePath, "r");
-        const buf = Buffer.alloc(16);
-        await fd.read(buf, 0, 16, 0);
-        await fd.close();
-
-        const sigs = declaredMime.startsWith("image/") || declaredMime === "application/zip"
-            ? IMAGE_SIGNATURES
-            : VIDEO_SIGNATURES;
-
-        for (const sig of sigs) {
-            const match = sig.bytes.every((b, i) => b === null || buf[i] === b);
-            if (match) return true;
-        }
-        return false;
-    } catch {
-        if (fd) { try { await fd.close(); } catch (_) {} }
-        return false;
-    }
-}
-
-/**
  * POST /upload — multipart: field `media`, body: durationInHours, optional text
  */
 export async function uploadStory(req, res) {
@@ -129,33 +101,70 @@ export async function uploadStory(req, res) {
             });
         }
 
-        const mediaType = mediaTypeFromMime(req.file.mimetype);
+        const mediaType = mediaTypeFromMime(req.file.detectedMime || req.file.mimetype);
         if (!mediaType) {
+            cleanupTempFile(req.file.path);
             return res.status(400).json({ success: false, message: "Only image or video uploads are allowed" });
         }
 
-        /** FLAW-01 FIX: Reject files whose magic bytes do not match their declared MIME type. */
-        const magicValid = await validateFileMagicBytes(req.file.path, req.file.mimetype);
-        if (!magicValid) {
-            fs.unlink(req.file.path, () => {});
-            return res.status(400).json({ success: false, message: "File content does not match declared type. Upload rejected." });
+        const st = await fsp.stat(req.file.path);
+        const sizeCheck = assertUploadSizeByDetectedMime(
+            req.file.detectedMime || req.file.mimetype,
+            st.size,
+        );
+        if (!sizeCheck.ok) {
+            cleanupTempFile(req.file.path);
+            return res.status(sizeCheck.status).json({ success: false, message: sizeCheck.message });
         }
 
         const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
         const extension = extensionFromUpload(req.file);
-        const isZipUpload =
+        const clientUploadedZip =
             extension === "zip" ||
             String(req.file.mimetype || "").toLowerCase() === "application/zip";
 
         let filePath = req.file.path;
         let displayText = text;
+        let uploadExtension = extension;
+        let uploadMime = req.file.mimetype;
 
-        if (STORY_SERVER_TRIM && mediaType === "video" && !isZipUpload) {
+        if (mediaType === "video" && clientUploadedZip) {
+            try {
+                const extractedPath = await extractMp4FromZipUpload(filePath);
+                safeUnlink(filePath);
+                filePath = extractedPath;
+                uploadExtension = "mp4";
+                uploadMime = "video/mp4";
+            } catch (zipErr) {
+                cleanupTempFile(req.file.path);
+                return res.status(400).json({
+                    success: false,
+                    message: zipErr?.message || "ZIP upload must contain an MP4 video",
+                });
+            }
+        }
+
+        if (mediaType === "video") {
+            try {
+                const clipSec = await probeDurationSec(filePath);
+                if (clipSec > MAX_STORY_VIDEO_SEC + 0.5) {
+                    safeUnlink(filePath);
+                    return res.status(400).json({
+                        success: false,
+                        message: `Video must be ${MAX_STORY_VIDEO_SEC} seconds or less (360p status upload)`,
+                    });
+                }
+            } catch (durErr) {
+                console.warn("[stories/upload] duration probe failed:", durErr?.message || durErr);
+            }
+        }
+
+        if (STORY_SERVER_TRIM && mediaType === "video") {
             const trim = parseClientTrimRange(displayText);
             if (trim) {
                 try {
                     const trimmedPath = await trimMp4ToTempFile(filePath, trim.startMs, trim.endMs);
-                    fs.unlink(filePath, () => {});
+                    safeUnlink(filePath);
                     filePath = trimmedPath;
                     displayText = stripClientTrimToken(displayText);
                 } catch (trimErr) {
@@ -171,7 +180,7 @@ export async function uploadStory(req, res) {
         let hlsPayload = null;
         let hlsFolderId = null;
 
-        if (STORY_SERVER_HLS && mediaType === "video" && !isZipUpload) {
+        if (STORY_SERVER_HLS && mediaType === "video") {
             hlsFolderId = randomUUID().replace(/-/g, "");
             try {
                 hlsPayload = await transcodeMp4ToHlsAndUpload(filePath, hlsFolderId);
@@ -184,12 +193,11 @@ export async function uploadStory(req, res) {
 
         try {
             const readStream = fs.createReadStream(filePath);
-            const uploadMime = isZipUpload ? "application/zip" : req.file.mimetype;
-            mediaFilename = await uploadStreamToR2(readStream, uploadMime, extension, {
+            mediaFilename = await uploadStreamToR2(readStream, uploadMime, uploadExtension, {
                 context: R2_CONTEXT_FEED,
             });
         } finally {
-            fs.unlink(filePath, () => {});
+            safeUnlink(filePath);
         }
         const expiresAt = new Date(Date.now() + durationInHours * 60 * 60 * 1000);
 
@@ -225,7 +233,7 @@ export async function uploadStory(req, res) {
         }
 
         try {
-            await FeedPost.createCompressed({
+            const feedDoc = await FeedPost.createCompressed({
                 userId: req.user._id,
                 storyId: story._id,
                 content: {
@@ -238,7 +246,7 @@ export async function uploadStory(req, res) {
                     durationInHours,
                     uploadedAt: new Date().toISOString(),
                     clientCompression: "react-native-compressor_hevc_or_fallback",
-                    ...(isZipUpload ? { videoPackagedAsZip: true } : {}),
+                    ...(clientUploadedZip ? { extractedFromZip: true } : {}),
                     ...(hlsPayload && hlsFolderId
                         ? {
                               hlsMasterUrl: hlsPayload.hlsMasterUrl,
@@ -249,14 +257,31 @@ export async function uploadStory(req, res) {
                         : {}),
                 },
                 r2Url: mediaFilename,
-                type: mediaType,
+                type: mediaType === "image" ? "image" : "video",
             });
+            let mirroredPostId = null;
+            try {
+                const mirrored = await createMirrorPostFromFeedPost(feedDoc.toObject(), {
+                    incrementCount: true,
+                });
+                mirroredPostId = mirrored?._id || null;
+            } catch (mirrorErr) {
+                console.warn("[stories/upload] profile mirror failed:", mirrorErr?.message || mirrorErr);
+            }
+
+            const refreshedFp = await FeedPost.findOne({ storyId: story._id })
+                .select("postId")
+                .lean();
+            const postIdForPush = refreshedFp?.postId || mirroredPostId;
+            if (postIdForPush) {
+                void notifyFollowersNewStory(req.user._id, story, postIdForPush);
+            }
         } catch (fpErr) {
             console.warn("[stories/upload] FeedPost sidecar skipped:", fpErr?.message || fpErr);
         }
 
         const populated = await Story.findById(story._id)
-            .populate(populateMainUser("userId", "name photoUrl"))
+            .populate(populateMainUser("userId", "name photoUrl accountDeletedAt"))
             .lean();
 
         const u = populated.userId;
@@ -322,23 +347,37 @@ export async function getStoryFeed(req, res) {
         const rows = await Story.find(storyFilter)
             .sort({ createdAt: -1 })
             .limit(50)
-            .populate(populateMainUser("userId", "name photoUrl"))
+            .populate(populateMainUser("userId", "name photoUrl accountDeletedAt"))
             .lean();
 
+        const storyIds = rows.map((r) => r._id);
         const videoIds = rows.filter((r) => r.mediaType === "video").map((r) => r._id);
         const redisPlayback = await mgetHlsStoryCache(videoIds);
 
-        const idsNeedingSidecar = rows
-            .filter((r) => r.mediaType !== "video" || !redisPlayback.has(String(r._id)))
-            .map((r) => r._id);
-
         const sidecars =
-            idsNeedingSidecar.length > 0
-                ? await FeedPost.find({ storyId: { $in: idsNeedingSidecar } })
-                      .select("storyId compressedMetadata compressedData")
+            storyIds.length > 0
+                ? await FeedPost.find({ storyId: { $in: storyIds } })
+                      .select(
+                          "storyId postId likeCount commentCount viewCount compressedMetadata compressedData",
+                      )
                       .lean()
                 : [];
         const sideByStory = new Map(sidecars.map((d) => [String(d.storyId), d]));
+
+        const postIds = sidecars.map((s) => s.postId).filter(Boolean);
+        const postsById = new Map();
+        if (postIds.length > 0) {
+            const posts = await Post.find({ _id: { $in: postIds }, isDeleted: { $ne: true } })
+                .select("likes likeCount commentCount")
+                .lean();
+            for (const p of posts) postsById.set(String(p._id), p);
+        }
+
+        const viewerId = req.user?._id || req.user?.id;
+        const serverViewed =
+            viewerId && storyIds.length
+                ? await viewedStoryIdSet(storyIds, String(viewerId))
+                : new Set();
 
         const decompressedByStory = new Map();
         await Promise.all(
@@ -351,10 +390,16 @@ export async function getStoryFeed(req, res) {
             })
         );
 
-        const stories = rows.map((s) => {
+        const stories = rows.filter((s) => !isDeletedAccount(s.userId)).map((s) => {
             const u = s.userId;
             const mediaUrl = publicUrlForKey(s.mediaFilename, R2_CONTEXT_FEED);
             const feedEnvelope = decompressedByStory.get(String(s._id)) || null;
+            const side = sideByStory.get(String(s._id)) || null;
+            const postDoc = side?.postId ? postsById.get(String(side.postId)) : null;
+            const likedByMe =
+                viewerId && postDoc?.likes
+                    ? postDoc.likes.some((id) => id.toString() === String(viewerId))
+                    : false;
 
             const fromRedis = redisPlayback.get(String(s._id));
             const fromDoc =
@@ -387,6 +432,12 @@ export async function getStoryFeed(req, res) {
                           hlsVideoId: playback.hlsVideoId,
                       }
                     : {}),
+                feedPostId: side?._id ? String(side._id) : null,
+                postId: side?.postId ? String(side.postId) : null,
+                likeCount: postDoc?.likeCount ?? side?.likeCount ?? 0,
+                commentCount: postDoc?.commentCount ?? side?.commentCount ?? 0,
+                isLiked: likedByMe,
+                viewedByMe: serverViewed.has(String(s._id)),
                 user: u
                     ? {
                           id: u._id?.toString(),
@@ -401,6 +452,111 @@ export async function getStoryFeed(req, res) {
     } catch (e) {
         console.error("[stories/feed]", e?.message || e);
         return res.status(500).json({ success: false, message: "Failed to load stories" });
+    }
+}
+
+/**
+ * POST /:storyId/view — record view (unwatched → watched ordering).
+ */
+export async function markStoryViewed(req, res) {
+    try {
+        const storyId = req.params.storyId;
+        if (!storyId || !/^[a-fA-F0-9]{24}$/.test(String(storyId))) {
+            return res.status(400).json({ success: false, message: "Invalid story id." });
+        }
+        const userId = req.user._id || req.user.id;
+        const resolved = await recordStoryView(storyId, userId);
+        if (!resolved) {
+            return res.status(404).json({ success: false, message: "Story not found." });
+        }
+        return res.json({ success: true, viewedByMe: true });
+    } catch (e) {
+        console.error("[stories/view]", e?.message || e);
+        return res.status(500).json({ success: false, message: "Failed to record view." });
+    }
+}
+
+/**
+ * POST /:storyId/like — toggle like (mirrored Post + push to author).
+ */
+export async function likeStory(req, res) {
+    try {
+        const storyId = req.params.storyId;
+        if (!storyId || !/^[a-fA-F0-9]{24}$/.test(String(storyId))) {
+            return res.status(400).json({ success: false, message: "Invalid story id." });
+        }
+        const userId = req.user._id || req.user.id;
+        const result = await toggleStoryLike(storyId, userId);
+        if (result?.error) {
+            return res.status(result.error.status).json({
+                success: false,
+                message: result.error.message,
+            });
+        }
+        return res.json({
+            success: true,
+            liked: result.liked,
+            likeCount: result.likeCount,
+        });
+    } catch (e) {
+        console.error("[stories/like]", e?.message || e);
+        return res.status(500).json({ success: false, message: "Could not update like." });
+    }
+}
+
+/**
+ * POST /:storyId/comments
+ */
+export async function commentOnStory(req, res) {
+    try {
+        const storyId = req.params.storyId;
+        const { text } = req.body;
+        if (!storyId || !/^[a-fA-F0-9]{24}$/.test(String(storyId))) {
+            return res.status(400).json({ success: false, message: "Invalid story id." });
+        }
+        if (!text?.trim()) {
+            return res.status(400).json({ success: false, message: "Comment text required." });
+        }
+        const userId = req.user._id || req.user.id;
+        const result = await addStoryComment(storyId, userId, text);
+        if (result?.error) {
+            return res.status(result.error.status).json({
+                success: false,
+                message: result.error.message,
+            });
+        }
+        return res.status(201).json({
+            success: true,
+            data: result.data,
+            commentCount: result.commentCount,
+        });
+    } catch (e) {
+        console.error("[stories/comment]", e?.message || e);
+        return res.status(500).json({ success: false, message: "Could not add comment." });
+    }
+}
+
+/**
+ * GET /:storyId/comments?page=1
+ */
+export async function listStoryComments(req, res) {
+    try {
+        const storyId = req.params.storyId;
+        if (!storyId || !/^[a-fA-F0-9]{24}$/.test(String(storyId))) {
+            return res.status(400).json({ success: false, message: "Invalid story id." });
+        }
+        const page = parseInt(req.query.page, 10) || 1;
+        const result = await getStoryComments(storyId, page);
+        if (result?.error) {
+            return res.status(result.error.status).json({
+                success: false,
+                message: result.error.message,
+            });
+        }
+        return res.json({ success: true, data: result.data });
+    } catch (e) {
+        console.error("[stories/comments]", e?.message || e);
+        return res.status(500).json({ success: false, message: "Failed to load comments." });
     }
 }
 
@@ -422,6 +578,7 @@ export async function deleteStory(req, res) {
         await purgeStoryMediaFromR2(story);
         await delHlsStoryCache(story._id);
         await FeedPost.deleteMany({ storyId: story._id });
+        await StoryView.deleteMany({ storyId: story._id });
         await Story.findByIdAndDelete(story._id);
 
         return res.json({ success: true, message: "Story deleted." });

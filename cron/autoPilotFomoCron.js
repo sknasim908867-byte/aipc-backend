@@ -22,7 +22,10 @@ const baseUserFilter = {
     isBanned: false,
     accountDeletedAt: null,
     fcmToken: { $exists: true, $nin: [null, ""] },
-    $nor: [{ "notificationPrefs.marketing": false }],
+    $nor: [
+        { "notificationPrefs.pushAll": false },
+        { "notificationPrefs.marketing": false },
+    ],
 };
 
 /**

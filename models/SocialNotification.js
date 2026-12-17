@@ -18,11 +18,11 @@ const socialNotificationSchema = new mongoose.Schema({
         index: true
     },
 
-    // Who triggered this notification
+    // Who triggered this notification (optional for admin/system alerts)
     sender: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User",
-        required: true
+        default: null,
     },
 
     // Notification type
@@ -30,17 +30,38 @@ const socialNotificationSchema = new mongoose.Schema({
         type: String,
         enum: [
             'follow', 'like', 'comment', 'mention', 'system',
-            'bank_import',        // Someone imported your shared bank
-            'bank_repost',        // Someone reposted your bank share
-            'bank_publish',       // A user you follow published a bank
-            'challenge_created',  // A user you follow created a challenge
-            'challenge_joined',   // Someone joined your challenge
-            'challenge_completed',// Someone completed your challenge
-            'challenge_result',   // Challenge results are ready
-            'prize_received',     // Prize credited to wallet
-            'room_created',       // A new live battle room has been created
-            'room_update',        // An existing room's state changed
-            'user_deleted'        // Admin deleted or banned the user's account
+            'bank_import',
+            'bank_repost',
+            'bank_publish',
+            'challenge_created',
+            'challenge_joined',
+            'challenge_completed',
+            'challenge_result',
+            'prize_received',
+            'room_created',
+            'room_update',
+            'user_deleted',
+            'admin_promo',
+            'inactivity',
+            'job_alert',
+            'daily_reward',
+            'silver_daily',
+            'gold_loot',
+            'exam_alert',
+            'exam_countdown',
+            'study_journey_engagement',
+            'study_journey_sprint',
+            'study_journey_morning',
+            'study_journey_rescue',
+            'battle_alert',
+            'pk_battle',
+            'classroom_live',
+            'welcome_broadcast',
+            'support_reply',
+            'promo_video',
+            'competitor_suggest',
+            'message',
+            'placement',
         ],
         required: true,
         index: true
@@ -71,6 +92,26 @@ const socialNotificationSchema = new mongoose.Schema({
         type: String,
         maxlength: 200,
         default: ""
+    },
+
+    // Optional push title (admin/system promos)
+    title: {
+        type: String,
+        default: null,
+        maxlength: 128,
+    },
+
+    // Rich banner image for admin promos
+    imageUrl: {
+        type: String,
+        default: null,
+        maxlength: 512,
+    },
+
+    // Extra metadata (actionLabel, badge, timerEndsAt, etc.)
+    meta: {
+        type: mongoose.Schema.Types.Mixed,
+        default: null,
     },
 
     // Read status

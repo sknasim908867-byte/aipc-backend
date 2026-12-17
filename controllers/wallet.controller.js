@@ -28,6 +28,7 @@ import {
     isGooglePlayProductPurchased,
 } from '../services/playBillingVerify.js';
 import { getRedisClient } from '../config/redis.js';
+import { getPkStateRedis, isPkStateRedisConfigured, isPkStateRedisReady } from '../config/pkStateRedis.js';
 import { verifySSV } from '../services/AdMobSecurity.js';
 import { serror, slog } from '../utils/structuredLog.js';
 
@@ -1733,7 +1734,7 @@ export const claimAdReward = async (req, res) => {
 
 /**
  * POST /api/v1/wallet/ad-fallback-spend
- * When a rewarded ad fails to load/show: deduct 2 or 5 Silver (priority) or equivalent Gold (silver/100).
+ * When a rewarded ad fails to load/show: deduct 2 or 5 Silver (priority) or equivalent Gold (silver/10).
  */
 export const spendAdFallback = async (req, res) => {
     try {
@@ -1748,9 +1749,10 @@ export const spendAdFallback = async (req, res) => {
             });
         }
 
-        // Integer-anchored Gold cost (3 decimal places) to prevent floating-point drift.
-        // e.g. silverCost=5 → 5/100 = 0.05000000000000000277... → round to 0.050
-        const goldCost = Math.round((silverCost / 100) * 1000) / 1000;
+        // 1 Gold = 10 Silver — round to 3 decimals to prevent floating-point drift.
+        // e.g. silverCost=5 → 0.5 Gold
+        const SILVER_PER_GOLD = 10;
+        const goldCost = Math.round((silverCost / SILVER_PER_GOLD) * 1000) / 1000;
 
         let updated = await User.findOneAndUpdate(
             { _id: userId, silverBalance: { $gte: silverCost } },
@@ -2253,6 +2255,20 @@ const PK_EXIT_PENALTY_REDIS_PREFIX = 'aipc:pk:exit-penalty:';
 const PK_EXIT_PENALTY_TTL_SEC = 30 * 24 * 60 * 60;
 const AI_PK_TOPIC_CHALLENGE_SILVER_FEE = 20;
 const AI_PK_SUPPORTED_GAME_MODES = new Set(['ai_topic_challenge', 'math_sprint', 'vocab_rush']);
+
+/** Used when all AI providers fail so PK battles can still start with MCQs. */
+const AI_PK_FALLBACK_QUESTION_PACK = [
+    { question: 'What is 12 × 8?', options: ['84', '96', '108', '88'], correctAnswer: 'B', topic: 'Math', difficulty: 'easy' },
+    { question: 'Which gas do plants release during photosynthesis?', options: ['Carbon dioxide', 'Oxygen', 'Nitrogen', 'Hydrogen'], correctAnswer: 'B', topic: 'Science', difficulty: 'easy' },
+    { question: 'The capital of India is —', options: ['Mumbai', 'Kolkata', 'New Delhi', 'Chennai'], correctAnswer: 'C', topic: 'GK', difficulty: 'easy' },
+    { question: 'Synonym of "Abundant" is —', options: ['Scarce', 'Plentiful', 'Tiny', 'Weak'], correctAnswer: 'B', topic: 'English', difficulty: 'medium' },
+    { question: 'If 20% of 250 is x, then x equals —', options: ['40', '50', '60', '45'], correctAnswer: 'B', topic: 'Math', difficulty: 'medium' },
+    { question: 'Who wrote "Discovery of India"?', options: ['Gandhi', 'Nehru', 'Tagore', 'Ambedkar'], correctAnswer: 'B', topic: 'GK', difficulty: 'medium' },
+    { question: 'Unit of electric current is —', options: ['Volt', 'Ohm', 'Ampere', 'Watt'], correctAnswer: 'C', topic: 'Science', difficulty: 'easy' },
+    { question: 'Antonym of "Ancient" is —', options: ['Old', 'Modern', 'Historic', 'Classic'], correctAnswer: 'B', topic: 'English', difficulty: 'easy' },
+    { question: 'LCM of 6 and 8 is —', options: ['12', '24', '48', '18'], correctAnswer: 'B', topic: 'Math', difficulty: 'medium' },
+    { question: 'Full form of GDP is —', options: ['Gross Domestic Product', 'General Domestic Price', 'Global Development Plan', 'Government Data Policy'], correctAnswer: 'A', topic: 'Economy', difficulty: 'medium' },
+];
 const PK_ACTIVE_BATTLE_PHASES = new Set(['QUESTION_ACTIVE', 'SECTION_ELIMINATION']);
 
 function getAiPkModeLabel(gameMode) {
@@ -2344,8 +2360,44 @@ function logPkWalletAuditJoin(auditUserId, feeAmount) {
     console.log(`[PK-WALLET-AUDIT] User: ${auditUserId} | Joined PK Room | Deducted Silver: ${feeAmount}`);
 }
 
-async function loadPkRoomSnapshot(roomId) {
-    const redis = getRedisClient('critical');
+/** Same Redis pool as aipc-live-server pkRoomStore (cloud-first), not backend local-first redis.js. */
+function getPkRoomRedisClient() {
+    if (isPkStateRedisConfigured() && isPkStateRedisReady()) {
+        return getPkStateRedis();
+    }
+    if (!isPkStateRedisConfigured()) {
+        return getRedisClient('critical');
+    }
+    return null;
+}
+
+async function resolvePkRoomRedisWithWait(timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        const client = getPkRoomRedisClient();
+        if (client) return client;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    return getPkRoomRedisClient();
+}
+
+const PK_SNAPSHOT_SERVER_WAIT_ATTEMPTS = 12;
+const PK_SNAPSHOT_SERVER_WAIT_MS = 400;
+
+async function loadPkRoomSnapshot(roomId, { waitForHost = false } = {}) {
+    const attempts = waitForHost ? PK_SNAPSHOT_SERVER_WAIT_ATTEMPTS : 1;
+    for (let i = 0; i < attempts; i += 1) {
+        const snap = await loadPkRoomSnapshotOnce(roomId);
+        if (snap.room || !snap.redis || !waitForHost) return snap;
+        if (i < attempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, PK_SNAPSHOT_SERVER_WAIT_MS));
+        }
+    }
+    return loadPkRoomSnapshotOnce(roomId);
+}
+
+async function loadPkRoomSnapshotOnce(roomId) {
+    const redis = getPkRoomRedisClient();
     if (!redis) return { redis: null, room: null, roomKey: PK_ROOM_HASH(roomId) };
     const roomKey = PK_ROOM_HASH(roomId);
     const raw = await redis.hget(roomKey, PK_ROOM_DATA_FIELD);
@@ -2747,7 +2799,8 @@ export const createAiPkTopicRoom = async (req, res) => {
         const userId = req.user.id;
         const roomId = typeof req.body?.roomId === 'string' ? req.body.roomId.trim() : '';
         const questionSource = normalizePkQuestionSource(req.body?.questionSource);
-        const aiCharge = questionSource === 'ai' ? AI_PK_TOPIC_CHALLENGE_SILVER_FEE : 0;
+        const isFreeGame = req.body?.isFreeGame === true;
+        const aiCharge = (questionSource === 'ai' && !isFreeGame) ? AI_PK_TOPIC_CHALLENGE_SILVER_FEE : 0;
         const rawGameMode = typeof req.body?.gameMode === 'string' ? req.body.gameMode.trim().toLowerCase() : '';
         const gameMode = AI_PK_SUPPORTED_GAME_MODES.has(rawGameMode) ? rawGameMode : 'ai_topic_challenge';
         const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
@@ -2756,6 +2809,8 @@ export const createAiPkTopicRoom = async (req, res) => {
         const targetExam = typeof req.body?.targetExam === 'string' && req.body.targetExam.trim()
             ? req.body.targetExam.trim()
             : '';
+        const rawLanguage = String(req.body?.outputLanguage || req.body?.language || '').trim();
+        const outputLanguage = rawLanguage && rawLanguage.toLowerCase() !== 'english' ? rawLanguage : 'English';
         const resolvedTopic = topic || (
             gameMode === 'math_sprint'
                 ? 'Math Sprint'
@@ -2781,6 +2836,9 @@ export const createAiPkTopicRoom = async (req, res) => {
             : gameMode === 'vocab_rush'
                 ? `Vocab Rush Prompt Add-on: Generate synonym/antonym or medical-english questions strictly relevant to ${targetExam} students.`
                 : `Focus tightly on the topic "${resolvedTopic}" while staying strictly within the ${targetExam} syllabus.`;
+        const langRule = outputLanguage !== 'English'
+            ? `Write ALL question stems and ALL options in ${outputLanguage} using natural native script of ${outputLanguage}. Return valid UTF-8 JSON {"questions":[...]}.`
+            : 'Write in clear English. Return valid JSON {"questions":[...]}.';
         const aiPrompt = [
             `Generate ${requestedQuestions} exam-oriented questions for the topic "${resolvedTopic}".`,
             `Context: The students are preparing for the ${targetExam} competitive exam. ALL questions must strictly match the syllabus, difficulty level, and pattern of this specific exam.`,
@@ -2788,6 +2846,7 @@ export const createAiPkTopicRoom = async (req, res) => {
             'Use a mix of conceptual checks and fast-recall questions, but do not generate random or out-of-syllabus content.',
             difficulty === 'hard' ? 'Make them challenging but fair.' : difficulty === 'easy' ? 'Keep them easy and confidence-building.' : 'Keep difficulty balanced.',
             modePromptAddon,
+            langRule,
         ].join(' ');
 
         const updated = await User.findOneAndUpdate(
@@ -2811,6 +2870,7 @@ export const createAiPkTopicRoom = async (req, res) => {
         }
 
         let rows;
+        let usedAiFallback = false;
         try {
             const { generateMcqsFromText } = await import('../services/aiGenerationService.js');
             rows = await generateMcqsFromText({
@@ -2820,15 +2880,9 @@ export const createAiPkTopicRoom = async (req, res) => {
                 pageRange: 'live-pk',
             });
         } catch (err) {
-            if (aiCharge > 0) {
-                await User.findByIdAndUpdate(userId, {
-                    $inc: { silverBalance: aiCharge },
-                }).catch(() => {});
-            }
-            return res.status(502).json({
-                success: false,
-                message: err?.message || 'AI challenge generation failed.',
-            });
+            console.warn('[createAiPkTopicRoom] AI providers failed — using built-in fallback pack:', err?.message || err);
+            rows = AI_PK_FALLBACK_QUESTION_PACK.slice(0, requestedQuestions);
+            usedAiFallback = true;
         }
 
         const questionPack = (Array.isArray(rows) ? rows : [])
@@ -2857,6 +2911,34 @@ export const createAiPkTopicRoom = async (req, res) => {
             })
             .filter(Boolean);
 
+        if (questionPack.length === 0) {
+            const fallbackRows = AI_PK_FALLBACK_QUESTION_PACK.slice(0, requestedQuestions);
+            const fallbackPack = fallbackRows
+                .map((row, idx) => {
+                    const optionValues = Array.isArray(row?.options)
+                        ? row.options.map((o) => String(o).trim()).filter(Boolean).slice(0, 4)
+                        : [];
+                    if (!row?.question || optionValues.length < 2) return null;
+                    let correctAnswer = row.correctAnswer;
+                    if (typeof correctAnswer === 'string') {
+                        correctAnswer = correctAnswer.trim().toUpperCase().charAt(0);
+                    }
+                    if (!['A', 'B', 'C', 'D'].includes(correctAnswer)) correctAnswer = 'A';
+                    return {
+                        id: `ai-fallback-${Date.now()}-${idx}`,
+                        question: String(row.question).trim(),
+                        options: optionValues,
+                        correctAnswer,
+                        topic: resolvedTopic,
+                        difficulty,
+                    };
+                })
+                .filter(Boolean);
+            if (fallbackPack.length > 0) {
+                questionPack.push(...fallbackPack);
+                usedAiFallback = true;
+            }
+        }
         if (questionPack.length === 0) {
             if (aiCharge > 0) {
                 await User.findByIdAndUpdate(userId, {
@@ -2940,13 +3022,31 @@ export const joinPkRoom = async (req, res) => {
             return res.status(401).json({ success: false, message: 'Authentication required.' });
         }
 
-        const redis = getRedisClient('critical');
+        const redis = await resolvePkRoomRedisWithWait();
         if (!redis) {
             return res.status(503).json({ success: false, message: 'PK room Redis unavailable.' });
         }
 
         const joinPaymentKey = PK_ROOM_JOIN_PAYMENT_KEY(roomId, userId);
-        const snapshot = await loadPkRoomSnapshot(roomId);
+
+        // Fast path: payment already settled — avoid ROOM_SNAPSHOT_PENDING retry storms when Redis sync lags.
+        const existingPaymentState = await redis.get(joinPaymentKey).catch(() => null);
+        if (existingPaymentState === 'paid') {
+            const paidSnap = await loadPkRoomSnapshot(roomId);
+            const paidEconomy = normalizePkRoomEconomy(paidSnap.room?.economy);
+            logPkWalletAuditJoin(auditUserId, 0);
+            return res.status(200).json({
+                success: true,
+                roomId,
+                entryFee: paidEconomy.entryFee ?? 0,
+                alreadyPaid: true,
+                isFreeGame: !!paidSnap.room?.isFreeGame,
+                prizePool: paidEconomy.prizePool,
+                questionSource: paidEconomy.questionSource,
+            });
+        }
+
+        const snapshot = await loadPkRoomSnapshot(roomId, { waitForHost: true });
         if (!snapshot.room) {
             // Host snapshot not in Redis yet (race) or Redis briefly empty — do not
             // return a fake "free join" or we skip entry-fee settlement. Client retries.
@@ -2991,8 +3091,8 @@ export const joinPkRoom = async (req, res) => {
             });
         }
 
-        const existingPaymentState = await redis.get(joinPaymentKey).catch(() => null);
-        if (existingPaymentState === 'paid') {
+        const recheckPaymentState = await redis.get(joinPaymentKey).catch(() => null);
+        if (recheckPaymentState === 'paid') {
             const freshSnapshot = await loadPkRoomSnapshot(roomId);
             const freshEconomy = normalizePkRoomEconomy(freshSnapshot.room?.economy);
             logPkWalletAuditJoin(auditUserId, 0);
@@ -3189,30 +3289,38 @@ export const broadcastPkJoin = async (req, res) => {
         const { roomId, action = 'created', userName = '', userAvatar = '' } = req.body || {};
         if (!roomId) return;
 
-        // 1. Fetch follower user IDs (people who follow this user)
-        const YoloFollow = (await import('../models/YoloFollow.js')).default;
-        const follows    = await YoloFollow.find({ following: String(userId) })
-            .select('follower')
-            .lean();
+        const {
+            collectFollowerUserIdsForHosts,
+            loadFollowerUsersWithPushTokens,
+        } = await import('../services/followerReachService.js');
+        const { collectFcmTokensFromLeanUser } = await import('../services/pushNotification.js');
 
-        if (!follows.length) return;
+        const followerIds = await collectFollowerUserIdsForHosts([String(userId)], {
+            excludeIds: [String(userId)],
+        });
+        if (!followerIds.length) return;
 
-        const followerIds = follows.map(f => f.follower).filter(Boolean);
+        const followers = await loadFollowerUsersWithPushTokens(followerIds);
+        const { recipientAllowsActivity } = await import('../services/engagementPushService.js');
+        const { expandExcludeUserIds, filterUsersExcludingActors } = await import(
+            '../utils/pushActorExclusion.js',
+        );
+        const actorExclude = await expandExcludeUserIds([String(userId)]);
+        const eligibleFollowers = filterUsersExcludingActors(followers, actorExclude);
 
-        // 2. Fetch their FCM tokens
-        const followers = await User.find({
-            $or: [
-                { _id:       { $in: followerIds } },
-                { firebaseUid: { $in: followerIds } },
-            ],
-        })
-            .select('+fcmToken fcmToken')
-            .lean();
-
-        const tokens = followers.map(u => u.fcmToken).filter(t => t && typeof t === 'string' && t.trim());
+        const fcmPayload = {
+            type: 'pk_battle',
+            senderId: String(userId),
+        };
+        const tokens = [
+            ...new Set(
+                eligibleFollowers.flatMap((u) => {
+                    if (!recipientAllowsActivity(u, fcmPayload, String(userId))) return [];
+                    return collectFcmTokensFromLeanUser(u);
+                }),
+            ),
+        ];
         if (!tokens.length) return;
-
-        // 3. Fire multicast push
         const { broadcastPkBattleJoin } = await import('../services/pushNotification.js');
         await broadcastPkBattleJoin(tokens, {
             userName:   userName  || 'Someone',
@@ -3359,5 +3467,373 @@ export const adminGetAllCoinOffers = async (req, res) => {
         serror('wallet.controller', 'adminGetAllCoinOffers', err, {});
         Logger.push('error', 'adminGetAllCoinOffers failed', { err: err.message });
         return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+const CASHFREE_ORDER_ID_RE = /^[a-zA-Z0-9_-]{6,64}$/;
+const CASHFREE_PAID_REDIS_PREFIX = 'aipc:cashfree:paid:';
+const CASHFREE_LOCK_REDIS_PREFIX = 'aipc:cashfree:lock:';
+const CASHFREE_PAID_TTL_SEC = 90 * 24 * 60 * 60;
+
+function getCashfreeConfig() {
+    const isProd = process.env.CASHFREE_ENV === 'PRODUCTION';
+    const appId = (process.env.CASHFREE_APP_ID || '').trim();
+    const secretKey = (process.env.CASHFREE_SECRET_KEY || '').trim();
+    const baseUrl = isProd
+        ? 'https://api.cashfree.com/pg/orders'
+        : 'https://sandbox.cashfree.com/pg/orders';
+    return {
+        isProd,
+        env: isProd ? 'PRODUCTION' : 'TEST',
+        appId,
+        secretKey,
+        baseUrl,
+        configured: !!(appId && secretKey && appId !== 'TEST_ID' && secretKey !== 'TEST_SECRET'),
+    };
+}
+
+function sanitizeCashfreeReturnUrl(rawReturnUrl) {
+    const fallback = 'https://aipcportal.in/wallet/buy?order_id={order_id}';
+    if (!rawReturnUrl || typeof rawReturnUrl !== 'string') return fallback;
+    try {
+        const parsed = new URL(rawReturnUrl.replace('{order_id}', 'ORDER_ID_PLACEHOLDER'));
+        const allowedHosts = new Set(['aipcportal.in', 'www.aipcportal.in', 'localhost', '127.0.0.1']);
+        if (!allowedHosts.has(parsed.hostname)) return fallback;
+        return rawReturnUrl;
+    } catch {
+        return fallback;
+    }
+}
+
+/**
+ * POST /api/v1/wallet/create-order
+ * Create a Cashfree Payment Order Session (PG v3, x-api-version: 2023-08-01)
+ */
+export const createCashfreeOrder = async (req, res) => {
+    try {
+        const {
+            amount,
+            order_currency = 'INR',
+            customer_email,
+            customer_phone,
+            return_url,
+        } = req.body || {};
+
+        const rawUserId = req.user?.id || req.user?._id;
+        if (!rawUserId) {
+            return res.status(401).json({ success: false, message: 'Authentication required.' });
+        }
+        const userId = String(rawUserId);
+
+        const numericAmount = Number(amount);
+        if (!Number.isFinite(numericAmount) || numericAmount < 1 || numericAmount > 100000) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid order amount. Must be between ₹1 and ₹100,000.',
+            });
+        }
+        const cleanAmount = Math.round(numericAmount * 100) / 100;
+
+        const cf = getCashfreeConfig();
+        if (!cf.configured) {
+            Logger.push('error', 'Cashfree order attempted without CASHFREE_APP_ID / CASHFREE_SECRET_KEY');
+            return res.status(503).json({
+                success: false,
+                code: 'CASHFREE_NOT_CONFIGURED',
+                message: 'Online payment gateway is not configured on the server yet.',
+            });
+        }
+
+        const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(-16) || 'user';
+        const orderId = `order_${Date.now()}_${safeUid}`;
+
+        const rawPhone = String(customer_phone || req.user?.phone || '').replace(/\D/g, '');
+        const cleanPhone = rawPhone.length >= 10 ? rawPhone.slice(-10) : '9999999999';
+        const cleanEmail = (typeof customer_email === 'string' && customer_email.includes('@'))
+            ? customer_email.trim()
+            : (req.user?.email || 'student@aipcportal.in');
+        const cleanCurrency = String(order_currency || 'INR').toUpperCase().slice(0, 3) || 'INR';
+
+        const payload = {
+            order_id: orderId,
+            order_amount: cleanAmount,
+            order_currency: cleanCurrency,
+            customer_details: {
+                customer_id: userId,
+                customer_phone: cleanPhone,
+                customer_email: cleanEmail,
+                customer_name: req.user?.name || 'AIPC Student',
+            },
+            order_meta: {
+                return_url: sanitizeCashfreeReturnUrl(return_url),
+            },
+        };
+
+        const response = await fetch(cf.baseUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'x-api-version': '2023-08-01',
+                'x-client-id': cf.appId,
+                'x-client-secret': cf.secretKey,
+            },
+            body: JSON.stringify(payload),
+        });
+
+        const data = await response.json();
+
+        if (!response.ok || !data?.payment_session_id) {
+            console.error('Cashfree Order Error:', data);
+            return res.status(response.ok ? 502 : response.status).json({
+                success: false,
+                message: data?.message || 'Failed to create Cashfree payment session',
+            });
+        }
+
+        return res.json({
+            success: true,
+            payment_session_id: data.payment_session_id,
+            order_token: data.payment_session_id,
+            order_id: orderId,
+            env: cf.env,
+        });
+    } catch (err) {
+        serror('wallet.controller', 'createCashfreeOrder', err, { userId: req.user?.id });
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+/**
+ * POST /api/v1/wallet/verify-order
+ * Verify Cashfree order status with Cashfree Orders API and idempotently credit Gold.
+ */
+export const verifyCashfreeOrder = async (req, res) => {
+    const orderId = String(req.body?.order_id || req.body?.orderId || '').trim();
+    const rawUserId = req.user?.id || req.user?._id;
+    if (!rawUserId) {
+        return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+    const userId = String(rawUserId);
+
+    if (!CASHFREE_ORDER_ID_RE.test(orderId)) {
+        return res.status(400).json({ success: false, message: 'Invalid order_id.' });
+    }
+
+    const cf = getCashfreeConfig();
+    if (!cf.configured) {
+        return res.status(503).json({
+            success: false,
+            code: 'CASHFREE_NOT_CONFIGURED',
+            message: 'Online payment gateway is not configured on the server yet.',
+        });
+    }
+
+    const redis = getRedisClient('critical');
+    const paidKey = `${CASHFREE_PAID_REDIS_PREFIX}${orderId}`;
+    const lockKey = `${CASHFREE_LOCK_REDIS_PREFIX}${orderId}`;
+    let lockAcquired = false;
+
+    try {
+        // 1. Fast idempotency check (Redis)
+        const cachedPaidRaw = await redis.get(paidKey).catch(() => null);
+        if (cachedPaidRaw) {
+            try {
+                const cached = JSON.parse(cachedPaidRaw);
+                if (String(cached.userId) !== userId) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'This payment order belongs to another account.',
+                    });
+                }
+                const u = await User.findById(userId).select('goldBalance').lean();
+                return res.status(200).json({
+                    success: true,
+                    alreadyProcessed: true,
+                    gold: u?.goldBalance ?? 0,
+                    coins: cached.coins ?? 0,
+                    order_id: orderId,
+                });
+            } catch { /* fall through to DB/API check */ }
+        }
+
+        // 2. Durable idempotency check (MongoDB WalletTransaction)
+        const existingTx = await WalletTransaction.findOne({
+            type: 'CASHFREE_GOLD',
+            'meta.orderId': orderId,
+        }).select('userId amount').lean();
+
+        if (existingTx) {
+            if (String(existingTx.userId) !== userId) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'This payment order belongs to another account.',
+                });
+            }
+            const u = await User.findById(userId).select('goldBalance').lean();
+            await redis.setex(paidKey, CASHFREE_PAID_TTL_SEC, JSON.stringify({
+                userId,
+                coins: existingTx.amount,
+                creditedAt: Date.now(),
+            })).catch(() => {});
+            return res.status(200).json({
+                success: true,
+                alreadyProcessed: true,
+                gold: u?.goldBalance ?? 0,
+                coins: existingTx.amount,
+                order_id: orderId,
+            });
+        }
+
+        // 3. Acquire distributed lock to prevent concurrent duplicate crediting
+        const lockRes = await redis.set(lockKey, userId, 'EX', 20, 'NX').catch(() => 'NO_REDIS');
+        if (lockRes === null) {
+            return res.status(409).json({
+                success: false,
+                message: 'Payment verification is already in progress. Please wait a moment.',
+            });
+        }
+        lockAcquired = lockRes === 'OK';
+
+        // Re-check Mongo inside lock in case another worker finished just before NX
+        const raceTx = await WalletTransaction.findOne({
+            type: 'CASHFREE_GOLD',
+            'meta.orderId': orderId,
+        }).select('userId amount').lean();
+        if (raceTx) {
+            if (String(raceTx.userId) !== userId) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'This payment order belongs to another account.',
+                });
+            }
+            const u = await User.findById(userId).select('goldBalance').lean();
+            return res.status(200).json({
+                success: true,
+                alreadyProcessed: true,
+                gold: u?.goldBalance ?? 0,
+                coins: raceTx.amount,
+                order_id: orderId,
+            });
+        }
+
+        // 4. Fetch authoritative order status from Cashfree
+        const verifyRes = await fetch(`${cf.baseUrl}/${encodeURIComponent(orderId)}`, {
+            method: 'GET',
+            headers: {
+                'x-api-version': '2023-08-01',
+                'x-client-id': cf.appId,
+                'x-client-secret': cf.secretKey,
+            },
+        });
+        const orderData = await verifyRes.json();
+
+        if (!verifyRes.ok) {
+            return res.status(verifyRes.status === 404 ? 404 : 502).json({
+                success: false,
+                message: orderData?.message || 'Could not verify order with Cashfree.',
+            });
+        }
+
+        const orderCustomerId = String(orderData?.customer_details?.customer_id || '').trim();
+        if (orderCustomerId && orderCustomerId !== userId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Order does not match the signed-in user.',
+            });
+        }
+
+        const orderStatus = String(orderData?.order_status || '').toUpperCase();
+        if (orderStatus !== 'PAID') {
+            return res.status(400).json({
+                success: false,
+                status: orderStatus,
+                message: `Payment not completed yet (status: ${orderStatus || 'PENDING'}).`,
+            });
+        }
+
+        const paidAmount = Number(orderData?.order_amount);
+        const coins = Math.floor(paidAmount);
+        if (!Number.isFinite(coins) || coins < 1) {
+            return res.status(400).json({
+                success: false,
+                message: 'Paid amount is invalid for Gold credit.',
+            });
+        }
+
+        const now = new Date();
+        const tx = {
+            type: 'CASHFREE_GOLD',
+            amount: coins,
+            unit: 'Gold',
+            description: `Cashfree Purchase — ${coins} Gold (₹${paidAmount})`,
+            productId: `cashfree_gold_${coins}`,
+            source: 'cashfree',
+            createdAt: now,
+        };
+
+        const updatedUser = await User.findByIdAndUpdate(
+            userId,
+            {
+                $inc: { goldBalance: coins },
+                $push: {
+                    transactions: {
+                        $each: [tx],
+                        $position: 0,
+                        $slice: 100,
+                    },
+                },
+            },
+            { new: true, select: 'goldBalance silverBalance dailyAdCount lastAdWatchedDate transactions' },
+        );
+
+        if (!updatedUser) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        await Promise.allSettled([
+            logWalletTransaction(userId, {
+                ...tx,
+                meta: {
+                    orderId,
+                    cfOrderId: orderData.cf_order_id || '',
+                    amountPaid: paidAmount,
+                    currency: orderData.order_currency || 'INR',
+                },
+            }),
+            logActivity(userId, ACT.CASHFREE_PURCHASE, {
+                coins,
+                amountPaid: paidAmount,
+                orderId,
+                provider: 'cashfree',
+            }),
+            cacheWallet(userId, updatedUser),
+            redis.setex(paidKey, CASHFREE_PAID_TTL_SEC, JSON.stringify({
+                userId,
+                coins,
+                creditedAt: Date.now(),
+            })),
+        ]);
+
+        Logger.push('info', 'Cashfree order verified & Gold credited', {
+            userId,
+            orderId,
+            coins,
+            paidAmount,
+        });
+
+        return res.status(200).json({
+            success: true,
+            gold: updatedUser.goldBalance ?? 0,
+            coins,
+            order_id: orderId,
+            transaction: tx,
+        });
+    } catch (err) {
+        serror('wallet.controller', 'verifyCashfreeOrder', err, { userId, orderId });
+        return res.status(500).json({ success: false, message: 'Failed to verify payment.' });
+    } finally {
+        if (lockAcquired) {
+            await redis.del(lockKey).catch(() => {});
+        }
     }
 };

@@ -62,6 +62,24 @@ PY
   if grep -q 'proxy_temp_path /mnt/aipc-extra' /etc/nginx/nginx.conf 2>/dev/null; then
     sudo sed -i '/^proxy_temp_path/d' /etc/nginx/conf.d/aipc-live-ssd-cache.conf 2>/dev/null || true
   fi
+  # Remove duplicate aipc_disk zone from conf.d (main nginx.conf owns API cache zones on S2)
+  if grep -q 'keys_zone=aipc_disk:' /etc/nginx/conf.d/aipc-live-ssd-cache.conf 2>/dev/null; then
+    sudo python3 - <<'PY'
+from pathlib import Path
+p = Path("/etc/nginx/conf.d/aipc-live-ssd-cache.conf")
+text = p.read_text()
+start = text.find("proxy_cache_path /opt/aipc-cache/nginx-api")
+if start != -1:
+    end = text.find("\n\n", start)
+    if end == -1:
+        end = len(text)
+    else:
+        end += 2
+    text = text[:start] + text[end:]
+    p.write_text(text)
+    print("Removed duplicate aipc_disk proxy_cache_path from conf.d")
+PY
+  fi
 fi
 
 sudo nginx -t

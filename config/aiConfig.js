@@ -9,7 +9,7 @@
  *           every service.
  *
  * Key naming conventions (both backends must mirror this):
- *   • Multi-key rotation : GROQ_KEY_1 … _4 → groqKeys[]
+ *   • Multi-key rotation : GROQ_KEY_1 … _5 → groqKeys[]
  *   • Single-key aliases : GROQ_API_KEY    → groqApiKey
  *     (used by outreachCoverLetterService / Placement Officer)
  *
@@ -27,6 +27,7 @@ export const groqKeys = [
     process.env.GROQ_KEY_2,
     process.env.GROQ_KEY_3,
     process.env.GROQ_KEY_4,
+    process.env.GROQ_KEY_5,
 ].filter(Boolean);
 
 export const geminiKeys = [
@@ -48,6 +49,8 @@ export const sambaNovaKeys = [
     process.env.SAMBANOVA_KEY_2,
     process.env.SAMBANOVA_KEY_3,
     process.env.SAMBANOVA_KEY_4,
+    process.env.SAMBANOVA_KEY_5,
+    process.env.SAMBANOVA_KEY_6,
 ].filter(Boolean);
 
 /** OpenRouter slug for paid/default routing. The old `…-8b-instruct:free` ID often has no live endpoints. */
@@ -55,18 +58,17 @@ export const openRouterDefaultModel =
     (process.env.OPENROUTER_DEFAULT_MODEL || '').trim() ||
     'meta-llama/llama-3.1-8b-instruct';
 
-/** SambaNova Cloud model id (see https://api.sambanova.ai/v1/models). Legacy Meta-Llama-3.1-* IDs return 410. */
+/** SambaNova Cloud model id (see https://api.sambanova.ai/v1/models). Legacy Meta-Llama-3.1/3.3-* IDs are deprecated. */
 export const sambaNovaDefaultModel =
     (process.env.SAMBANOVA_DEFAULT_MODEL || '').trim() ||
-    'Meta-Llama-3.3-70B-Instruct';
+    'gemma-4-31B-it';
 
 /**
  * Default Gemini model id for REST/SDK calls (tutor, guide waterfall, cron, examiner).
- * Use gemini-2.0-flash as the default so Support tier “1” and “2” and the admin AI Engine
- * card stay aligned; billing still applies once free quota is exhausted — override via env.
+ * Updated from deprecated gemini-2.0-flash to gemini-2.5-flash — override via env.
  */
 export const geminiDefaultModel =
-    (process.env.GEMINI_DEFAULT_MODEL || 'gemini-2.0-flash').trim();
+    (process.env.GEMINI_DEFAULT_MODEL || 'gemini-2.5-flash').trim();
 
 /**
  * Default tutor cascade model per provider when Mongo `tutorModel` override is empty.
@@ -77,7 +79,7 @@ export function defaultTutorModelForProviderKey(normKey) {
         .trim()
         .toLowerCase()
         .replace(/\s+/g, '');
-    if (k === 'groq') return (process.env.GROQ_TUTOR_MODEL || 'llama-3.1-8b-instant').trim();
+    if (k === 'groq') return (process.env.GROQ_TUTOR_MODEL || 'qwen/qwen3.8-27b').trim();
     if (k === 'gemini') return (process.env.GEMINI_TUTOR_MODEL || geminiDefaultModel).trim();
     if (k === 'openrouter')
         return (process.env.OPENROUTER_TUTOR_MODEL || openRouterDefaultModel).trim();
@@ -106,16 +108,16 @@ export const supportChatModels = {
         process.env.SUPPORT_CHAT_GEMINI_MODEL_2 || geminiDefaultModel,
     ],
     groq: [
-        process.env.SUPPORT_CHAT_GROQ_MODEL_1 || 'llama-3.1-8b-instant',
-        process.env.SUPPORT_CHAT_GROQ_MODEL_2 || 'llama-3.3-70b-versatile',
+        process.env.SUPPORT_CHAT_GROQ_MODEL_1 || 'qwen/qwen3.8-27b',
+        process.env.SUPPORT_CHAT_GROQ_MODEL_2 || 'openai/gpt-oss-120b',
     ],
     sambanova: [
-        process.env.SUPPORT_CHAT_SAMBANOVA_MODEL_1 || 'Llama-4-Maverick-17B-128E-Instruct',
+        process.env.SUPPORT_CHAT_SAMBANOVA_MODEL_1 || 'gemma-4-31B-it',
         process.env.SUPPORT_CHAT_SAMBANOVA_MODEL_2 || sambaNovaDefaultModel,
     ],
     openrouter: [
         process.env.SUPPORT_CHAT_OPENROUTER_MODEL_1 || openRouterDefaultModel,
-        process.env.SUPPORT_CHAT_OPENROUTER_MODEL_2 || 'google/gemma-2-9b-it:free',
+        process.env.SUPPORT_CHAT_OPENROUTER_MODEL_2 || 'openrouter/free',
     ],
 };
 

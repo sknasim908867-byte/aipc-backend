@@ -11,7 +11,16 @@
  */
 
 import UserActivity from "../models/UserActivity.js";
-import geoip from "geoip-lite";
+// Lazy-load geoip-lite DB (~60MB) — only on first activity track, not at startup
+import { createRequire as _createRequireUA } from 'module';
+const _cjsRequireUA = _createRequireUA(import.meta.url);
+let _geoipUA = null;
+const _getGeoipUA = () => {
+    if (!_geoipUA) {
+        try { _geoipUA = _cjsRequireUA('geoip-lite'); } catch { _geoipUA = { lookup: () => null }; }
+    }
+    return _geoipUA;
+};
 import requestIp from "request-ip";
 import crypto from "crypto";
 
@@ -179,7 +188,7 @@ class ActivityService {
 
   _extractContext(req) {
     const ip = requestIp.getClientIp(req) || "0.0.0.0";
-    const geo = geoip.lookup(ip) || {};
+    const geo = _getGeoipUA().lookup(ip) || {};
     const agent = req.headers["user-agent"] || "Unknown";
     
     return {

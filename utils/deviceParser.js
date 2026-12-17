@@ -7,7 +7,17 @@
  * ======================================================================================
  */
 
-import geoip from 'geoip-lite';
+// Lazy-load geoip-lite: the full IP DB (~60MB) is only pulled into RAM on the
+// first actual geo lookup, not at server startup. This saves ~60MB at boot.
+import { createRequire } from 'module';
+const _cjsRequire = createRequire(import.meta.url);
+let _geoip = null;
+function _getGeoip() {
+    if (!_geoip) {
+        try { _geoip = _cjsRequire('geoip-lite'); } catch { _geoip = { lookup: () => null }; }
+    }
+    return _geoip;
+}
 
 /** Allowed keys from mobile/web clients before merge with IP + User-Agent. */
 const FINGERPRINT_CLIENT_KEYS = [
@@ -15,6 +25,7 @@ const FINGERPRINT_CLIENT_KEYS = [
     'screenResolution', 'model', 'brand', 'appVersion',
     'networkType', 'effectiveType', 'isp', 'carrier',
     'gpsLat', 'gpsLng', 'city', 'country',
+    'address', 'placeName', 'region', 'district', 'postalCode',
 ];
 
 function sanitizeFingerprintPayload(raw) {
@@ -154,7 +165,7 @@ export function resolveGeo(ip) {
     try {
         // Strip IPv6 prefix
         const cleanIp = ip.replace(/^::ffff:/, '');
-        const geo = geoip.lookup(cleanIp);
+        const geo = _getGeoip().lookup(cleanIp);
         if (!geo) return { city: '', country: '', isp: '' };
         return {
             city: geo.city || '',
@@ -223,6 +234,15 @@ export function buildDeviceFingerprint(req, clientData = {}) {
         ? (String(safeClient.browserVersion || '').trim() || parsed.browserVersion || '')
         : (parsed.browserVersion || String(safeClient.browserVersion || '').trim());
 
+    const hasGps =
+        typeof safeClient.gpsLat === 'number'
+        && Number.isFinite(safeClient.gpsLat)
+        && typeof safeClient.gpsLng === 'number'
+        && Number.isFinite(safeClient.gpsLng);
+
+    const gpsCity = String(safeClient.city || '').trim();
+    const gpsCountry = String(safeClient.country || '').trim();
+
     return {
         deviceType,
         os: os.substring(0, 50),
@@ -236,10 +256,15 @@ export function buildDeviceFingerprint(req, clientData = {}) {
         lastIp: ip.substring(0, 45),
         isp: safeClient.isp || safeClient.carrier || geo.isp || '',
         networkType: safeClient.networkType || safeClient.effectiveType || '',
-        gpsLat: typeof safeClient.gpsLat === 'number' ? safeClient.gpsLat : null,
-        gpsLng: typeof safeClient.gpsLng === 'number' ? safeClient.gpsLng : null,
-        city: geo.city || safeClient.city || '',
-        country: geo.country || safeClient.country || 'IN',
+        gpsLat: hasGps ? safeClient.gpsLat : null,
+        gpsLng: hasGps ? safeClient.gpsLng : null,
+        address: String(safeClient.address || '').trim().slice(0, 240),
+        placeName: String(safeClient.placeName || '').trim().slice(0, 160),
+        region: String(safeClient.region || '').trim().slice(0, 80),
+        district: String(safeClient.district || '').trim().slice(0, 80),
+        postalCode: String(safeClient.postalCode || '').trim().slice(0, 20),
+        city: hasGps && gpsCity ? gpsCity : (geo.city || gpsCity || ''),
+        country: hasGps && gpsCountry ? gpsCountry : (geo.country || gpsCountry || 'IN'),
         updatedAt: new Date(),
     };
 }

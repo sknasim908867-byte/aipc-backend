@@ -166,7 +166,7 @@ router.post(
 
 router.post(
     '/join-pk-room',
-    Middleware.throttle(40),
+    Middleware.throttle(90),
     WalletController.joinPkRoom
 );
 
@@ -189,6 +189,20 @@ router.post(
     Middleware.throttle(10),
     Middleware.requireIdempotency,
     WalletController.processTransaction
+);
+
+// POST /api/v1/wallet/create-order  — Create Cashfree payment session
+router.post(
+    '/create-order',
+    Middleware.throttle(10),
+    WalletController.createCashfreeOrder
+);
+
+// POST /api/v1/wallet/verify-order  — Verify Cashfree payment & credit Gold
+router.post(
+    '/verify-order',
+    Middleware.throttle(15),
+    WalletController.verifyCashfreeOrder
 );
 
 // GET /api/v1/wallet/health

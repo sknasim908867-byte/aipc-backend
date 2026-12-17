@@ -27,6 +27,7 @@ import {
 import Question from "../models/Question.js";
 import { compressTextToBase64 } from "../utils/compression.js";
 import { buildAppGuideUserDossier } from "../services/appGuideUserDossier.js";
+import { getFreeTutorRemaining } from "../services/tutorExplainRateLimit.js";
 import { getSafeTools } from "../services/aiTools.js";
 import { normalizeGuideScreenName, GUIDE_SCREEN_NAMES_HINT } from "../services/guideScreenRegistry.js";
 import SocialNotification from "../models/SocialNotification.js";
@@ -558,7 +559,9 @@ export const askAppGuide = async (req, res) => {
             if (!paid.ok) {
                 return res.status(402).json({
                     success: false,
-                    error: "You have used your 10 free personal queries. You need at least 1 Silver Coin for personal analysis.",
+                    errorType: "INSUFFICIENT_SILVER",
+                    error: "You've used today's 10 free personal queries. Next one costs 1 Silver Coin. Earn Silver free via Reward Ads (+10 Silver) or Daily Check-in in Wallet, or convert Gold → Silver (1 Gold = 10 Silver).",
+                    message: "You've used today's 10 free personal queries. Next one costs 1 Silver Coin. Earn Silver free via Reward Ads (+10 Silver) or Daily Check-in in Wallet, or convert Gold → Silver (1 Gold = 10 Silver).",
                     code: "PERSONAL_QUERY_PAYMENT_REQUIRED",
                 });
             }
@@ -575,7 +578,7 @@ export const askAppGuide = async (req, res) => {
                 freePersonalQueries: paid.freePersonalQueries,
                 silverCoins: paid.silverCoins,
                 dailyFreeAiRemaining: dailyFree,
-                catalog: paid.user ? buildJinnCatalogFromUser(paid.user) : undefined,
+                catalog: paid.user ? await buildJinnCatalogFromUser(paid.user) : undefined,
                 cacheId: null,
                 transcript: result.transcript,
                 cached: false,
@@ -718,20 +721,25 @@ export const getAppGuideEconomy = async (req, res) => {
         if (!u) {
             return res.status(404).json({ success: false, error: "User not found" });
         }
-        const dailyFreeRemaining = await getDailyLlmFreeRemaining(String(uid));
+        const [dailyFreeRemaining, freeExplainRemaining] = await Promise.all([
+            getDailyLlmFreeRemaining(String(uid)),
+            getFreeTutorRemaining(String(uid)),
+        ]);
         return res.json({
             success: true,
             freePersonalQueries:
                 typeof u.freePersonalQueries === "number" ? u.freePersonalQueries : 10,
             silverCoins: u.silverBalance ?? 0,
             dailyFreeAiRemaining: dailyFreeRemaining,
-            catalog: buildJinnCatalogFromUser(u),
+            freeExplainRemaining,
+            catalog: await buildJinnCatalogFromUser(u),
         });
     } catch (err) {
         console.error("[appGuide] getAppGuideEconomy:", err?.message || err);
         return res.status(500).json({
             success: false,
-            error: err.message || "Economy snapshot failed.",
+            error: "Could not load wallet and free-limit status right now. Please try again.",
+            message: "Could not load wallet and free-limit status right now. Please try again.",
         });
     }
 };

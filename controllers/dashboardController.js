@@ -4,6 +4,10 @@
 import Result from "../models/resultModel.js";
 import redis from "../config/redis.js";
 import { AI_MOTIVATION_REDIS_KEY } from "../cron/generateMotivation.js";
+import {
+    getCachedResultsDashboard,
+    setCachedResultsDashboard,
+} from "../services/dashboardResponseCache.js";
 
 const SUPPORTED_LANG = new Set(["hi", "bn", "ta", "te"]);
 
@@ -46,6 +50,11 @@ export const getStudentDashboard = async (req, res) => {
         const profileLang = req.user?.preferredAiLanguage;
         const langCode = resolveLangCode(headerLang, profileLang);
 
+        const cached = await getCachedResultsDashboard(studentId, langCode);
+        if (cached) {
+            return res.json(cached);
+        }
+
         const history = await Result.find({ studentId })
             .sort({ submittedAt: -1 })
             .limit(50)
@@ -75,11 +84,13 @@ export const getStudentDashboard = async (req, res) => {
             console.warn("[dashboard] motivation cache read failed:", cacheErr?.message || cacheErr);
         }
 
-        res.json({
+        const payload = {
             success: true,
             history,
             motivationQuotes,
-        });
+        };
+        await setCachedResultsDashboard(studentId, langCode, payload);
+        res.json(payload);
     } catch (e) {
         res.status(500).json({ error: "Dashboard Error" });
     }

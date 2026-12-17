@@ -8,10 +8,10 @@
  * Cache pipeline:
  *   1. Normalize user message → SHA-256 promptHash
  *   2. MongoDB AiCache lookup:
- *        HIT  → zlib.gunzipSync → security filter → return (no AI call)
+ *        HIT  → async gunzip → security filter → return (no AI call)
  *        MISS → runSupportChatWaterfall (getGuideResponse)
  *             → security filter
- *             → zlib.gzipSync → store in AiCache
+ *             → async gzip → store in AiCache
  *             → return compressed Base64 to client
  *
  * Security:
@@ -26,7 +26,11 @@
 
 import express from "express";
 import crypto from "crypto";
-import { gunzipSync, gzipSync } from "zlib";
+import { gunzip, gzip } from "zlib";
+import { promisify } from "util";
+
+const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 
 import { protect } from "../middleware/authMiddleware.js";
 import {
@@ -85,9 +89,10 @@ function normalizePrompt(raw) {
  * @param {Buffer} buf
  * @returns {string | null}
  */
-function safeGunzip(buf) {
+async function safeGunzip(buf) {
     try {
-        return gunzipSync(Buffer.isBuffer(buf) ? buf : Buffer.from(buf)).toString("utf8");
+        const input = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+        return (await gunzipAsync(input)).toString("utf8");
     } catch {
         return null;
     }
@@ -167,8 +172,8 @@ router.post("/ask", protect, async (req, res) => {
         const cachedDoc = await AiCache.findOne({ promptHash }).lean();
 
         if (cachedDoc?.compressedResponse) {
-            // HIT: decompress with zlib.gunzipSync → apply security filter → return
-            const plain = safeGunzip(cachedDoc.compressedResponse);
+            // HIT: async gunzip → apply security filter → return
+            const plain = await safeGunzip(cachedDoc.compressedResponse);
 
             if (plain) {
                 const safeReply = filterAiResponse(plain); // defence-in-depth re-check
@@ -218,7 +223,7 @@ router.post("/ask", protect, async (req, res) => {
 
         // ── 6. Gzip-compress the filtered reply & persist to AiCache ──────────
         if (shouldCacheGuideAnswer(aiReply)) {
-            const compressedResponse = gzipSync(Buffer.from(aiReply, "utf8"), { level: 6 });
+            const compressedResponse = await gzipAsync(Buffer.from(aiReply, "utf8"), { level: 6 });
 
             AiCache.findOneAndUpdate(
                 { promptHash },

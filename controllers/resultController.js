@@ -17,6 +17,8 @@ import StudentBehaviorProfile from "../models/studentProgressModel.js";
 import StudentAnalytics from "../models/StudentAnalytics.js";
 import Exam from "../models/Exam.js";
 import Result from "../models/resultModel.js";
+import { syncStudyJourneyFromExamSubmit } from "../services/studyJourney/studyJourneyHook.js";
+import { invalidateResultsDashboard } from "../services/dashboardResponseCache.js";
 import mongoose from "mongoose";
 import crypto from "crypto";
 import zlib from "zlib";
@@ -25,6 +27,7 @@ import { performance } from 'perf_hooks';
 import { canViewAnyStudentResult } from "../middleware/authMiddleware.js";
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { HEAVY_REPORT_QUESTION_THRESHOLD } from "../services/resultReportR2.js";
 
 const gzipAsync   = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -252,7 +255,7 @@ const calculateRankPercentile = async (bankId, score) => {
 /**
  * 🔄 BACKGROUND ANALYTICS SYNC
  */
-const updateAnalyticsProfile = async (studentId, examDetails, answers, finalResult) => {
+export const updateAnalyticsProfile = async (studentId, examDetails, answers, finalResult) => {
     try {
         let analytics = await StudentAnalytics.findOne({ studentId });
         if (!analytics) analytics = new StudentAnalytics({ studentId });
@@ -485,7 +488,8 @@ export const submitExam = async (req, res) => {
         });
         checkMemory(); // 🛡️
 
-        const { examId, answers, bankId, timeTakenSeconds } = req.body;
+        const { examId, answers, bankId: bodyBankId, timeTakenSeconds } = req.body;
+        const bankId = bodyBankId || req.params?.bankId;
         const studentId = req.user._id.toString();
 
         if (!studentId) {
@@ -536,6 +540,29 @@ export const submitExam = async (req, res) => {
         const sessionId = req.body.sessionId || `RES-${crypto.randomUUID()}`;
         const submissionTime = new Date();
 
+        const parseMark = (...vals) => {
+            for (const v of vals) {
+                if (v == null) continue;
+                if (typeof v === 'string' && v.trim() === '') continue;
+                const n = Number(v);
+                if (Number.isFinite(n)) return n;
+            }
+            return undefined;
+        };
+        const reqPosMark = parseMark(
+            req.body.marksPerQuestion,
+            req.body.markingScheme?.positive,
+            req.body.positiveMarks,
+        );
+        const reqNegMark = parseMark(
+            req.body.negativeMarks,
+            req.body.markingScheme?.negative,
+            req.body.negativeMark,
+        );
+        const hasReqPos = reqPosMark !== undefined && reqPosMark > 0;
+        const hasReqNeg = reqNegMark !== undefined && reqNegMark >= 0;
+        const evaluateMarked = req.body.evaluateMarked !== false;
+
         // 2. Build Grading Map (O(1))
         const qMap = new Map();
         allQs.forEach(q => {
@@ -548,12 +575,8 @@ export const submitExam = async (req, res) => {
             if (!correctId && q.correctOption) correctId = String(q.correctOption);
 
             if (correctId) {
-                const posMark = q.marks !== undefined
-                    ? Number(q.marks)
-                    : (q.positiveMarks !== undefined ? Number(q.positiveMarks) : 4);
-                const negMark = q.negativeMarks !== undefined
-                    ? Number(q.negativeMarks)
-                    : (q.negative !== undefined ? Number(q.negative) : 1);
+                const posMark = hasReqPos ? reqPosMark : (parseMark(q.marks, q.positiveMarks) ?? 4);
+                const negMark = hasReqNeg ? reqNegMark : (parseMark(q.negativeMarks, q.negative) ?? 1);
                 qMap.set(String(q._id), {
                     correct: correctId,
                     correctText,
@@ -574,6 +597,9 @@ export const submitExam = async (req, res) => {
 
         // 3. Grading Loop
         let stats = { correct: 0, wrong: 0, skipped: 0, score: 0, positive: 0, negative: 0 };
+        let totalPossibleMarks = 0;
+        let sumNegScheme = 0;
+        let gradedQuestionCount = 0;
         const topicMap = {};
         const sectionPerformance = {};
         let burstCount = 0, streak = 0, panicIndex = 0;
@@ -587,6 +613,7 @@ export const submitExam = async (req, res) => {
                 questionId: qId,
                 selectedOptionId: ans.selectedOption || ans.selectedOptionId, // Support both
                 selectedText: ans.selectedText || "—",
+                correctOptionId: masterQ ? masterQ.correct : null,
                 timeTaken: timeSpent,
                 isCorrect: false,
                 scoreAwarded: 0,
@@ -604,6 +631,18 @@ export const submitExam = async (req, res) => {
 
             if (!masterQ) return processed;
 
+            const ansPosMark = parseMark(ans.marksPerQuestion, ans.marks, ans.positiveMarks);
+            const qPosMark = (ansPosMark !== undefined && ansPosMark > 0) ? ansPosMark : masterQ.marks;
+            const ansNegMark = parseMark(ans.negativeMarks, ans.negative, ans.negativeMark);
+            const qNegMark = (ansNegMark !== undefined && ansNegMark >= 0) ? ansNegMark : masterQ.neg;
+            const isMarkedForReview = !!(ans.isMarkedForReview ?? ans.isMarked);
+
+            gradedQuestionCount++;
+            totalPossibleMarks += qPosMark;
+            sumNegScheme += qNegMark;
+            processed.marks = qPosMark;
+            processed.negative = qNegMark;
+
             // Stats Update
             if (!topicMap[masterQ.topic]) topicMap[masterQ.topic] = { total: 0, correct: 0, time: 0 };
             topicMap[masterQ.topic].total++;
@@ -620,16 +659,19 @@ export const submitExam = async (req, res) => {
                 processed.isCorrect = isMatch;
                 processed.bucket = getCognitiveBucket(timeSpent, masterQ.difficulty, isMatch);
 
-                if (isMatch) {
+                if (isMarkedForReview && !evaluateMarked) {
+                    processed.scoreAwarded = 0;
+                    stats.skipped++;
+                } else if (isMatch) {
                     stats.correct++;
-                    stats.positive += masterQ.marks;
-                    processed.scoreAwarded = masterQ.marks;
+                    stats.positive += qPosMark;
+                    processed.scoreAwarded = qPosMark;
                     topicMap[masterQ.topic].correct++;
                     sectionPerformance[masterQ.section].right++;
                 } else {
                     stats.wrong++;
-                    stats.negative += masterQ.neg;
-                    processed.scoreAwarded = -masterQ.neg;
+                    stats.negative += qNegMark;
+                    processed.scoreAwarded = qNegMark > 0 ? -qNegMark : 0;
                     sectionPerformance[masterQ.section].wrong++;
                     if (timeSpent < 5) panicIndex++;
                 }
@@ -646,21 +688,21 @@ export const submitExam = async (req, res) => {
 
         // 4. Final Metrics
         // Allow negative totals (Indian competitive exams permit negative marking to go below 0)
-        stats.score = stats.positive - stats.negative;
-        // Use actual per-question marks from question data (0 is valid)
-        const totalMarks = allQs.reduce((sum, q) => {
-            const m = q.marks !== undefined
-                ? Number(q.marks)
-                : (q.positiveMarks !== undefined ? Number(q.positiveMarks) : 4);
-            return sum + m;
-        }, 0);
+        stats.score = parseFloat((stats.positive - stats.negative).toFixed(2));
+        // Use actual per-question / session marks from question data (0 is valid)
+        const totalMarks = totalPossibleMarks > 0
+            ? totalPossibleMarks
+            : allQs.reduce((sum, q) => {
+                const m = hasReqPos ? reqPosMark : (parseMark(q.marks, q.positiveMarks) ?? 4);
+                return sum + m;
+            }, 0);
         const accuracy = stats.correct / ((stats.correct + stats.wrong) || 1);
         const percentage = totalMarks > 0 ? ((stats.score / totalMarks) * 100).toFixed(1) : "0.0";
         const integrityStatus = (burstCount > 5) ? 'SUSPICIOUS' : 'VERIFIED';
 
         // 5. Cloud Offload (R2) — GZIP compressed to reduce storage and transfer costs
-        console.log("🚨 [BACKEND-DEBUG] R2 Decision — isCloudEnabled:", isCloudEnabled, "| Questions graded:", detailedReport.length, "| Threshold >25:", detailedReport.length > 25, "| Will upload to R2:", isCloudEnabled && detailedReport.length > 25);
-        if (isCloudEnabled && detailedReport.length > 25) {
+        console.log("🚨 [BACKEND-DEBUG] R2 Decision — isCloudEnabled:", isCloudEnabled, "| Questions graded:", detailedReport.length, "| Threshold >" + HEAVY_REPORT_QUESTION_THRESHOLD + ":", detailedReport.length > HEAVY_REPORT_QUESTION_THRESHOLD, "| Will upload to R2:", isCloudEnabled && detailedReport.length > HEAVY_REPORT_QUESTION_THRESHOLD);
+        if (isCloudEnabled && detailedReport.length > HEAVY_REPORT_QUESTION_THRESHOLD) {
             const r2Key = `results/${studentId}/${sessionId}.json.gz`;
             const rawPayload = JSON.stringify({
                 report: detailedReport,
@@ -692,24 +734,26 @@ export const submitExam = async (req, res) => {
                 totalQuestions: allQs.length,
                 totalMarks,
                 markingScheme: {
-                    positive: allQs[0]
-                        ? (allQs[0].marks !== undefined
-                            ? Number(allQs[0].marks)
-                            : (allQs[0].positiveMarks !== undefined ? Number(allQs[0].positiveMarks) : 4))
-                        : 4,
-                    negative: allQs[0]
-                        ? (allQs[0].negativeMarks !== undefined
-                            ? Number(allQs[0].negativeMarks)
-                            : (allQs[0].negative !== undefined ? Number(allQs[0].negative) : 1))
-                        : 1,
+                    positive: gradedQuestionCount > 0 && totalMarks > 0
+                        ? parseFloat((totalMarks / gradedQuestionCount).toFixed(4))
+                        : (hasReqPos
+                            ? reqPosMark
+                            : (allQs[0] ? (parseMark(allQs[0].marks, allQs[0].positiveMarks) ?? 4) : 4)),
+                    negative: stats.wrong > 0
+                        ? parseFloat((stats.negative / stats.wrong).toFixed(4))
+                        : (gradedQuestionCount > 0
+                            ? parseFloat((sumNegScheme / gradedQuestionCount).toFixed(4))
+                            : (hasReqNeg
+                                ? reqNegMark
+                                : (allQs[0] ? (parseMark(allQs[0].negativeMarks, allQs[0].negative) ?? 1) : 1))),
                 },
             },
             score: {
                 total: stats.score,
                 percentage: parseFloat(percentage),
                 accuracy: parseFloat((accuracy * 100).toFixed(1)),
-                positive: stats.positive,
-                negative: stats.negative
+                positive: parseFloat(stats.positive.toFixed(2)),
+                negative: parseFloat(stats.negative.toFixed(2))
             },
             stats: {
                 correct: stats.correct,
@@ -748,6 +792,14 @@ export const submitExam = async (req, res) => {
         console.log(`[EXAM-SUBMIT] Result Saved Successfully! ID: ${resultEntry._id} | Status: ${resultEntry.status}`);
         console.log('[EXAM-TRACE] REWARD: resultController.submitExam does not credit silverBalance');
         console.log("🚨 [BACKEND-DEBUG] Saved Result to DB! ID:", resultEntry._id, "| Has detailed questions array?", !!(resultEntry.detailedResults?.length) || !!(resultEntry.questions?.length) || !!(resultEntry.answers?.length));
+
+        syncStudyJourneyFromExamSubmit(studentId, {
+            correct: stats.correct,
+            wrong: stats.wrong,
+            minutes: Math.round((Number(timeTakenSeconds) || 0) / 60),
+        });
+
+        invalidateResultsDashboard(studentId).catch(() => {});
 
         // 7. Async Analytics
         updateAnalyticsProfile(studentId, { title: examTitle }, detailedReport, resultEntry);
@@ -902,10 +954,10 @@ export const getResultById = async (req, res) => {
             (result.stats?.correct || 0) + (result.stats?.wrong || 0) + (result.stats?.skipped || 0) || 0;
         const examTitle = result.examTitle || result.bankId?.title || "Practice Exam";
         // Use saved meta.totalMarks if available; fallback to bank totalMarks; last resort per-Q calc
-        const marksPerQ = result.meta?.markingScheme?.positive || 4;
+        const marksPerQ = result.meta?.markingScheme?.positive ?? 4;
         const totalMarks = result.meta?.totalMarks
-            || result.bankId?.totalMarks
-            || (totalQuestions * marksPerQ);
+            ?? result.bankId?.totalMarks
+            ?? (totalQuestions * marksPerQ);
 
         // r2Url is the signed Cloudflare R2 URL for heavy results.
         // The server NEVER fetches or decompresses this object — the mobile app
@@ -1229,6 +1281,8 @@ export const deleteMyResult = async (req, res) => {
         await Result.findByIdAndDelete(id);
         debug.ok(`Student deleted result ${id} ✓`);
 
+        invalidateResultsDashboard(studentId).catch(() => {});
+
         return res.json({ success: true, message: "Result deleted successfully" });
     } catch (e) {
         debug.error(`[deleteMyResult] ${e.message}`);
@@ -1299,6 +1353,8 @@ export const deleteAllMyResults = async (req, res) => {
             debug.info("No results found for this student — nothing to delete.");
             return res.json({ success: true, message: "No results to delete", deleted: 0 });
         }
+
+        invalidateResultsDashboard(studentId).catch(() => {});
 
         return res.json({
             success: true,
@@ -1373,6 +1429,8 @@ export const deleteSelectedMyResults = async (req, res) => {
         const deleteResult = await Result.deleteMany({ _id: { $in: ownedIds } });
 
         debug.ok(`Selected delete complete: ${deleteResult.deletedCount} results removed for student ${studentId} ✓`);
+
+        invalidateResultsDashboard(studentId).catch(() => {});
 
         return res.json({
             success: true,
@@ -1504,14 +1562,8 @@ export const compareWithTopper = async (req, res) => {
 /**
  * POST /api/v1/results/save
  *
- * Strategy (Memory-Safe for 1GB VPS, 50 000+ users):
- *  1. Map detailedResults → clean answer objects (options, selectedText, correctText, solution).
- *  2. ALWAYS gzip-compress the full detail payload and store in R2 at an organised path.
- *     MongoDB only holds metadata (score, stats, URL pointer) — zero large arrays in DB.
- *  3. If R2 is not configured, fall back to storing in DB (answers array).
- *  4. Fire-and-forget prune: keeps only the last 10 results per student.
- *
- * R2 path: results/{studentId}/{YYYY-MM}/{sessionId}.json.gz
+ * Re-grades client sync payloads server-side (never trusts client score/isCorrect).
+ * Uses the same truth-map engine as POST /exams/submit before persisting to Mongo/R2.
  */
 export const saveLocalResult = async (req, res) => {
     try {
@@ -1519,23 +1571,11 @@ export const saveLocalResult = async (req, res) => {
         console.log("🚨 [BACKEND-DEBUG] Incoming Submit Payload (saveLocalResult):", JSON.stringify(req.body).substring(0, 500) + "... [TRUNCATED]");
         const studentId = req.user._id.toString();
         const {
-            sessionId, title, score, right, wrong, total,
+            sessionId, title,
             detailedResults = [], date, timeTakenSeconds = 0,
-            bankId,
-            // Marks-aware fields sent by ExamPage/Gate
-            marksPerQuestion = 4,
-            negativeMarks    = 1,
-            totalMarks,        // Total possible marks
-            totalPositive,     // Actual positive marks earned
-            totalNegative,     // Actual negative marks deducted
-            percentage,        // Pre-calculated by frontend
-            accuracy,
-            skipped: skippedFromClient,
-            // Mark-for-Review analytics
-            markedReviewCorrect = 0,
-            markedReviewWrong   = 0,
-            markedReviewSkipped = 0,
-            markedReviewTotal   = 0,
+            bankId, bankIds, examId,
+            marksPerQuestion,
+            negativeMarks,
             evaluateMarked      = true,
         } = req.body;
 
@@ -1554,59 +1594,90 @@ export const saveLocalResult = async (req, res) => {
             });
         }
 
-        // ── Score Calculations (use actual marks, not hardcoded *4) ──────────────
-        const totalQ    = total   || (right || 0) + (wrong || 0);
-        const skipped   = skippedFromClient !== undefined
-                            ? skippedFromClient
-                            : Math.max(0, totalQ - (right || 0) - (wrong || 0));
-        const accDen    = (right || 0) + (wrong || 0);
-        // Use frontend-provided accuracy if available, otherwise calculate it
-        const finalAccuracy = accuracy !== undefined
-                            ? parseFloat(Number(accuracy).toFixed(1))
-                            : (accDen > 0 ? parseFloat(((right || 0) / accDen * 100).toFixed(1)) : 0);
+        if (!Array.isArray(detailedResults) || detailedResults.length === 0) {
+            return res.status(400).json({ success: false, message: "detailedResults required for server grading" });
+        }
 
-        // totalMaxMarks: prefer explicit field, fall back to per-question calc (0 is valid)
-        const totalMaxMarks = (totalMarks !== undefined && totalMarks !== null)
-            ? Number(totalMarks)
-            : (totalQ * Number(marksPerQuestion));
-        // percentage: prefer frontend-calculated, fallback (negative raw scores allowed)
-        const pct = percentage !== undefined
-                    ? parseFloat(Number(percentage).toFixed(1))
-                    : (totalMaxMarks > 0
-                        ? parseFloat(((score !== undefined && score !== null ? Number(score) : 0) / totalMaxMarks * 100).toFixed(1))
-                        : 0);
-
-        // Positive/negative marks from frontend; fallback to estimation
-        const posMarks = totalPositive !== undefined
-                            ? (totalPositive || 0)
-                            : (right || 0) * Number(marksPerQuestion);
-        const negMarksDeducted = totalNegative !== undefined
-                            ? (totalNegative || 0)
-                            : (wrong || 0) * Number(negativeMarks);
-
-        // ── Map Answer Objects (full fidelity) ────────────────────────────────────
-        const mappedAnswers = detailedResults.map((q, idx) => ({
-            qNo:             Number(q.qNo ?? idx + 1),
-            questionId:      q.questionId || q._id || String(q.qNo ?? idx),
-            question:        q.question   || q.questionText || "",
-            options:         Array.isArray(q.options)
-                                 ? q.options.map(o => ({ id: o.id || o._id, text: o.text || "" }))
-                                 : [],
-            selectedOptionId: q.selectedOptionId || "",
-            selectedText:    q.selectedText  || q.userAns  || "",
-            correctOptionId: q.correctOptionId || "",
-            correctText:     q.correctText   || q.realAns  || "",
-            isCorrect:       Boolean(q.isCorrect),
-            timeTaken:       Number(q.timeTaken || q.timeSpent || 0),
-            section:         q.section  || "General",
-            solution:        q.solution || "",
+        // Only trust answer selections + timing — never client score / isCorrect flags.
+        const answers = detailedResults.map((q, idx) => ({
+            questionId: q.questionId || q._id || String(q.qNo ?? idx + 1),
+            selectedOptionId: q.selectedOptionId ?? q.selected ?? q.selectedOption ?? null,
+            selectedText: q.selectedText || q.userAns || '',
+            timeTaken: Number(q.timeTaken || q.timeSpent || 0),
+            isMarkedForReview: !!(q.isMarkedForReview ?? q.isMarked),
+            ...(q.marksPerQuestion != null && String(q.marksPerQuestion).trim() !== '' ? { marksPerQuestion: Number(q.marksPerQuestion) } : {}),
+            ...(q.marks != null && String(q.marks).trim() !== '' ? { marks: Number(q.marks) } : {}),
+            ...(q.positiveMarks != null && String(q.positiveMarks).trim() !== '' ? { positiveMarks: Number(q.positiveMarks) } : {}),
+            ...(q.negativeMarks != null && String(q.negativeMarks).trim() !== '' ? { negativeMarks: Number(q.negativeMarks) } : {}),
+            ...(q.negative != null && String(q.negative).trim() !== '' ? { negative: Number(q.negative) } : {}),
         }));
 
-        // ── R2 Upload (gzip, organised path) ─────────────────────────────────────
+        const { gradeExamSubmission } = await import('./examController.js');
+
+        let graded;
+        try {
+            graded = await gradeExamSubmission({
+                studentId,
+                bankId,
+                bankIds,
+                examId,
+                answers,
+                evaluateMarked,
+                timeTakenSeconds,
+                marksPerQuestion,
+                negativeMarks,
+                markingScheme: req.body.markingScheme,
+            });
+        } catch (gradeErr) {
+            const status = gradeErr?.statusCode || 400;
+            console.error('[saveLocalResult] Server re-grade failed:', gradeErr.message);
+            return res.status(status).json({
+                success: false,
+                message: gradeErr.message || 'Server grading failed',
+            });
+        }
+
+        if (!graded.qMapResolved) {
+            return res.status(400).json({
+                success: false,
+                message: 'Could not resolve questions from database. Provide bankId or examId.',
+            });
+        }
+
+        const {
+            detailedResults: serverDetailed,
+            score: serverScore,
+            correctCount: right,
+            wrongCount: wrong,
+            unattemptedCount,
+            markedReviewCorrect,
+            markedReviewWrong,
+            markedReviewSkipped,
+            markedReviewTotal,
+            sumPositiveAwarded: posMarks,
+            sumNegativeApplied: negMarksDeducted,
+            totalMarks: totalMaxMarks,
+            totalQs,
+            accuracy: finalAccuracy,
+            percentage: pct,
+            stdPosMark,
+            stdNegMark,
+        } = graded;
+
+        const skipped = unattemptedCount + markedReviewSkipped;
+
+        const mappedAnswers = serverDetailed.map((q, idx) => ({
+            qNo: Number(detailedResults[idx]?.qNo ?? idx + 1),
+            ...q,
+            question: q.question || q.questionText || '',
+            questionText: q.questionText || q.question || '',
+        }));
+
+        // ── R2 Upload (gzip, organised path) — lean DB when >10 questions ────────
         let r2Key        = null;
         let r2UploadUrl  = null;
 
-        if (isCloudEnabled && r2) {
+        if (isCloudEnabled && r2 && mappedAnswers.length > HEAVY_REPORT_QUESTION_THRESHOLD) {
             const now        = date ? new Date(date) : new Date();
             const yearMonth  = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
             r2Key = `results/${studentId}/${yearMonth}/${sessionId}.json.gz`;
@@ -1616,14 +1687,14 @@ export const saveLocalResult = async (req, res) => {
                     sessionId,
                     title:              title || "Exam Result",
                     submittedAt:        now.toISOString(),
-                    score:              score !== undefined && score !== null ? Number(score) : 0,
-                    right:              right  || 0,
-                    wrong:              wrong  || 0,
+                    score:              Number(serverScore),
+                    right,
+                    wrong,
                     skipped,
-                    total:              totalQ,
+                    total:              totalQs,
                     totalMarks:         totalMaxMarks,
-                    marksPerQuestion:   Number(marksPerQuestion),
-                    negativeMarks:      Number(negativeMarks),
+                    marksPerQuestion:   Number(stdPosMark ?? marksPerQuestion ?? 4),
+                    negativeMarks:      Number(stdNegMark ?? negativeMarks ?? 1),
                     timeTakenSeconds:   timeTakenSeconds || 0,
                     accuracy:           finalAccuracy,
                     percentage:         pct,
@@ -1634,6 +1705,7 @@ export const saveLocalResult = async (req, res) => {
                         total:   markedReviewTotal,
                     },
                     evaluateMarked: evaluateMarked !== false,
+                    serverGraded: true,
                 },
                 detailedResults: mappedAnswers,
             });
@@ -1670,36 +1742,34 @@ export const saveLocalResult = async (req, res) => {
             timeTakenSeconds,
             meta: {
                 examTitle:      title || "Exam Result",
-                totalQuestions: totalQ,
+                totalQuestions: totalQs,
                 totalMarks:     totalMaxMarks,
                 markingScheme: {
-                    positive: Number(marksPerQuestion),
-                    negative: Number(negativeMarks),
+                    positive: Number(stdPosMark ?? marksPerQuestion ?? 4),
+                    negative: Number(stdNegMark ?? negativeMarks ?? 1),
                 },
                 evaluateMarked: evaluateMarked !== false,
             },
             score: {
-                total:      score !== undefined && score !== null ? Number(score) : 0,
+                total:      Number(serverScore),
                 positive:   posMarks,
                 negative:   negMarksDeducted,
                 percentage: pct,
                 accuracy:   finalAccuracy,
             },
-            stats: { correct: right || 0, wrong: wrong || 0, skipped },
+            stats: { correct: right, wrong, skipped },
             fullReportUrl:       r2UploadUrl || null,
             isHeavyDataOnCloud:  !!r2UploadUrl,
-            // Only embed answers when R2 is unavailable (DB fallback)
             answers: r2UploadUrl ? [] : mappedAnswers,
             intelligence: {
                 psychology: {
                     confidenceScore: finalAccuracy || 0,
-                    panicIndex:      markedReviewCorrect, // answered+reviewed+correct = panic
-                    guessRatio:      markedReviewWrong,   // answered+reviewed+wrong = confidence issue
+                    panicIndex:      markedReviewCorrect,
+                    guessRatio:      markedReviewWrong,
                 },
                 cognitive:  { staminaScore: 0 },
             },
             integrity: { status: 'VERIFIED', score: 100 },
-            // Store mark-for-review stats directly on the result doc
             markForReview: {
                 correct: markedReviewCorrect,
                 wrong:   markedReviewWrong,
@@ -1711,6 +1781,8 @@ export const saveLocalResult = async (req, res) => {
         await resultEntry.save();
         console.log(`[EXAM-SUBMIT] Result Saved Successfully! ID: ${resultEntry._id} | Status: ${resultEntry.status}`);
         console.log("🚨 [BACKEND-DEBUG] Saved Result to DB (saveLocalResult)! ID:", resultEntry._id, "| Has detailed questions array?", !!(resultEntry.answers?.length) || !!(resultEntry.detailedResults?.length));
+
+        invalidateResultsDashboard(studentId).catch(() => {});
 
         // ── Fire-and-forget prune (never blocks response) ────────────────────────
         pruneOldResults(studentId).catch(() => {});

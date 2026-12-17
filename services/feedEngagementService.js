@@ -2,8 +2,18 @@
  * Feed Engagement Service — streak, XP, topper spotlight, DYK cards, polls, buddy match.
  * All operations are lightweight (single-doc updates, cached queries) for 1GB RAM hosts.
  */
+import mongoose from "mongoose";
 import User from "../models/userModel.js";
-import { getCachedFeed, setCachedFeed } from "./cacheService.js";
+import Post from "../models/Post.js";
+import StudyDailyLog from "../models/StudyDailyLog.js";
+import { getCachedFeed, setCachedFeed, deleteCachedFeed } from "./cacheService.js";
+import { syncStudyJourneyFromSingleMcq } from "./studyJourney/studyJourneyHook.js";
+import { bufferNotification } from "./notificationBuffer.js";
+import { pushEngagementToUserIds, studyBuddyConnectPayload } from "./engagementPushService.js";
+import { syncYoloFollowEdge } from "./followerReachService.js";
+import { resolveUserPhotoUrl, publicUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
+import { isDeletedAccount } from "../utils/activeUser.js";
+import { getWeeklyTopperWindow } from "../utils/weeklyTopperSchedule.js";
 
 // ─── IST Date Helper ────────────────────────────────────────────────────────
 function todayIST() {
@@ -33,6 +43,16 @@ function levelFromXp(xp) {
     return { level: 1, name: 'Newbie' };
 }
 
+function xpProgressMeta(xp, level) {
+    const nextLevelXp = LEVEL_THRESHOLDS[level] || LEVEL_THRESHOLDS[LEVEL_THRESHOLDS.length - 1];
+    const currentLevelXp = LEVEL_THRESHOLDS[level - 1] || 0;
+    const progress =
+        nextLevelXp > currentLevelXp
+            ? (xp - currentLevelXp) / (nextLevelXp - currentLevelXp)
+            : 1;
+    return { nextLevelXp, currentLevelXp, progress: Math.min(1, Math.max(0, progress)) };
+}
+
 // ─── Streak ─────────────────────────────────────────────────────────────────
 
 export async function checkInStreak(userId) {
@@ -41,8 +61,19 @@ export async function checkInStreak(userId) {
     if (!user) return null;
 
     if (user.feedStreakLastDate === today) {
-        const { level, name } = levelFromXp(user.feedXp || 0);
-        return { streak: user.feedStreak, alreadyCheckedIn: true, xp: user.feedXp, level, levelName: name };
+        const xp = user.feedXp || 0;
+        const { level, name } = levelFromXp(xp);
+        const { progress, nextLevelXp, currentLevelXp } = xpProgressMeta(xp, level);
+        return {
+            streak: user.feedStreak,
+            alreadyCheckedIn: true,
+            xp,
+            level,
+            levelName: name,
+            progress,
+            nextLevelXp,
+            currentLevelXp,
+        };
     }
 
     const yesterday = new Date(new Date().getTime() + 5.5 * 60 * 60 * 1000 - 86400000)
@@ -60,25 +91,39 @@ export async function checkInStreak(userId) {
         feedXp: newXp,
         feedLevel: level,
     });
+    await bumpStudyDailyLogXp(userId, streakXpBonus);
 
-    return { streak: newStreak, alreadyCheckedIn: false, xpGained: streakXpBonus, xp: newXp, level, levelName: name };
+    const oldLevel = user.feedLevel || 1;
+    const { progress, nextLevelXp, currentLevelXp } = xpProgressMeta(newXp, level);
+    return {
+        streak: newStreak,
+        alreadyCheckedIn: false,
+        xpGained: streakXpBonus,
+        xp: newXp,
+        level,
+        levelName: name,
+        levelUp: level > oldLevel,
+        progress,
+        nextLevelXp,
+        currentLevelXp,
+    };
 }
 
 export async function getStreakInfo(userId) {
     const user = await User.findById(userId).select('feedStreak feedStreakLastDate feedXp feedLevel feedMilestones').lean();
     if (!user) return null;
-    const { level, name } = levelFromXp(user.feedXp || 0);
-    const nextLevelXp = LEVEL_THRESHOLDS[level] || LEVEL_THRESHOLDS[LEVEL_THRESHOLDS.length - 1];
-    const currentLevelXp = LEVEL_THRESHOLDS[level - 1] || 0;
+    const xp = user.feedXp || 0;
+    const { level, name } = levelFromXp(xp);
+    const { progress, nextLevelXp, currentLevelXp } = xpProgressMeta(xp, level);
     return {
         streak: user.feedStreak || 0,
         lastDate: user.feedStreakLastDate || '',
-        xp: user.feedXp || 0,
+        xp,
         level,
         levelName: name,
         nextLevelXp,
         currentLevelXp,
-        progress: nextLevelXp > currentLevelXp ? (user.feedXp - currentLevelXp) / (nextLevelXp - currentLevelXp) : 1,
+        progress,
         milestones: user.feedMilestones || [],
     };
 }
@@ -105,33 +150,127 @@ export async function awardFeedXp(userId, action) {
     }
 
     await User.updateOne({ _id: userId }, update);
+    if (action !== "mcq_correct" && action !== "mcq_wrong") {
+        await bumpStudyDailyLogXp(userId, xpGain);
+    }
+    if (action === "mcq_correct") syncStudyJourneyFromSingleMcq(userId, true);
+    if (action === "mcq_wrong") syncStudyJourneyFromSingleMcq(userId, false);
     return { xp: newXp, xpGained: xpGain, level, levelName: name, levelUp: level > oldLevel, milestones };
 }
 
-// ─── Topper of the Day ──────────────────────────────────────────────────────
+// ─── Weekly Toppers (Mon–Sat IST count · Sunday final · Monday reset) ────────
+
+const ACTIVE_LOG_MATCH = {
+    $or: [
+        { mcqDone: { $gt: 0 } },
+        { studyMinutes: { $gt: 0 } },
+        { xpEarned: { $gt: 0 } },
+    ],
+};
+
+async function bumpStudyDailyLogXp(userId, xpGain) {
+    if (!xpGain || xpGain <= 0) return;
+    const dateKey = todayIST();
+    await StudyDailyLog.updateOne(
+        { userId, dateKey },
+        { $inc: { xpEarned: xpGain }, $setOnInsert: { userId, dateKey } },
+        { upsert: true },
+    );
+    invalidateTopperOfDayCache();
+}
+
+function scoreWeeklyAggregate(row) {
+    const mcq = row?.mcqDone || 0;
+    const correct = row?.mcqCorrect || 0;
+    const mins = row?.studyMinutes || 0;
+    const goalBonus = (row?.goalDays || 0) * 5;
+    return mcq * 2 + correct + mins + goalBonus;
+}
+
+export function invalidateTopperOfDayCache() {
+    const { mondayKey, todayKey } = getWeeklyTopperWindow();
+    deleteCachedFeed(`feed_topper_week:v4:${mondayKey}:${todayKey}`);
+}
 
 export async function getTopperOfTheDay() {
-    const cacheKey = 'feed_topper_of_day';
+    const window = getWeeklyTopperWindow();
+    const { mondayKey, todayKey, dateKeys: weekKeys, period, phase } = window;
+    const cacheKey = `feed_topper_week:v4:${mondayKey}:${todayKey}`;
     const cached = getCachedFeed(cacheKey);
     if (cached !== undefined) return cached;
 
-    const topUsers = await User.find({ feedXp: { $gt: 0 } })
-        .sort({ feedXp: -1 })
-        .limit(3)
-        .select('name photoUrl feedXp feedLevel feedStreak bio userId')
-        .lean();
+    const aggregated = await StudyDailyLog.aggregate([
+        { $match: { dateKey: { $in: weekKeys }, ...ACTIVE_LOG_MATCH } },
+        {
+            $group: {
+                _id: "$userId",
+                mcqDone: { $sum: "$mcqDone" },
+                mcqCorrect: { $sum: "$mcqCorrect" },
+                mcqWrong: { $sum: "$mcqWrong" },
+                studyMinutes: { $sum: "$studyMinutes" },
+                xpEarned: { $sum: "$xpEarned" },
+                goalDays: { $sum: { $cond: ["$goalMet", 1, 0] } },
+            },
+        },
+    ]);
 
-    const result = topUsers.map(u => ({
-        _id: u._id,
-        name: u.name,
-        photoUrl: u.photoUrl,
-        xp: u.feedXp,
-        level: u.feedLevel,
-        streak: u.feedStreak,
-        bio: u.bio,
-        userId: u.userId,
-        levelName: levelFromXp(u.feedXp || 0).name,
-    }));
+    if (!aggregated.length) {
+        setCachedFeed(cacheKey, []);
+        return [];
+    }
+
+    const rankedRows = aggregated
+        .map((row) => ({ row, score: scoreWeeklyAggregate(row) }))
+        .sort((a, b) => {
+            const xpDiff = (b.row.xpEarned || 0) - (a.row.xpEarned || 0);
+            if (xpDiff !== 0) return xpDiff;
+            if (b.score !== a.score) return b.score - a.score;
+            if ((b.row.mcqCorrect || 0) !== (a.row.mcqCorrect || 0)) {
+                return (b.row.mcqCorrect || 0) - (a.row.mcqCorrect || 0);
+            }
+            return (b.row.mcqDone || 0) - (a.row.mcqDone || 0);
+        })
+        .slice(0, 40);
+
+    const candidateIds = rankedRows.map(({ row }) => row._id);
+    const users = candidateIds.length
+        ? await User.find({
+            _id: { $in: candidateIds },
+            accountDeletedAt: null,
+            isBanned: { $ne: true },
+        })
+            .select("name photoUrl feedStreak bio userId accountDeletedAt isBanned")
+            .lean()
+        : [];
+    const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+    const result = [];
+    for (const { row } of rankedRows) {
+        if (result.length >= 12) break;
+        const u = userMap.get(String(row._id));
+        if (!u || isDeletedAccount(u)) continue;
+        const weekXp = row.xpEarned || 0;
+        const { level, name: levelName } = levelFromXp(weekXp);
+        result.push({
+            _id: u._id,
+            name: u.name,
+            photoUrl: publicUserPhotoUrl(u.photoUrl),
+            xp: weekXp,
+            mcqWeek: row.mcqDone || 0,
+            mcqToday: row.mcqDone || 0,
+            mcqCorrect: row.mcqCorrect || 0,
+            level,
+            streak: u.feedStreak || 0,
+            bio: u.bio,
+            userId: u.userId,
+            levelName,
+            goalDays: row.goalDays || 0,
+            rank: result.length + 1,
+            weekKey: mondayKey,
+            period,
+            phase,
+        });
+    }
 
     setCachedFeed(cacheKey, result);
     return result;
@@ -228,20 +367,50 @@ export async function getFriendsPostedToday(userId) {
     if (cached !== undefined) return cached;
 
     const user = await User.findById(userId).select('following').lean();
-    if (!user?.following?.length) return [];
+    if (!user?.following?.length) {
+        setCachedFeed(cacheKey, []);
+        return [];
+    }
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
+    const followingIds = user.following.filter((id) => mongoose.Types.ObjectId.isValid(id));
+
+    const authorRows = await Post.aggregate([
+        {
+            $match: {
+                author: { $in: followingIds },
+                createdAt: { $gte: today },
+                isDeleted: { $ne: true },
+                isHidden: { $ne: true },
+            },
+        },
+        { $sort: { createdAt: -1 } },
+        { $group: { _id: '$author', latestAt: { $first: '$createdAt' } } },
+        { $sort: { latestAt: -1 } },
+        { $limit: 10 },
+    ]);
+
+    if (!authorRows.length) {
+        setCachedFeed(cacheKey, []);
+        return [];
+    }
+
+    const authorIds = authorRows.map((r) => r._id);
     const friends = await User.find({
-        _id: { $in: user.following },
-        lastActive: { $gte: today },
+        _id: { $in: authorIds },
+        accountDeletedAt: null,
     })
         .select('name photoUrl userId')
-        .limit(10)
         .lean();
 
-    const result = friends.map(f => ({
+    const orderMap = new Map(authorIds.map((id, i) => [String(id), i]));
+    friends.sort(
+        (a, b) => (orderMap.get(String(a._id)) ?? 99) - (orderMap.get(String(b._id)) ?? 99),
+    );
+
+    const result = friends.map((f) => ({
         _id: f._id,
         name: f.name,
         photoUrl: f.photoUrl,
@@ -271,6 +440,7 @@ export async function getStudyBuddyMatch(userId) {
     const buddies = await User.find({
         _id: { $nin: excludeIds },
         targetExams: { $in: user.targetExams },
+        accountDeletedAt: null,
     })
         .select('name photoUrl targetExams bio userId feedXp feedLevel')
         .limit(5)
@@ -294,24 +464,150 @@ export async function getStudyBuddyMatch(userId) {
     return result;
 }
 
+// ─── Study Buddy Connect (follow + FCM) ─────────────────────────────────────
+
+export async function connectStudyBuddy(currentUserId, targetId) {
+    const rawTarget = String(targetId || "").trim();
+    if (!rawTarget) {
+        return { ok: false, status: 400, message: "Buddy user id required." };
+    }
+
+    const [currentUser, targetUser] = await Promise.all([
+        User.findById(currentUserId)
+            .select("name photoUrl following blockedUsers targetExams")
+            .lean(),
+        User.findById(rawTarget)
+            .select("+fcmToken +fcmTokens name followers blockedUsers targetExams accountDeletedAt")
+            .lean(),
+    ]);
+
+    if (!currentUser) {
+        return { ok: false, status: 401, message: "Session invalid. Please log in again." };
+    }
+    if (!targetUser || isDeletedAccount(targetUser)) {
+        return { ok: false, status: 404, message: "Study buddy not found." };
+    }
+
+    const targetObjId = targetUser._id.toString();
+    if (String(currentUserId) === targetObjId) {
+        return { ok: false, status: 400, message: "You cannot connect with yourself." };
+    }
+
+    if (targetUser.blockedUsers?.some((id) => id.toString() === String(currentUserId))) {
+        return { ok: false, status: 403, message: "Action not allowed." };
+    }
+
+    const alreadyFollowing = (currentUser.following || []).some(
+        (id) => id.toString() === targetObjId,
+    );
+
+    if (!alreadyFollowing) {
+        await Promise.all([
+            User.findByIdAndUpdate(currentUserId, { $addToSet: { following: targetUser._id } }),
+            User.findByIdAndUpdate(targetUser._id, { $addToSet: { followers: currentUserId } }),
+        ]);
+        void syncYoloFollowEdge(currentUserId, targetObjId);
+    }
+
+    const sharedExams = (targetUser.targetExams || []).filter((e) =>
+        (currentUser.targetExams || []).includes(e),
+    );
+    const examLabel = sharedExams.slice(0, 2).join(", ") || "the same exams";
+
+    await bufferNotification({
+        recipient: targetUser._id,
+        sender: currentUserId,
+        type: "follow",
+        message: `${currentUser.name} connected as your study buddy (${examLabel})`,
+        link: `/profile/${currentUserId}`,
+    }).catch(() => {});
+
+    void pushEngagementToUserIds(
+        [targetUser._id],
+        studyBuddyConnectPayload(
+            {
+                _id: currentUserId,
+                name: currentUser.name,
+                photoUrl: resolveUserPhotoUrl(currentUser.photoUrl),
+            },
+            sharedExams,
+        ),
+        { actorId: String(currentUserId) },
+    ).catch(() => {});
+
+    deleteCachedFeed(`feed_buddy_${currentUserId}`);
+    deleteCachedFeed(`feed_buddy_${targetObjId}`);
+
+    return {
+        ok: true,
+        status: 200,
+        message: alreadyFollowing ? "Already connected." : "Study buddy connected!",
+        isFollowing: true,
+        alreadyFollowing,
+        sharedExams,
+    };
+}
+
 // ─── Weekly Rank Stats ──────────────────────────────────────────────────────
 
 export async function getWeeklyRankStats(userId) {
-    const user = await User.findById(userId).select('feedXp feedLevel feedStreak name').lean();
+    const user = await User.findById(userId).select('feedStreak name').lean();
     if (!user) return null;
 
-    const totalUsers = await User.countDocuments({ feedXp: { $gt: 0 } });
-    const usersAbove = await User.countDocuments({ feedXp: { $gt: user.feedXp || 0 } });
-    const percentile = totalUsers > 0 ? Math.round(((totalUsers - usersAbove) / totalUsers) * 100) : 100;
+    const window = getWeeklyTopperWindow();
+    const { dateKeys: weekKeys, mondayKey, period, phase } = window;
+    const oid = new mongoose.Types.ObjectId(userId);
+
+    const [myAgg, leaderboard] = await Promise.all([
+        StudyDailyLog.aggregate([
+            { $match: { userId: oid, dateKey: { $in: weekKeys } } },
+            {
+                $group: {
+                    _id: null,
+                    xp: { $sum: "$xpEarned" },
+                    mcq: { $sum: "$mcqDone" },
+                },
+            },
+        ]),
+        StudyDailyLog.aggregate([
+            { $match: { dateKey: { $in: weekKeys }, ...ACTIVE_LOG_MATCH } },
+            {
+                $group: {
+                    _id: "$userId",
+                    xp: { $sum: "$xpEarned" },
+                    mcq: { $sum: "$mcqDone" },
+                },
+            },
+        ]),
+    ]);
+
+    const weekXp = myAgg[0]?.xp || 0;
+    const weekMcq = myAgg[0]?.mcq || 0;
+    const activeBoard = leaderboard.filter((r) => (r.xp || 0) > 0 || (r.mcq || 0) > 0);
+    const totalUsers = activeBoard.length;
+    const sortedBoard = [...activeBoard].sort((a, b) => {
+        const xpDiff = (b.xp || 0) - (a.xp || 0);
+        if (xpDiff !== 0) return xpDiff;
+        return (b.mcq || 0) - (a.mcq || 0);
+    });
+    const rankIndex = sortedBoard.findIndex((r) => String(r._id) === String(userId));
+    const rank = rankIndex >= 0 ? rankIndex + 1 : null;
+    const usersAbove = rank != null ? rank - 1 : sortedBoard.length;
+    const percentile = totalUsers > 0 && rank != null
+        ? Math.max(1, Math.round(((totalUsers - usersAbove) / totalUsers) * 100))
+        : (weekXp > 0 || weekMcq > 0 ? 100 : 0);
 
     return {
         name: user.name,
-        xp: user.feedXp || 0,
-        level: user.feedLevel || 1,
+        xp: weekXp,
+        mcqWeek: weekMcq,
         streak: user.feedStreak || 0,
         percentile,
         totalUsers,
-        rank: usersAbove + 1,
+        rank: weekXp > 0 || weekMcq > 0 ? rank : null,
+        period,
+        phase,
+        weekKey: mondayKey,
     };
 }
 

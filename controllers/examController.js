@@ -24,8 +24,23 @@ import User from '../models/userModel.js';
 import PracticeProgress from '../models/StudentProgress.js';
 import MarketplaceBankPurchase from '../models/MarketplaceBankPurchase.js';
 import BankImport from '../models/BankImport.js';
-import { notifyFriendActivity } from '../services/retentionEngine.js';
 import { isStaffAdmin } from '../middleware/authMiddleware.js';
+import { computeExamPsychology } from '../utils/examPsychology.js';
+import { updateAnalyticsProfile } from './resultController.js';
+import { syncStudyJourneyFromExamSubmit } from '../services/studyJourney/studyJourneyHook.js';
+import { invalidateResultsDashboard } from '../services/dashboardResponseCache.js';
+import { selectPracticeQuestions, clearSeenQuestions } from '../services/practiceSeenRedis.js';
+import { shuffleArray } from '../utils/shuffleArray.js';
+import { maybeUploadResultReportToR2 } from '../services/resultReportR2.js';
+import crypto from 'crypto';
+
+/** Resolve authenticated user id — cached auth users expose `.id`; lean docs use `._id`. */
+function resolveAuthUserId(req) {
+    const raw = req.user?._id ?? req.user?.id;
+    if (raw == null || raw === '') return null;
+    return typeof raw === 'string' ? raw : String(raw);
+}
+import { processReferralOnExamSubmit, sanitizeDeviceId } from '../services/referralRewardService.js';
 
 const gunzip = promisify(zlib.gunzip);
 
@@ -137,18 +152,8 @@ const findOptionByKeyOrId = (options = [], keyOrId) => {
     return null;
 };
 
+/** Prefer option.isCorrect over stale correctAnswer text (fixes wrong server marks). */
 const resolveCorrectAnswerKey = (q = {}) => {
-    const direct =
-        q.correctAnswer ??
-        q.right_ans ??
-        q.correctOption ??
-        q.answer ??
-        q.correct ??
-        null;
-    if (direct !== null && direct !== undefined && String(direct).trim() !== "") {
-        return String(direct).trim();
-    }
-
     const options = Array.isArray(q.options) ? q.options : [];
     const correctIdx = options.findIndex((opt) => isTrueLike(opt?.isCorrect));
     if (correctIdx >= 0) {
@@ -159,8 +164,73 @@ const resolveCorrectAnswerKey = (q = {}) => {
         }
         return `opt${correctIdx + 1}`;
     }
+
+    const direct =
+        q.correctAnswer ??
+        q.right_ans ??
+        q.correctOption ??
+        q.answer ??
+        q.correct ??
+        null;
+    if (direct !== null && direct !== undefined && String(direct).trim() !== "") {
+        return String(direct).trim();
+    }
     return null;
 };
+
+const optionIdentityKey = (opt) => {
+    if (!opt || typeof opt !== "object") return "";
+    return String(opt.id || opt._id || opt.sourceId || "").trim();
+};
+
+/** Index a question under _id / id / sourceId so mobile submit payloads always resolve. */
+const registerQuestionInMap = (qMap, rawQ, entry) => {
+    const keys = new Set();
+    for (const raw of [rawQ?._id, rawQ?.id, rawQ?.sourceId, entry?._id, entry?.id]) {
+        if (raw == null || String(raw).trim() === '') continue;
+        keys.add(String(raw).trim());
+    }
+    for (const key of keys) {
+        if (!qMap.has(key)) qMap.set(key, entry);
+    }
+};
+
+/** Multi-section submits: compare resolved *submitted* IDs, not qMap.size (banks hold many extra Qs). */
+const uniqueSubmittedQuestionIds = (ids) => [
+    ...new Set((ids || []).map((id) => String(id).trim()).filter(Boolean)),
+];
+
+const countResolvedSubmittedIds = (qMap, submittedIds) =>
+    uniqueSubmittedQuestionIds(submittedIds).filter((id) => qMap.has(id)).length;
+
+const allSubmittedIdsResolved = (qMap, submittedIds) => {
+    const needed = uniqueSubmittedQuestionIds(submittedIds);
+    return needed.length > 0 && countResolvedSubmittedIds(qMap, needed) === needed.length;
+};
+
+const extractSolutionText = (q = {}) => {
+    const s = q.solution;
+    if (s != null && s !== '') {
+        if (typeof s === 'object' && s.text) return String(s.text).trim();
+        return String(s).trim();
+    }
+    return String(q.explanation || q.explanationText || '').trim();
+};
+
+const buildNormalizedQuestionEntry = (q, resolvedCorrect, mappedOpts, correctOpt, markDefaults = { positive: 4, negative: 1 }) => ({
+    _id:           q._id || q.id,
+    id:            q.id || q._id,
+    questionText:  q.questionText || q.text || '',
+    options:       mappedOpts,
+    right_ans:     q.right_ans ?? null,
+    correctAnswer: q.correctAnswer ?? q.answer ?? q.correct ?? null,
+    correctOption: resolvedCorrect,
+    correctText:   correctOpt?.text || '',
+    solution:      extractSolutionText(q),
+    marks:         q.marks ?? q.positiveMarks ?? markDefaults.positive,
+    negative:      q.negative ?? q.negativeMarks ?? markDefaults.negative,
+    section:       q.section || q.sectionName || 'General',
+});
 
 /**
  * 🧹 Helper: Flatten Questions from Bank
@@ -303,7 +373,7 @@ export const getBankList = catchAsync(async (req, res) => {
  */
 export const getPracticeQuestions = catchAsync(async (req, res) => {
     const bankId = req.params.id;
-    const studentId = String(req.user._id);
+        const studentId = resolveAuthUserId(req) || '';
     const limit = parseInt(req.body.count) || 20;
 
     // ── SMART FINDER: supports both ObjectId and slug ─────────────────────────
@@ -345,17 +415,24 @@ export const getPracticeQuestions = catchAsync(async (req, res) => {
     let mode      = 'fresh';
     let remaining = 0;
 
-    // 2. ── STRICT 80/20 ENGINE ─────────────────────────────────────────────
-    //    Filter ONLY unattempted questions. No fallback to attempted pool.
-    //    Cap requested limit to what is actually available (prevents negatives).
+    const mapPracticeQuestion = ({ correctOption, explanation, ...q }) => ({
+        ...q,
+        options: (q.options || []).map(o => ({
+            id:        o.id   || o._id,
+            text:      o.text || "",
+            image:     o.image || "",
+            isCorrect: o.isCorrect === true || o.isCorrect === "true",
+        })),
+        correctAnswer: resolveCorrectAnswerKey(q),
+    });
+
+    // 2. ── Redis + Mongo non-repeat engine (Fisher-Yates shuffle) ───────────
     if (allQuestions.length > 0) {
-        const availableQuestions = await PracticeProgress.filterUnseen(studentId, bankMeta._id, allQuestions);
+        const pick = await selectPracticeQuestions(studentId, bankMeta._id, allQuestions, limit);
+        remaining = pick.remaining;
+        mode = pick.mode;
 
-        // Calculate remaining BEFORE slicing so frontend can validate input
-        remaining = availableQuestions.length;
-
-        if (availableQuestions.length === 0) {
-            // Bank fully exhausted — inform the client; do NOT silently recycle questions
+        if (pick.mode === 'exhausted' || !pick.selected.length) {
             return sendResponse(res, 200, {
                 questions: [],
                 remaining: 0,
@@ -364,25 +441,7 @@ export const getPracticeQuestions = catchAsync(async (req, res) => {
             }, "Bank exhausted");
         }
 
-        // Strict cap: never serve more than what is remaining
-        const safeLimit = Math.min(limit, availableQuestions.length);
-        mode = 'fresh';
-
-        questions = availableQuestions
-            .sort(() => Math.random() - 0.5)   // randomise
-            .slice(0, safeLimit)               // exact requested amount (or max available)
-            .map(({ correctOption, explanation, ...q }) => ({
-                ...q,
-                // Keep isCorrect on options — frontend needs it for local grading
-                options: (q.options || []).map(o => ({
-                    id:        o.id   || o._id,
-                    text:      o.text || "",
-                    image:     o.image || "",
-                    isCorrect: o.isCorrect === true || o.isCorrect === "true",
-                })),
-                // Normalized answer key for stable frontend evaluation across schema variants.
-                correctAnswer: resolveCorrectAnswerKey(q),
-            }));
+        questions = pick.selected.map(mapPracticeQuestion);
     }
 
     // 3. Last-resort fallback — legacy banks stored entirely in the Question collection
@@ -392,10 +451,12 @@ export const getPracticeQuestions = catchAsync(async (req, res) => {
         })
             .select('_id questionText options type marks negative image section correctOption answer correctAnswer right_ans')
             .lean();
-        const legacyAvailableQuestions = await PracticeProgress.filterUnseen(studentId, bankMeta._id, legacyCandidates);
-        remaining = legacyAvailableQuestions.length;
 
-        if (legacyAvailableQuestions.length === 0) {
+        const pick = await selectPracticeQuestions(studentId, bankMeta._id, legacyCandidates, limit);
+        remaining = pick.remaining;
+        mode = pick.mode;
+
+        if (pick.mode === 'exhausted' || !pick.selected.length) {
             return sendResponse(res, 200, {
                 questions: [],
                 remaining: 0,
@@ -404,32 +465,18 @@ export const getPracticeQuestions = catchAsync(async (req, res) => {
             }, "Bank exhausted");
         }
 
-        const safeLimit = Math.min(limit, legacyAvailableQuestions.length);
-        questions = legacyAvailableQuestions
-            .sort(() => Math.random() - 0.5)
-            .slice(0, safeLimit);
-        questions = questions.map((q) => ({
-            ...q,
+        questions = pick.selected.map((q) => ({
+            ...mapPracticeQuestion(q),
             options: (q.options || []).map((o) => ({
                 ...o,
                 id: o.id || o._id,
                 isCorrect: isTrueLike(o.isCorrect),
             })),
-            correctAnswer: resolveCorrectAnswerKey(q),
         }));
     }
 
     if (questions.length === 0) {
         return sendResponse(res, 200, { questions: [], remaining: 0, message: "Bank is empty" }, "No questions found");
-    }
-
-    const questionIds = questions
-        .map(q => q?._id)
-        .filter(Boolean)
-        .map(id => id.toString());
-    if (questionIds.length > 0) {
-        await PracticeProgress.markAsSeen(studentId, bankMeta._id, questionIds);
-        remaining = Math.max(remaining - questionIds.length, 0);
     }
 
     sendResponse(res, 200, {
@@ -451,7 +498,7 @@ export const getPracticeQuestions = catchAsync(async (req, res) => {
 export const createSelfMock = catchAsync(async (req, res) => {
     const { id: bankId } = req.params;
     const limit = Math.min(parseInt(req.body.count) || 50, 100);
-    const userId = req.user._id;
+    const userId = resolveAuthUserId(req);
 
     // FLAW-01: Verify paid-bank access before querying questions
     const bank = await QuestionBank.findById(bankId)
@@ -502,8 +549,7 @@ export const createSelfMock = catchAsync(async (req, res) => {
     if (!allQuestions.length) throwError(404, "No questions available in this bank");
 
     const safeLimit = Math.min(limit, allQuestions.length);
-    const selected = allQuestions
-        .sort(() => Math.random() - 0.5)
+    const selected = shuffleArray(allQuestions)
         .slice(0, safeLimit)
         .map(({ correctOption, explanation, ...q }) => ({
             ...q,
@@ -528,14 +574,14 @@ export const createSelfMock = catchAsync(async (req, res) => {
  */
 export const resetPracticeSession = catchAsync(async (req, res) => {
     const { id: bankId } = req.params;
-    const studentId = String(req.user._id);
+        const studentId = resolveAuthUserId(req) || '';
     const query = mongoose.isValidObjectId(bankId) ? { _id: bankId } : { slug: bankId };
     const bank = await QuestionBank.findOne(query).select('_id').lean();
     if (!bank) {
         return res.status(404).json({ success: false, message: 'Bank not found' });
     }
 
-    await PracticeProgress.resetProgress(studentId, bank._id);
+    await clearSeenQuestions(studentId, bank._id);
 
     sendResponse(res, 200, {}, "History reset successfully");
 });
@@ -552,7 +598,7 @@ export const resetPracticeSession = catchAsync(async (req, res) => {
 export const createExam = catchAsync(async (req, res) => {
     const newExam = await Exam.create({
         ...req.body,
-        createdBy: req.user._id,
+        createdBy: resolveAuthUserId(req),
         status: 'scheduled' // Default status
     });
     sendResponse(res, 201, { exam: newExam }, "Exam created successfully");
@@ -568,7 +614,8 @@ export const updateExam = catchAsync(async (req, res) => {
 
     if (!isStaffAdmin(req.user)) {
         const ownerId = exam.createdBy || exam.creatorId;
-        if (!ownerId || ownerId.toString() !== req.user._id.toString()) {
+        const authUid = resolveAuthUserId(req) || '';
+        if (!ownerId || ownerId.toString() !== authUid) {
             throwError(403, "Not authorized");
         }
     }
@@ -586,7 +633,8 @@ export const deleteExam = catchAsync(async (req, res) => {
     if (!exam) throwError(404, "Exam not found");
     if (!isStaffAdmin(req.user)) {
         const ownerId = exam.createdBy || exam.creatorId;
-        if (!ownerId || ownerId.toString() !== req.user._id.toString()) {
+        const authUid = resolveAuthUserId(req) || '';
+        if (!ownerId || ownerId.toString() !== authUid) {
             throwError(403, "Not authorized");
         }
     }
@@ -619,7 +667,12 @@ export const getExamDetails = catchAsync(async (req, res) => {
         if (!isStaffAdmin(req.user) && userId) {
             const isOwner = String(bankDoc.createdBy) === String(userId);
             const isPlatform = bankDoc.isGlobal === true;
-            const listedPublic = bankDoc.isPublished === true && bankDoc.isActive !== false;
+            const tags = bankDoc.tags || [];
+            const isCommunityAi = Array.isArray(tags) && tags.some((t) => String(t).toLowerCase() === 'ai generated');
+            const listedPublic =
+                (bankDoc.isPublished === true && bankDoc.isActive !== false)
+                || isCommunityAi
+                || isPlatform;
             let hasImport = false;
             if (!isOwner && !isPlatform && !listedPublic) {
                 hasImport = await BankImport.exists({ bankId: bankDoc._id, importedBy: userId });
@@ -654,7 +707,7 @@ export const getExamDetails = catchAsync(async (req, res) => {
  * @route   GET /api/v1/exams
  */
 export const listExams = catchAsync(async (req, res) => {
-    const userId = req.user._id;
+    const userId = resolveAuthUserId(req);
     const base = { status: 'scheduled' };
     const query = isStaffAdmin(req.user)
         ? base
@@ -683,7 +736,7 @@ export const listExams = catchAsync(async (req, res) => {
 export const getUpcomingExams = catchAsync(async (req, res) => {
     const now = new Date();
     const limit = Math.min(20, Math.max(1, parseInt(req.query.limit) || 10));
-    const userId = req.user._id;
+    const userId = resolveAuthUserId(req);
     const timeFilter = { status: 'scheduled', startTime: { $gte: now } };
     const query = isStaffAdmin(req.user)
         ? timeFilter
@@ -707,6 +760,424 @@ export const getUpcomingExams = catchAsync(async (req, res) => {
 // ======================================================================================
 // 🚀 SECTION 3: SUBMISSION ENGINE (The Heart)
 // ======================================================================================
+
+
+const parseFiniteNumber = (...candidates) => {
+    for (const val of candidates) {
+        if (val == null) continue;
+        if (typeof val === 'string' && val.trim() === '') continue;
+        const n = Number(val);
+        if (Number.isFinite(n)) return n;
+    }
+    return undefined;
+};
+
+/**
+ * Server-side exam grading (shared by submitExam and saveLocalResult).
+ * Never trusts client score / isCorrect — only selectedOptionId + DB truth map.
+ */
+export async function gradeExamSubmission(body) {
+    const {
+        bankId,
+        bankIds,
+        examId,
+        answers,
+        evaluateMarked: evaluateMarkedInput,
+        studentId: studentIdInput,
+    } = body;
+    const timeTakenSeconds = body.timeTakenSeconds ?? body.totalTimeTaken ?? 0;
+
+    if (!studentIdInput) {
+        throwError(401, 'Not authorized');
+    }
+    if (!answers || !Array.isArray(answers) || answers.length === 0) {
+        throwError(400, 'Invalid submission data');
+    }
+    const studentId = String(studentIdInput);
+    const evaluateMarked = evaluateMarkedInput !== false;
+
+        const questionIds = answers.map(a => a.questionId).filter(Boolean);
+        const submittedIdCount = uniqueSubmittedQuestionIds(questionIds).length;
+        const normalizedBankIds = Array.from(
+            new Set(
+                [bankId, ...(Array.isArray(bankIds) ? bankIds : [])]
+                    .filter(Boolean)
+                    .map(String)
+            )
+        );
+        console.log(`📦 [TITAN] ${answers.length} answers | Student: ${studentId} | Exam: ${examId || 'N/A'} | Banks: ${normalizedBankIds.join(', ') || 'N/A'}`);
+
+        let examDoc = null;
+        if (examId) {
+            try {
+                examDoc = await Exam.findById(examId).select('questions config').lean();
+            } catch (e) {
+                console.warn(`⚠️ [TITAN] Exam prefetch failed (non-fatal): ${e.message}`);
+            }
+        }
+
+        // ── 2. MULTI-SOURCE TRUTH MAP BUILD ──────────────────────────────────────
+        //    Resolves correct answers even when questions live outside the Question
+        //    collection (e.g. embedded in Exam doc or streamed from R2/QuestionBank).
+        const qMap = new Map(); // key: questionId string → value: normalized question obj
+        let bankMarkDefaults = { positive: 4, negative: 1 };
+
+        // ── Source A: Question collection ─────────────────────────────────────────
+        const dbQuestions = await Question.find({ _id: { $in: questionIds } })
+            .select('_id id questionText text correctOption answer correctAnswer right_ans +options.id +options._id +options.isCorrect options.text marks negative negativeMarks section +solution')
+            .lean();
+        for (const q of dbQuestions) {
+            const resolvedCorrect = resolveCorrectAnswerKey(q);
+            const mappedOpts = (q.options || []).map((o, idx) => ({
+                id: String(o.id || o._id || `opt${idx + 1}`),
+                _id: o?._id != null ? String(o._id) : '',
+                sourceId: o?.id != null ? String(o.id) : '',
+                text: o?.text || '',
+            }));
+            const correctOpt = findOptionByKeyOrId(mappedOpts, resolvedCorrect)
+                || mappedOpts.find((_, i) => isTrueLike((q.options || [])[i]?.isCorrect));
+            registerQuestionInMap(qMap, q, buildNormalizedQuestionEntry(
+                q, resolvedCorrect, mappedOpts, correctOpt, bankMarkDefaults,
+            ));
+        }
+        console.log(`🔍 [TITAN] Source A (Question coll): ${countResolvedSubmittedIds(qMap, questionIds)}/${submittedIdCount} resolved`);
+
+        // ── Source B: Exam embedded questions ─────────────────────────────────────
+        if (examDoc && !allSubmittedIdsResolved(qMap, questionIds)) {
+            const embedded = Array.isArray(examDoc?.questions) ? examDoc.questions : [];
+            let addedB = 0;
+            for (const q of embedded) {
+                const key = String(q._id || q.id || "");
+                if (key && !qMap.has(key)) {
+                    const resolvedCorrect = resolveCorrectAnswerKey(q);
+                    const mappedOpts = (q.options || []).map((o, idx) => ({
+                        id: String(o.id || o._id || `opt${idx + 1}`),
+                        _id: o?._id != null ? String(o._id) : '',
+                        sourceId: o?.id != null ? String(o.id) : '',
+                        text: o?.text || '',
+                    }));
+                    const correctOpt = findOptionByKeyOrId(mappedOpts, resolvedCorrect)
+                        || mappedOpts.find((_, i) => isTrueLike((q.options || [])[i]?.isCorrect));
+                    registerQuestionInMap(qMap, q, buildNormalizedQuestionEntry(
+                        q, resolvedCorrect, mappedOpts, correctOpt, bankMarkDefaults,
+                    ));
+                    addedB++;
+                }
+            }
+            console.log(`🔍 [TITAN] Source B (Exam embed): +${addedB} | Total: ${countResolvedSubmittedIds(qMap, questionIds)}/${submittedIdCount}`);
+        }
+
+        // ── Source C: QuestionBank + optional R2 cloud fetch ──────────────────────
+        if (normalizedBankIds.length > 0 && !allSubmittedIdsResolved(qMap, questionIds)) {
+            for (const currentBankId of normalizedBankIds) {
+                if (allSubmittedIdsResolved(qMap, questionIds)) break;
+                try {
+                    const bankDoc = await QuestionBank.findById(currentBankId)
+                        .select('+fileUrl +questions +questions.options.isCorrect +questions.solution +sections +sections.questions +sections.questions.options.isCorrect +sections.questions.solution +config')
+                        .lean();
+                    if (!bankDoc) continue;
+
+                    const thisBankDefaults = {
+                        positive: parseFiniteNumber(bankDoc.config?.marksPerQuestion) ?? 4,
+                        negative: parseFiniteNumber(
+                            bankDoc.config?.negativeMarks,
+                            bankDoc.config?.negativeMark,
+                        ) ?? 1,
+                    };
+                    bankMarkDefaults = thisBankDefaults;
+
+                    let bankQs = [];
+                    if (bankDoc.fileUrl && r2) {
+                        try {
+                            const r2Data = await fetchQuestionsFromR2(bankDoc.fileUrl);
+                            bankQs = [
+                                ...(r2Data.sections?.flatMap(s => s.questions || []) || []),
+                                ...(r2Data.questions || []),
+                            ];
+                            console.log(`☁️ [TITAN] Source C R2 (${currentBankId}): ${bankQs.length} questions fetched`);
+                        } catch (r2e) {
+                            console.warn(`⚠️ [TITAN] R2 fetch failed for bank ${currentBankId}, fallback to DB embed: ${r2e.message}`);
+                        }
+                    }
+
+                    if (bankQs.length === 0) {
+                        bankQs = [
+                            ...(bankDoc.sections?.flatMap(s => s.questions || []) || []),
+                            ...(bankDoc.questions || []),
+                        ];
+                    }
+
+                    let addedC = 0;
+                    for (const q of bankQs) {
+                        const key = String(q._id || q.id || "");
+                        if (!key || qMap.has(key)) continue;
+                        const resolvedCorrect = resolveCorrectAnswerKey(q);
+                        const mappedOpts = (q.options || []).map((o, idx) => ({
+                            id: String(o.id || o._id || `opt${idx + 1}`),
+                            _id: o?._id != null ? String(o._id) : '',
+                            sourceId: o?.id != null ? String(o.id) : '',
+                            text: o?.text || '',
+                        }));
+                        const correctOpt = findOptionByKeyOrId(mappedOpts, resolvedCorrect)
+                            || mappedOpts.find((_, i) => isTrueLike((q.options || [])[i]?.isCorrect));
+                        registerQuestionInMap(qMap, q, buildNormalizedQuestionEntry(
+                            q, resolvedCorrect, mappedOpts, correctOpt, thisBankDefaults,
+                        ));
+                        addedC++;
+                    }
+                    console.log(`🔍 [TITAN] Source C (Bank/R2:${currentBankId}): +${addedC} | Total: ${countResolvedSubmittedIds(qMap, questionIds)}/${submittedIdCount}`);
+                } catch (e) {
+                    console.warn(`⚠️ [TITAN] Bank lookup failed for ${currentBankId} (non-fatal): ${e.message}`);
+                }
+            }
+        }
+
+        console.log(`🗺️ [TITAN] Truth map FINAL: ${countResolvedSubmittedIds(qMap, questionIds)}/${submittedIdCount} submitted questions resolved`);
+
+        // Mock-test builder / app may send custom +marks / −negative (overrides bank defaults).
+        const bodyPos = parseFiniteNumber(
+            body.marksPerQuestion,
+            body.markingScheme?.positive,
+            body.positiveMarks,
+        );
+        const bodyNeg = parseFiniteNumber(
+            body.negativeMarks,
+            body.markingScheme?.negative,
+            body.negativeMark,
+        );
+        const hasExplicitBodyPos = bodyPos !== undefined && bodyPos > 0;
+        const hasExplicitBodyNeg = bodyNeg !== undefined && bodyNeg >= 0;
+        if (hasExplicitBodyPos) {
+            bankMarkDefaults.positive = bodyPos;
+        }
+        if (hasExplicitBodyNeg) {
+            bankMarkDefaults.negative = bodyNeg;
+        }
+
+        const defaultPos = hasExplicitBodyPos
+            ? bodyPos
+            : (parseFiniteNumber(examDoc?.config?.correctMark, bankMarkDefaults.positive) ?? 4);
+        const defaultNeg = hasExplicitBodyNeg
+            ? bodyNeg
+            : (parseFiniteNumber(examDoc?.config?.negativeMark, bankMarkDefaults.negative) ?? 1);
+
+        // ── 3. NTA STANDARD EVALUATION LOOP ──────────────────────────────────────
+        let score             = 0;
+        let correctCount      = 0;
+        let wrongCount        = 0;
+        let unattemptedCount  = 0;
+        let markedReviewCorrect = 0;
+        let markedReviewWrong   = 0;
+        let markedReviewSkipped = 0;
+        let maxPossibleMarks    = 0;
+        let sumPositiveAwarded  = 0;
+        let sumNegativeApplied  = 0;
+        let sumNegativeScheme   = 0;
+        const detailedResults   = [];
+        const sectionStats      = {};
+
+        for (const ans of answers) {
+            const dbQ = qMap.get(String(ans.questionId));
+            if (!dbQ) {
+                console.warn(`⚠️ [TITAN] QID ${ans.questionId} not found in any source — excluded from scoring`);
+                continue;
+            }
+
+            // Use pre-resolved key from truth map (grading must not re-derive without isCorrect flags).
+            const correctOption = dbQ.correctOption ?? resolveCorrectAnswerKey(dbQ);
+
+            const ansPos = parseFiniteNumber(ans.marksPerQuestion, ans.marks, ans.positiveMarks);
+            const posMark = (ansPos !== undefined && ansPos > 0)
+                ? ansPos
+                : (hasExplicitBodyPos
+                    ? defaultPos
+                    : (parseFiniteNumber(dbQ.marks, dbQ.positiveMarks, defaultPos) ?? 4));
+            const ansNeg = parseFiniteNumber(ans.negativeMarks, ans.negative, ans.negativeMark);
+            const negMark = (ansNeg !== undefined && ansNeg >= 0)
+                ? ansNeg
+                : (hasExplicitBodyNeg
+                    ? defaultNeg
+                    : (parseFiniteNumber(dbQ.negative, dbQ.negativeMarks, defaultNeg) ?? 1));
+            const secName = dbQ.section || 'General';
+
+            maxPossibleMarks += Number.isFinite(posMark) ? posMark : 0;
+            sumNegativeScheme += Number.isFinite(negMark) ? negMark : 0;
+
+            const isMarkedForReview = !!(ans.isMarkedForReview ?? ans.isMarked);
+
+            if (!sectionStats[secName]) sectionStats[secName] = { correct: 0, wrong: 0, total: 0 };
+            sectionStats[secName].total++;
+
+            let isCorrect     = false;
+            let marksObtained = 0;
+            let qStatus       = 'skipped';
+
+            const rawUser  = ans.selectedOptionId ?? ans.selectedOption ?? null;
+            const hasAnswer = rawUser != null
+                && String(rawUser).trim() !== ''
+                && String(rawUser).trim().toLowerCase() !== 'none';
+
+            if (hasAnswer) {
+                if (correctOption == null) {
+                    // DB answer is missing — warn and do NOT penalise
+                    const resolvedQid = dbQ._id || dbQ.id || ans.questionId;
+                    console.warn(`⚠️ [TITAN] QID ${resolvedQid} | User: ${rawUser} | DB: [MISSING] — no penalty applied`);
+                    qStatus = 'skipped';
+                    unattemptedCount++;
+                } else {
+                    // TYPE-SAFE comparison: stringify + trim both sides
+                    const uAns = String(rawUser).trim();
+                    const cAns = String(correctOption).trim();
+                    const selectedResolvedOpt = findOptionByKeyOrId(dbQ.options || [], uAns);
+                    const correctResolvedOpt =
+                        findOptionByKeyOrId(dbQ.options || [], cAns)
+                        || (dbQ.options || []).find((_, i) => isTrueLike((dbQ.options || [])[i]?.isCorrect));
+                    const selKey = optionIdentityKey(selectedResolvedOpt);
+                    const corKey = optionIdentityKey(correctResolvedOpt);
+                    isCorrect = selKey && corKey
+                        ? selKey === corKey
+                        : (uAns === cAns);
+
+                    if (isMarkedForReview && !evaluateMarked) {
+                        // Zero-mark review mode: keep review analytics but no scoring impact.
+                        marksObtained = 0;
+                        if (isCorrect) {
+                            markedReviewCorrect++;
+                            qStatus = 'answered_review_zero_correct';
+                        } else {
+                            markedReviewWrong++;
+                            qStatus = 'answered_review_zero_wrong';
+                        }
+                    } else if (isCorrect) {
+                        // ── CORRECT ───────────────────────────────────────────────
+                        correctCount++;
+                        score        += posMark;
+                        marksObtained = posMark;
+                        sumPositiveAwarded += posMark;
+                        sectionStats[secName].correct++;
+                        qStatus = isMarkedForReview ? 'answered_review_correct' : 'correct';
+                        if (isMarkedForReview) markedReviewCorrect++;
+                    } else {
+                        // ── WRONG ─────────────────────────────────────────────────
+                        wrongCount++;
+                        score        -= negMark;
+                        marksObtained = negMark > 0 ? -negMark : 0;
+                        sumNegativeApplied += Number.isFinite(negMark) ? negMark : 0;
+                        sectionStats[secName].wrong++;
+                        qStatus = isMarkedForReview ? 'answered_review_wrong' : 'wrong';
+                        if (isMarkedForReview) markedReviewWrong++;
+                    }
+
+                    console.log(
+                        `QID: ${dbQ._id || dbQ.id || ans.questionId} | User: ${uAns} | DB: ${cAns}` +
+                        ` | Status: ${qStatus}` +
+                        ` | Points: ${marksObtained > 0 ? '+' : ''}${marksObtained}`
+                    );
+                }
+            } else {
+                // No selection made
+                if (isMarkedForReview) {
+                    markedReviewSkipped++;
+                    qStatus = 'review_skipped';
+                } else {
+                    unattemptedCount++;
+                }
+                console.log(`QID: ${dbQ._id || dbQ.id || ans.questionId} | User: none | DB: ${correctOption ?? 'N/A'} | Status: ${qStatus} | Points: 0`);
+            }
+
+            // Resolve selected option text for display in result review
+            const selectedOpt = findOptionByKeyOrId(dbQ.options || [], rawUser);
+            const correctOpt  = findOptionByKeyOrId(dbQ.options || [], correctOption)
+                || (dbQ.options || []).find((_, i) => isTrueLike((dbQ.options || [])[i]?.isCorrect));
+
+            detailedResults.push({
+                questionId:       dbQ._id || dbQ.id || ans.questionId,
+                question:         dbQ.questionText || '',
+                questionText:     dbQ.questionText || '',
+                selectedOptionId: rawUser || null,
+                selectedText:     selectedOpt?.text || ans.selectedText || '—',
+                correctOptionId:  correctOption,
+                correctText:      correctOpt?.text || dbQ.correctText || '',
+                options:          dbQ.options || [],
+                isCorrect,
+                isMarkedForReview,
+                marks:            posMark,
+                negative:         negMark,
+                marksObtained,
+                scoreAwarded:     marksObtained,
+                status:           qStatus.toUpperCase(),
+                timeTaken:        ans.timeTaken || 0,
+                section:          secName,
+                solution:         dbQ.solution || '',
+            });
+        }
+
+        const markedReviewTotal = markedReviewCorrect + markedReviewWrong + markedReviewSkipped;
+
+        // ── 4. RESULT SUMMARY ─────────────────────────────────────────────────────
+        const totalAnswered = correctCount + wrongCount;
+        const accuracy = totalAnswered > 0
+            ? parseFloat(((correctCount / totalAnswered) * 100).toFixed(2))
+            : 0;
+        const totalQs = answers.length;
+
+        const totalMarks = maxPossibleMarks;
+        const firstResolved = qMap.size > 0 ? qMap.values().next().value : null;
+        const roundScheme = (n) => parseFloat(Number(n).toFixed(4));
+        const stdPosMark =
+            totalQs > 0 && totalMarks > 0
+                ? roundScheme(totalMarks / totalQs)
+                : (parseFiniteNumber(firstResolved?.marks, firstResolved?.positiveMarks, defaultPos) ?? 4);
+        const stdNegMark =
+            wrongCount > 0
+                ? roundScheme(sumNegativeApplied / wrongCount)
+                : totalQs > 0
+                    ? roundScheme(sumNegativeScheme / totalQs)
+                    : (hasExplicitBodyNeg
+                        ? defaultNeg
+                        : (parseFiniteNumber(firstResolved?.negative, firstResolved?.negativeMarks, defaultNeg) ?? 1));
+
+        const percentage = totalMarks > 0
+            ? parseFloat(((score / totalMarks) * 100).toFixed(2))
+            : 0;
+
+        console.log(`\n📊 [TITAN RESULT SUMMARY] ${'─'.repeat(40)}`);
+        console.log(`   Evaluation   : ${evaluateMarked ? 'NTA-Standard' : 'Zero-Mark-Review'} | evaluateMarked = ${evaluateMarked}`);
+        console.log(`   Total Points : ${score.toFixed(2)} / ${totalMarks}`);
+        console.log(`   Correct      : ${correctCount}   Wrong: ${wrongCount}   Skipped: ${unattemptedCount}`);
+        console.log(`   Accuracy     : ${accuracy}%   Percentage: ${percentage}%`);
+        console.log(`   Marked Rev   : ${markedReviewTotal}  (C:${markedReviewCorrect} W:${markedReviewWrong} S:${markedReviewSkipped})`);
+
+    return {
+        studentId,
+        bankId,
+        bankIds,
+        examId,
+        normalizedBankIds,
+        questionIds,
+        detailedResults,
+        score,
+        correctCount,
+        wrongCount,
+        unattemptedCount,
+        markedReviewCorrect,
+        markedReviewWrong,
+        markedReviewSkipped,
+        markedReviewTotal,
+        sumPositiveAwarded,
+        sumNegativeApplied,
+        totalMarks,
+        totalQs,
+        accuracy,
+        percentage,
+        sectionStats,
+        evaluateMarked,
+        stdPosMark,
+        stdNegMark,
+        timeTakenSeconds,
+        qMapResolved: qMap.size,
+    };
+}
 
 /**
  * @desc    Submit Exam & Calculate Result  (NTA-Standard v7)
@@ -754,339 +1225,39 @@ export const submitExam = catchAsync(async (req, res) => {
     });
 
     try {
-        const { bankId, bankIds, examId, answers, integrity, evaluateMarked: evaluateMarkedInput } = req.body;
+        const { integrity } = req.body;
         const timeTakenSeconds = req.body.timeTakenSeconds ?? req.body.totalTimeTaken ?? 0;
-        const studentId = req.user._id;
-
-        // Evaluation policy:
-        // true  -> NTA style (answered+review is evaluated)
-        // false -> Zero-mark review mode (answered+review gets 0 marks)
-        const evaluateMarked = evaluateMarkedInput !== false;
-
-        // ── 1. INPUT VALIDATION ───────────────────────────────────────────────────
-        if (!answers || !Array.isArray(answers) || answers.length === 0) {
-            console.error("❌ [TITAN] Invalid answers payload");
-            console.error('[EXAM-TRACE] VALIDATION FAIL controller: answers missing or empty');
-            throwError(400, "Invalid submission data");
-        }
-        console.log('[EXAM-TRACE] VALIDATION PASS controller: answers array present', {
-            count: answers.length,
-        });
-
-        const questionIds = answers.map(a => a.questionId).filter(Boolean);
-        const normalizedBankIds = Array.from(
-            new Set(
-                [bankId, ...(Array.isArray(bankIds) ? bankIds : [])]
-                    .filter(Boolean)
-                    .map(String)
-            )
-        );
-        console.log(`📦 [TITAN] ${answers.length} answers | Student: ${studentId} | Exam: ${examId || 'N/A'} | Banks: ${normalizedBankIds.join(', ') || 'N/A'}`);
-
-        let examDoc = null;
-        if (examId) {
-            try {
-                examDoc = await Exam.findById(examId).select('questions config').lean();
-            } catch (e) {
-                console.warn(`⚠️ [TITAN] Exam prefetch failed (non-fatal): ${e.message}`);
-            }
+        const studentId = resolveAuthUserId(req);
+        if (!studentId) {
+            throwError(401, 'Not authorized');
         }
 
-        // ── 2. MULTI-SOURCE TRUTH MAP BUILD ──────────────────────────────────────
-        //    Resolves correct answers even when questions live outside the Question
-        //    collection (e.g. embedded in Exam doc or streamed from R2/QuestionBank).
-        const qMap = new Map(); // key: questionId string → value: normalized question obj
-
-        // ── Source A: Question collection ─────────────────────────────────────────
-        const dbQuestions = await Question.find({ _id: { $in: questionIds } })
-            .select('_id id questionText text correctOption answer correctAnswer right_ans options.id options._id options.isCorrect options.text marks negative section')
-            .lean();
-        for (const q of dbQuestions) {
-            const key = String(q._id || q.id);
-            if (!key) continue;
-            const resolvedCorrect = resolveCorrectAnswerKey(q);
-            const mappedOpts = (q.options || []).map((o, idx) => ({
-                id: String(o.id || o._id || `opt${idx + 1}`),
-                _id: o?._id != null ? String(o._id) : '',
-                sourceId: o?.id != null ? String(o.id) : '',
-                text: o?.text || '',
-            }));
-            const correctOpt = findOptionByKeyOrId(mappedOpts, resolvedCorrect)
-                || mappedOpts.find((_, i) => isTrueLike((q.options || [])[i]?.isCorrect));
-            qMap.set(key, {
-                ...q,
-                _id:           q._id || q.id,
-                id:            q.id  || q._id,
-                questionText:  q.questionText || q.text || '',
-                correctOption: resolvedCorrect,
-                correctText:   correctOpt?.text || '',
-                options:       mappedOpts,
-            });
-        }
-        console.log(`🔍 [TITAN] Source A (Question coll): ${qMap.size}/${questionIds.length} resolved`);
-
-        // ── Source B: Exam embedded questions ─────────────────────────────────────
-        if (examDoc && qMap.size < questionIds.length) {
-            const embedded = Array.isArray(examDoc?.questions) ? examDoc.questions : [];
-            let addedB = 0;
-            for (const q of embedded) {
-                const key = String(q._id || q.id || "");
-                if (key && !qMap.has(key)) {
-                    const resolvedCorrect = resolveCorrectAnswerKey(q);
-                    const mappedOpts = (q.options || []).map((o, idx) => ({
-                        id: String(o.id || o._id || `opt${idx + 1}`),
-                        _id: o?._id != null ? String(o._id) : '',
-                        sourceId: o?.id != null ? String(o.id) : '',
-                        text: o?.text || '',
-                    }));
-                    const correctOpt = findOptionByKeyOrId(mappedOpts, resolvedCorrect)
-                        || mappedOpts.find((_, i) => isTrueLike((q.options || [])[i]?.isCorrect));
-                    qMap.set(key, {
-                        _id:           q._id,
-                        id:            q.id || q._id,
-                        questionText:  q.questionText || q.text || '',
-                        options:       mappedOpts,
-                        right_ans:     q.right_ans ?? null,
-                        correctOption: resolvedCorrect,
-                        correctText:   correctOpt?.text || '',
-                        marks:         q.marks          ?? q.positiveMarks ?? 1,
-                        negative:      q.negative       ?? q.negativeMarks ?? 0.25,
-                        section:       q.section        || 'General',
-                    });
-                    addedB++;
-                }
-            }
-            console.log(`🔍 [TITAN] Source B (Exam embed): +${addedB} | Total: ${qMap.size}/${questionIds.length}`);
-        }
-
-        // ── Source C: QuestionBank + optional R2 cloud fetch ──────────────────────
-        if (normalizedBankIds.length > 0 && qMap.size < questionIds.length) {
-            for (const currentBankId of normalizedBankIds) {
-                if (qMap.size >= questionIds.length) break;
-                try {
-                    const bankDoc = await QuestionBank.findById(currentBankId)
-                        .select('+fileUrl +questions +sections')
-                        .lean();
-                    if (!bankDoc) continue;
-
-                    let bankQs = [];
-                    if (bankDoc.fileUrl && r2) {
-                        try {
-                            const r2Data = await fetchQuestionsFromR2(bankDoc.fileUrl);
-                            bankQs = [
-                                ...(r2Data.sections?.flatMap(s => s.questions || []) || []),
-                                ...(r2Data.questions || []),
-                            ];
-                            console.log(`☁️ [TITAN] Source C R2 (${currentBankId}): ${bankQs.length} questions fetched`);
-                        } catch (r2e) {
-                            console.warn(`⚠️ [TITAN] R2 fetch failed for bank ${currentBankId}, fallback to DB embed: ${r2e.message}`);
-                        }
-                    }
-
-                    if (bankQs.length === 0) {
-                        bankQs = [
-                            ...(bankDoc.sections?.flatMap(s => s.questions || []) || []),
-                            ...(bankDoc.questions || []),
-                        ];
-                    }
-
-                    let addedC = 0;
-                    for (const q of bankQs) {
-                        const key = String(q._id || q.id || "");
-                        if (key && !qMap.has(key)) {
-                            const resolvedCorrect = resolveCorrectAnswerKey(q);
-                            const mappedOpts = (q.options || []).map((o, idx) => ({
-                                id: String(o.id || o._id || `opt${idx + 1}`),
-                                _id: o?._id != null ? String(o._id) : '',
-                                sourceId: o?.id != null ? String(o.id) : '',
-                                text: o?.text || '',
-                            }));
-                            const correctOpt = findOptionByKeyOrId(mappedOpts, resolvedCorrect)
-                                || mappedOpts.find((_, i) => isTrueLike((q.options || [])[i]?.isCorrect));
-                            qMap.set(key, {
-                                _id:           q._id,
-                                id:            q.id || q._id,
-                                questionText:  q.text || q.questionText || '',
-                                options:       mappedOpts,
-                                right_ans:     q.right_ans ?? null,
-                                correctOption: resolvedCorrect,
-                                correctText:   correctOpt?.text || '',
-                                marks:         q.marks         ?? q.positiveMarks ?? 1,
-                                negative:      q.negative      ?? q.negativeMarks ?? 0.25,
-                                section:       q.section       || 'General',
-                            });
-                            addedC++;
-                        }
-                    }
-                    console.log(`🔍 [TITAN] Source C (Bank/R2:${currentBankId}): +${addedC} | Total: ${qMap.size}/${questionIds.length}`);
-                } catch (e) {
-                    console.warn(`⚠️ [TITAN] Bank lookup failed for ${currentBankId} (non-fatal): ${e.message}`);
-                }
-            }
-        }
-
-        console.log(`🗺️ [TITAN] Truth map FINAL: ${qMap.size}/${questionIds.length} questions resolved`);
-
-        const defaultPos = examDoc?.config?.correctMark ?? 1;
-        const defaultNeg = examDoc?.config?.negativeMark ?? 0.25;
-
-        // ── 3. NTA STANDARD EVALUATION LOOP ──────────────────────────────────────
-        let score             = 0;
-        let correctCount      = 0;
-        let wrongCount        = 0;
-        let unattemptedCount  = 0;
-        let markedReviewCorrect = 0;
-        let markedReviewWrong   = 0;
-        let markedReviewSkipped = 0;
-        let maxPossibleMarks    = 0;
-        let sumPositiveAwarded  = 0;
-        let sumNegativeApplied  = 0;
-        const detailedResults   = [];
-        const sectionStats      = {};
-
-        for (const ans of answers) {
-            const dbQ = qMap.get(String(ans.questionId));
-            if (!dbQ) {
-                console.warn(`⚠️ [TITAN] QID ${ans.questionId} not found in any source — excluded from scoring`);
-                continue;
-            }
-
-            // Resolve correct answer — check all known field names
-            const correctOption = resolveCorrectAnswerKey(dbQ);
-
-            const posMark = Number(dbQ.marks ?? dbQ.positiveMarks ?? defaultPos);
-            const negMark = Number(dbQ.negative ?? dbQ.negativeMarks ?? defaultNeg);
-            const secName = dbQ.section || 'General';
-
-            maxPossibleMarks += Number.isFinite(posMark) ? posMark : 0;
-
-            const isMarkedForReview = !!(ans.isMarkedForReview ?? ans.isMarked);
-
-            if (!sectionStats[secName]) sectionStats[secName] = { correct: 0, wrong: 0, total: 0 };
-            sectionStats[secName].total++;
-
-            let isCorrect     = false;
-            let marksObtained = 0;
-            let qStatus       = 'skipped';
-
-            const rawUser  = ans.selectedOptionId ?? ans.selectedOption ?? null;
-            const hasAnswer = rawUser != null
-                && String(rawUser).trim() !== ''
-                && String(rawUser).trim().toLowerCase() !== 'none';
-
-            if (hasAnswer) {
-                if (correctOption == null) {
-                    // DB answer is missing — warn and do NOT penalise
-                    const resolvedQid = dbQ._id || dbQ.id || ans.questionId;
-                    console.warn(`⚠️ [TITAN] QID ${resolvedQid} | User: ${rawUser} | DB: [MISSING] — no penalty applied`);
-                    qStatus = 'skipped';
-                    unattemptedCount++;
-                } else {
-                    // TYPE-SAFE comparison: stringify + trim both sides
-                    const uAns = String(rawUser).trim();
-                    const cAns = String(correctOption).trim();
-                    const selectedResolvedOpt = findOptionByKeyOrId(dbQ.options || [], uAns);
-                    const correctResolvedOpt =
-                        findOptionByKeyOrId(dbQ.options || [], cAns)
-                        || (dbQ.options || []).find((_, i) => isTrueLike((dbQ.options || [])[i]?.isCorrect));
-                    isCorrect = selectedResolvedOpt && correctResolvedOpt
-                        ? selectedResolvedOpt === correctResolvedOpt
-                        : (uAns === cAns);
-
-                    if (isMarkedForReview && !evaluateMarked) {
-                        // Zero-mark review mode: keep review analytics but no scoring impact.
-                        marksObtained = 0;
-                        if (isCorrect) {
-                            markedReviewCorrect++;
-                            qStatus = 'answered_review_zero_correct';
-                        } else {
-                            markedReviewWrong++;
-                            qStatus = 'answered_review_zero_wrong';
-                        }
-                    } else if (isCorrect) {
-                        // ── CORRECT ───────────────────────────────────────────────
-                        correctCount++;
-                        score        += posMark;
-                        marksObtained = posMark;
-                        sumPositiveAwarded += posMark;
-                        sectionStats[secName].correct++;
-                        qStatus = isMarkedForReview ? 'answered_review_correct' : 'correct';
-                        if (isMarkedForReview) markedReviewCorrect++;
-                    } else {
-                        // ── WRONG ─────────────────────────────────────────────────
-                        wrongCount++;
-                        score        -= negMark;
-                        marksObtained = -negMark;
-                        sumNegativeApplied += Number.isFinite(negMark) ? negMark : 0;
-                        sectionStats[secName].wrong++;
-                        qStatus = isMarkedForReview ? 'answered_review_wrong' : 'wrong';
-                        if (isMarkedForReview) markedReviewWrong++;
-                    }
-
-                    console.log(
-                        `QID: ${dbQ._id || dbQ.id || ans.questionId} | User: ${uAns} | DB: ${cAns}` +
-                        ` | Status: ${qStatus}` +
-                        ` | Points: ${marksObtained > 0 ? '+' : ''}${marksObtained}`
-                    );
-                }
-            } else {
-                // No selection made
-                if (isMarkedForReview) {
-                    markedReviewSkipped++;
-                    qStatus = 'review_skipped';
-                } else {
-                    unattemptedCount++;
-                }
-                console.log(`QID: ${dbQ._id || dbQ.id || ans.questionId} | User: none | DB: ${correctOption ?? 'N/A'} | Status: ${qStatus} | Points: 0`);
-            }
-
-            // Resolve selected option text for display in result review
-            const selectedOpt = findOptionByKeyOrId(dbQ.options || [], rawUser);
-            const correctOpt  = findOptionByKeyOrId(dbQ.options || [], correctOption)
-                || (dbQ.options || []).find((_, i) => isTrueLike((dbQ.options || [])[i]?.isCorrect));
-
-            detailedResults.push({
-                questionId:       dbQ._id || dbQ.id || ans.questionId,
-                question:         dbQ.questionText || '',
-                questionText:     dbQ.questionText || '',
-                selectedOptionId: rawUser || null,
-                selectedText:     selectedOpt?.text || ans.selectedText || '—',
-                correctOptionId:  correctOption,
-                correctText:      correctOpt?.text || dbQ.correctText || '',
-                options:          dbQ.options || [],
-                isCorrect,
-                isMarkedForReview,
-                marksObtained,
-                scoreAwarded:     marksObtained,
-                status:           qStatus.toUpperCase(),
-                timeTaken:        ans.timeTaken || 0,
-                section:          secName,
-            });
-        }
-
-        const markedReviewTotal = markedReviewCorrect + markedReviewWrong + markedReviewSkipped;
-
-        // ── 4. RESULT SUMMARY ─────────────────────────────────────────────────────
-        const totalAnswered = correctCount + wrongCount;
-        const accuracy = totalAnswered > 0
-            ? parseFloat(((correctCount / totalAnswered) * 100).toFixed(2))
-            : 0;
-        const totalQs = answers.length;
-
-        const totalMarks = maxPossibleMarks;
-        const firstResolved = qMap.size > 0 ? qMap.values().next().value : null;
-        const stdPosMark =
-            totalQs > 0 && totalMarks > 0
-                ? totalMarks / totalQs
-                : Number(firstResolved?.marks ?? firstResolved?.positiveMarks ?? defaultPos);
-        const stdNegMark =
-            wrongCount > 0
-                ? sumNegativeApplied / wrongCount
-                : Number(firstResolved?.negative ?? firstResolved?.negativeMarks ?? defaultNeg);
-
-        const percentage = totalMarks > 0
-            ? parseFloat(((score / totalMarks) * 100).toFixed(2))
-            : 0;
+        const graded = await gradeExamSubmission({ ...req.body, studentId });
+        const {
+            bankId,
+            normalizedBankIds,
+            examId,
+            questionIds,
+            detailedResults,
+            score,
+            correctCount,
+            wrongCount,
+            unattemptedCount,
+            markedReviewCorrect,
+            markedReviewWrong,
+            markedReviewSkipped,
+            markedReviewTotal,
+            sumPositiveAwarded,
+            sumNegativeApplied,
+            totalMarks,
+            totalQs,
+            accuracy,
+            percentage,
+            sectionStats,
+            evaluateMarked,
+            stdPosMark,
+            stdNegMark,
+        } = graded;
 
         console.log(`\n📊 [TITAN RESULT SUMMARY] ${'─'.repeat(40)}`);
         console.log(`   Evaluation   : ${evaluateMarked ? 'NTA-Standard' : 'Zero-Mark-Review'} | evaluateMarked = ${evaluateMarked}`);
@@ -1102,6 +1273,21 @@ export const submitExam = catchAsync(async (req, res) => {
             return raw && mongoose.Types.ObjectId.isValid(raw) ? raw : null;
         })();
         const safeExamId = examId && mongoose.Types.ObjectId.isValid(examId) ? examId : null;
+
+        const psych = computeExamPsychology(detailedResults, timeTakenSeconds || 0, accuracy);
+
+        const sessionId = req.body.sessionId || `sess_${crypto.randomUUID()}`;
+        const r2UploadUrl = await maybeUploadResultReportToR2({
+            studentId: String(studentId),
+            sessionId,
+            detailedReport: detailedResults,
+            meta: {
+                title: req.body.title || 'Practice Exam',
+                totalQuestions: totalQs,
+                totalMarks,
+            },
+            analysis: { sectionPerformance: sectionStats },
+        });
 
         const newResult = new Result({
             studentId: String(studentId),
@@ -1140,9 +1326,22 @@ export const submitExam = catchAsync(async (req, res) => {
                 },
                 evaluateMarked,
             },
+            intelligence: {
+                psychology: psych.psychology,
+                cognitive: psych.cognitive,
+            },
+        integrity: {
+            ...(integrity || {}),
+            status: psych.integrityStatus,
+            signals: {
+                ...((integrity && integrity.signals) || {}),
+                burstCount: psych.burstCount,
+            },
+        },
             timeTakenSeconds: timeTakenSeconds || 0,
-            answers:    detailedResults,
-            integrity:  integrity || {},
+            fullReportUrl:      r2UploadUrl,
+            isHeavyDataOnCloud: !!r2UploadUrl,
+            answers:            r2UploadUrl ? [] : detailedResults,
             submittedAt: new Date(),
         });
 
@@ -1164,12 +1363,21 @@ export const submitExam = catchAsync(async (req, res) => {
         console.log("[EXAM-TRACE] REWARD: submitExam does not credit silverBalance on server; gamification coins may use POST /api/v1/features/leaderboard/submit (walletBalance).");
         console.log("🚨 [BACKEND-DEBUG] Saved Result to DB (examController)! ID:", savedResult._id, "| Has detailed questions array?", !!(savedResult.answers?.length) || !!(savedResult.detailedResults?.length));
 
+        invalidateResultsDashboard(String(studentId)).catch(() => {});
+
+        updateAnalyticsProfile(
+            studentId,
+            { title: req.body.title || "Practice Exam" },
+            detailedResults,
+            savedResult,
+        ).catch(() => {});
+
+        const isOnboardingDiagnostic = Boolean(req.body.isOnboardingDiagnostic);
+
         // ── 5a. Weekly global leaderboard (Redis sorted set) — 7d TTL per key
-        // ZADD: same member (studentId) on retake updates score only — no duplicate members.
-        // On 1GB RAM VPS also set Redis maxmemory + maxmemory-policy allkeys-lru in redis.conf
-        // (managed Redis e.g. Upstash exposes this in dashboard) so evictions occur before OOM.
+        // Welcome diagnostic scores stay in the onboarding cohort only — not global weekly rank.
         const LEADERBOARD_WEEK_TTL_SEC = 7 * 24 * 60 * 60;
-        if (redis && redis.status === 'ready') {
+        if (!isOnboardingDiagnostic && redis && redis.status === 'ready') {
             try {
                 const weekKey = `leaderboard_week_${moment().format('W_YYYY')}`;
                 const zScore = Number(savedResult.score?.total ?? score ?? 0);
@@ -1181,22 +1389,29 @@ export const submitExam = catchAsync(async (req, res) => {
         }
 
         // ── 5b. FRIEND ACTIVITY NOTIFICATION (fire-and-forget) ───────────────────
-        // If the user scored ≥ 70%, notify up to 5 followers so they feel the
-        // competitive pressure — "Your friend just scored X%!"
-        if (percentage >= 70) {
+        // Notify followers when a friend completes an exam (score ≥ 50%).
+        if (percentage >= 50) {
             (async () => {
                 try {
                     const examLabel = examId ? "Mock Exam" : (bankId ? "Mock Test" : "Practice Test");
                     const scorer = await User.findById(studentId).select("name followers").lean();
                     if (scorer?.followers?.length > 0) {
-                        const recipientIds = scorer.followers.slice(0, 5);
-                        await Promise.all(recipientIds.map(rid =>
-                            notifyFriendActivity(rid, {
-                                friendName: scorer.name?.split(" ")[0] || "Your friend",
-                                examName:   examLabel,
-                                percentage,
-                            })
-                        ));
+                        const recipientIds = scorer.followers.slice(0, 25).map((id) => String(id));
+                        const { pushEngagementToUserIds } = await import("../services/engagementPushService.js");
+                        const { resolveUserPhotoUrl } = await import("../utils/resolveUserPhotoUrl.js");
+                        await pushEngagementToUserIds(
+                            recipientIds,
+                            {
+                                title: `🏆 ${scorer.name?.split(" ")[0] || "Your friend"} scored ${percentage}%!`,
+                                body: `They finished ${examLabel}. Can you beat them? Tap to practice 🎯`,
+                                link: "/(tabs)/result-history",
+                                route: "/(tabs)/result-history",
+                                type: "friend_activity",
+                                senderId: String(studentId),
+                                data: { percentage: String(percentage), examName: examLabel },
+                            },
+                            { actorId: String(studentId) },
+                        );
                     }
                 } catch (_) {}
             })();
@@ -1235,11 +1450,75 @@ export const submitExam = catchAsync(async (req, res) => {
         console.log(`✅ [TITAN] Result Saved! ID: ${savedResult._id}`);
         console.log(`⏱️ [TITAN] Execution: ${Date.now() - perfStart}ms`);
 
+        syncStudyJourneyFromExamSubmit(studentId, {
+            correct: correctCount,
+            wrong: wrongCount,
+            minutes: Math.round((Number(timeTakenSeconds) || 0) / 60),
+        });
+
+        processReferralOnExamSubmit(
+            studentId,
+            sanitizeDeviceId(req.headers['x-device-id'])
+        ).catch((e) => console.warn('[REFERRAL] exam submit hook failed:', e?.message));
+
+        // ── Onboarding diagnostic: cohort rank + mark complete ─────────────────
+        if (isOnboardingDiagnostic) {
+            try {
+                const submitUser = await User.findById(studentId)
+                    .select('targetExams targetExam preferredLanguage')
+                    .lean();
+                const targetExamLabel =
+                    String(req.body.targetExam || '').trim() ||
+                    (Array.isArray(submitUser?.targetExams) && submitUser.targetExams[0]) ||
+                    submitUser?.targetExam ||
+                    '';
+
+                savedResult.meta = {
+                    ...(savedResult.meta || {}),
+                    isOnboardingDiagnostic: true,
+                    targetExam: targetExamLabel,
+                    outputLanguage: submitUser?.preferredLanguage || '',
+                };
+
+                const cohortFilter = {
+                    'meta.isOnboardingDiagnostic': true,
+                    ...(targetExamLabel ? { 'meta.targetExam': targetExamLabel } : {}),
+                };
+
+                const cohortTotal = await Result.countDocuments(cohortFilter);
+                const beaten = await Result.countDocuments({
+                    ...cohortFilter,
+                    'score.total': { $lt: savedResult.score?.total ?? score },
+                });
+                const rank = beaten + 1;
+                const percentile =
+                    cohortTotal > 0
+                        ? parseFloat((((cohortTotal - rank) / cohortTotal) * 100).toFixed(1))
+                        : 0;
+
+                savedResult.score.rank = rank;
+                savedResult.score.percentile = percentile;
+                await savedResult.save();
+
+                await User.findByIdAndUpdate(studentId, {
+                    $set: {
+                        hasCompletedOnboardingDiagnostic: true,
+                        onboardingDiagnosticResultId: savedResult._id,
+                    },
+                });
+            } catch (diagErr) {
+                console.warn('[TITAN] Onboarding diagnostic rank update failed:', diagErr?.message);
+            }
+        }
+
         const okBody = {
             success:  true,
             message:  "Exam submitted successfully",
             resultId: savedResult._id,
             score:    score.toFixed(2),
+            rank:     savedResult.score?.rank ?? 0,
+            percentile: savedResult.score?.percentile ?? 0,
+            isOnboardingDiagnostic,
         };
         examTraceExit(res, 200, okBody);
         return res.status(200).json(okBody);
@@ -1317,7 +1596,7 @@ export const getResultById = async (req, res) => {
 
         // ── 2. Access control ──────────────────────────────────────────────────────
         const ownerId     = String(result.studentId?._id || result.studentId);
-        const requesterId = String(req.user._id);
+        const requesterId = resolveAuthUserId(req) || '';
         if (ownerId !== requesterId && !isStaffAdmin(req.user)) {
             console.log('[EXAM-TRACE] GET result: forbidden', { requestedId: id, ownerId, requesterId });
             return res.status(403).json({ success: false, message: "Not authorized" });
@@ -1360,10 +1639,10 @@ export const getResultById = async (req, res) => {
             (result.stats?.correct || 0) + (result.stats?.wrong || 0) + (result.stats?.skipped || 0) || 0;
         const examTitle = result.examTitle || result.bankId?.title || "Practice Exam";
         // Use saved meta.totalMarks if available; fallback to bank totalMarks; last resort per-Q calc
-        const marksPerQ = result.meta?.markingScheme?.positive || 4;
+        const marksPerQ = result.meta?.markingScheme?.positive ?? 4;
         const totalMarks = result.meta?.totalMarks
-            || result.bankId?.totalMarks
-            || (totalQuestions * marksPerQ);
+            ?? result.bankId?.totalMarks
+            ?? (totalQuestions * marksPerQ);
 
         // r2Url is the signed Cloudflare R2 URL for heavy results.
         // The server NEVER fetches or decompresses this object — the mobile app

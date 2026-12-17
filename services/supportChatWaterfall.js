@@ -18,9 +18,8 @@
  */
 
 import axios from "axios";
-import { tryKeys, ALL_KEYS_EXHAUSTED } from "./ApiKeyRotator.js";
+import { tryKeys, ALL_KEYS_EXHAUSTED, collectTextGeminiKeys } from "./ApiKeyRotator.js";
 import {
-    geminiKeys,
     groqKeys,
     sambaNovaKeys,
     openRouterKeys,
@@ -35,6 +34,7 @@ const GROQ_CHAT_URL  = "https://api.groq.com/openai/v1/chat/completions";
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const SAMBANOVA_URL  = "https://api.sambanova.ai/v1/chat/completions";
 const GEMINI_BASE    = "https://generativelanguage.googleapis.com/v1beta/models";
+const SUPPORT_CHAT_FETCH_TIMEOUT_MS = 15_000;
 
 // ── 8-tier tier list (built at call time so hot-reload picks up env changes) ──
 function buildSupportTiers() {
@@ -62,15 +62,30 @@ function isRateLimitError(err) {
 
 // ── Generic OpenAI-compatible chat fetch (Groq / SambaNova / OpenRouter) ──────
 async function chatFetch(url, apiKey, body, extraHeaders = {}) {
-    const res = await fetch(url, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-            ...extraHeaders,
-        },
-        body: JSON.stringify(body),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SUPPORT_CHAT_FETCH_TIMEOUT_MS);
+    let res;
+    try {
+        res = await fetch(url, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${apiKey}`,
+                ...extraHeaders,
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+        });
+    } catch (err) {
+        if (err?.name === "AbortError") {
+            const e = new Error(`Request timed out after ${SUPPORT_CHAT_FETCH_TIMEOUT_MS}ms`);
+            e.status = 408;
+            throw e;
+        }
+        throw err;
+    } finally {
+        clearTimeout(timer);
+    }
     const rawText = await res.text();
     if (res.status === 429) {
         const e = new Error(rawText || "Rate limited (429)");
@@ -194,7 +209,7 @@ function toGeminiContents(priorTurns, userLine) {
 
 // ── Key pool per provider ─────────────────────────────────────────────────────
 function keysForProvider(provider) {
-    if (provider === "gemini")     return geminiKeys;
+    if (provider === "gemini")     return collectTextGeminiKeys();
     if (provider === "groq")       return groqKeys;
     if (provider === "sambanova")  return sambaNovaKeys;
     if (provider === "openrouter") return openRouterKeys;
@@ -229,7 +244,7 @@ async function runTier(tier, systemText, priorTurns, userLine) {
  */
 export function isSupportChatConfigured() {
     return (
-        geminiKeys.length > 0 ||
+        collectTextGeminiKeys().length > 0 ||
         groqKeys.length   > 0 ||
         sambaNovaKeys.length  > 0 ||
         openRouterKeys.length > 0

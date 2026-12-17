@@ -237,29 +237,40 @@ function parsedRowsToQuestions(parsedRows, seen, startIdx) {
     return out;
 }
 
-async function generateQuestionsAiWaterfall({
+export async function generateQuestionsAiWaterfall({
     count,
     syllabusText,
     bankTitle,
     seen,
+    mode = 'ladder',
 }) {
-    const need = Math.min(18, count + 4);
+    const isDailyRankMode = mode === 'ca' || mode === 'gk';
+    // Groq free tier caps ~6000 TPM — batch CA/GK so prompts stay under limit.
+    const batchSize = isDailyRankMode ? 7 : Math.min(18, count + 4);
     let attempts = 0;
     const acc = [];
     const localSeen = new Set(seen);
+    const maxAttempts = isDailyRankMode ? 10 : 5;
 
-    while (acc.length < count && attempts < 5) {
+    while (acc.length < count && attempts < maxAttempts) {
         attempts += 1;
+        const remaining = count - acc.length;
+        const need = isDailyRankMode
+            ? Math.min(batchSize, remaining + 2)
+            : Math.min(18, count + 4);
         let text;
         try {
             text = await runKbcAiExaminerWaterfall({
                 syllabusText: syllabusText || 'General competitive exam mix',
                 count: need,
                 bankTitle: bankTitle || '',
+                mode,
             });
         } catch (e) {
             console.warn('[kbcQuizService] AI waterfall', e?.message);
-            break;
+            if (isDailyRankMode && acc.length >= 10) break;
+            if (!isDailyRankMode) break;
+            continue;
         }
         const parsed = parseKbcJsonArray(text);
         const chunk = parsedRowsToQuestions(parsed, localSeen, acc.length);
@@ -356,9 +367,30 @@ export async function getOrBuildDailyLadderQuestions({
     examYear = new Date().getFullYear(),
     customSyllabus = '',
     replayLastBundle = false,
+    mode = 'ladder',
 }) {
     const redis = getRedisClient('critical');
     const istYmd = getIstYmd();
+    const quizMode = String(mode || 'ladder').toLowerCase();
+    const isDailyRankMode = quizMode === 'ca' || quizMode === 'gk';
+    const rankCategory = quizMode === 'gk' ? 'gk' : String(category || 'gk').toLowerCase();
+
+    // ── Daily CA / GK — one shared AI bank per IST date (all users, no repeat) ──
+    if (isDailyRankMode) {
+        const { getOrBuildSharedDailyBank } = await import('./kbcDailySharedBankService.js');
+        const shared = await getOrBuildSharedDailyBank({
+            mode: quizMode,
+            category: rankCategory,
+        });
+        return {
+            questions: shared.questions || [],
+            source: shared.source || 'shared',
+            istYmd: shared.istYmd || istYmd,
+            bankTitle: shared.bankTitle || '',
+            mode: quizMode,
+        };
+    }
+
     const bundleKey = `kbc:daybundle:${userId}:${bankId}:${istYmd}`;
     const syllabus = String(customSyllabus || '').trim();
 
@@ -393,7 +425,13 @@ export async function getOrBuildDailyLadderQuestions({
             const parsed = JSON.parse(cached);
             if (Array.isArray(parsed?.questions) && parsed.questions.length >= 10) {
                 const stripped = parsed.questions.map(({ _fp, ...r }) => r);
-                return { questions: stripped, source: 'cache', istYmd, bankTitle: parsed.bankTitle || '' };
+                return {
+                    questions: stripped,
+                    source: 'cache',
+                    istYmd,
+                    bankTitle: parsed.bankTitle || '',
+                    mode: quizMode,
+                };
             }
         } catch (_) { /* rebuild */ }
     }

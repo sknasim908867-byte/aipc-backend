@@ -55,6 +55,7 @@ import {
     getGlobalActivity,
     getSecurityAlerts,
     getServerHealth,
+    getAdminApiSpeedBench,
     getAdminServerLogs,
     postAdminWalletAdjust,
     getAdminKbcBanks,
@@ -151,6 +152,8 @@ import { listKbcWinners, patchKbcWinner } from '../controllers/kbcWinnerAdminCon
 import {
     getDynamicSystemConfig,
     putDynamicSystemConfig,
+    getYoutubeExtractionConfigAdmin,
+    putYoutubeExtractionConfigAdmin,
 } from '../controllers/adminConfigController.js';
 
 const router = express.Router();
@@ -307,6 +310,8 @@ router.put('/app-content', requireAdminPermission('settings'), putAdminAppConten
 
 router.get('/system-config/dynamic', requireAdminPermission('settings'), getDynamicSystemConfig);
 router.put('/system-config/dynamic', requireAdminPermission('settings'), putDynamicSystemConfig);
+router.get('/config/youtube', requireAdminPermission('settings'), getYoutubeExtractionConfigAdmin);
+router.put('/config/youtube', requireAdminPermission('settings'), putYoutubeExtractionConfigAdmin);
 
 // ── Question issue reports (embedded bank questions) ──────────────────────────
 router.get('/reports', requireAdminPermission('moderation'), listAdminQuestionReports);
@@ -331,6 +336,7 @@ router.get('/alerts', requireAdminPermission('analytics'), getSecurityAlerts);
 
 // ── Server health (main process) + live-server /health proxy ─────────────────
 router.get('/server-health', requireAdminPermission('analytics'), getServerHealth);
+router.get('/api-speed-bench', requireAdminPermission('analytics'), getAdminApiSpeedBench);
 router.get('/live-server-health', requireAdminPermission('analytics'), proxyLiveServerHealth);
 
 // ── Mobile / client crash & error-boundary logs (AppErrorLog) ────────────────
@@ -456,12 +462,14 @@ router.post('/study-journey/purge', requireAdminPermission('settings'), adminPur
 import {
     adminPreviewJunkData,
     adminPurgeJunkData,
+    adminServerDeepCleanup,
     adminPreviewFeedDemoData,
     adminPurgeFeedDemoData,
 } from '../controllers/adminMaintenanceController.js';
 
 router.get('/maintenance/junk-preview', requireAdminPermission('settings'), adminPreviewJunkData);
 router.post('/maintenance/purge-junk', requireAdminPermission('settings'), adminPurgeJunkData);
+router.post('/maintenance/server-cleanup', requireAdminPermission('settings'), adminServerDeepCleanup);
 router.get('/maintenance/feed-demo-preview', requireAdminPermission('moderation'), adminPreviewFeedDemoData);
 router.post('/maintenance/purge-feed-demo', requireAdminPermission('moderation'), adminPurgeFeedDemoData);
 

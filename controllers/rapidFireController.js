@@ -197,7 +197,8 @@ export const getGameInfo = async (req, res) => {
 
     const game = await RapidFireGame.findOne({ gameCode: code })
       .select("-questions")
-      .populate("players.userId", "name displayName avatar")
+      .populate("hostId", "name displayName photoUrl userId")
+      .populate("players.userId", "name displayName photoUrl userId")
       .lean();
 
     if (!game) return res.status(404).json({ success: false, message: "Game not found or expired" });
@@ -206,6 +207,23 @@ export const getGameInfo = async (req, res) => {
       return res.status(410).json({ success: false, message: "Game has already ended" });
 
     const humanPlayers = game.players.filter((p) => !p.isBot).length;
+    const hostUser = game.hostId && typeof game.hostId === "object" ? game.hostId : null;
+
+    const mapPlayer = (p) => {
+      const u = p.userId && typeof p.userId === "object" ? p.userId : null;
+      return {
+        id: p._id,
+        displayName: p.displayName,
+        avatar: p.avatar,
+        photoUrl: u?.photoUrl || "",
+        isHost: p.isHost,
+        isBot: p.isBot,
+        isReady: p.isReady,
+        score: p.score || 0,
+        streak: p.streak || 0,
+        correctCount: (p.answers || []).filter((a) => a.isCorrect).length,
+      };
+    };
 
     return res.json({
       success: true,
@@ -218,14 +236,13 @@ export const getGameInfo = async (req, res) => {
         timePerQuestion: game.timePerQuestion,
         maxPlayers: game.maxPlayers,
         playerCount: humanPlayers,
-        players: game.players.map((p) => ({
-          id: p._id,
-          displayName: p.displayName,
-          avatar: p.avatar,
-          isHost: p.isHost,
-          isBot: p.isBot,
-          isReady: p.isReady,
-        })),
+        host: hostUser ? {
+          userId: hostUser._id,
+          displayName: hostUser.name || hostUser.displayName || "Host",
+          photoUrl: hostUser.photoUrl || "",
+        } : null,
+        players: game.players.map(mapPlayer),
+        shareUrl: `${process.env.FRONTEND_URL || "https://aipcportal.in"}/rapid-fire/join/${game.gameCode}`,
       },
     });
   } catch (err) {
@@ -325,18 +342,22 @@ export const getGlobalLeaderboard = async (req, res) => {
     const cached = await HybridCache.get(cacheKey).catch(() => null);
     if (cached) return res.json({ success: true, leaderboard: cached, cached: true });
 
-    const usersCol = User.collection?.name || "users";
-    // $ifNull only accepts [expr, replacement] (two values). Nested $ifNull for name fallbacks.
+    // Player names from finished games only — no User $lookup (avoids ObjectId/type mismatches).
     const pipeline = [
       { $match: { status: "finished" } },
       { $unwind: "$players" },
-      { $match: { "players.isBot": false, "players.userId": { $ne: null } } },
+      {
+        $match: {
+          "players.isBot": false,
+          "players.userId": { $exists: true, $nin: [null, ""] },
+        },
+      },
       {
         $group: {
           _id: "$players.userId",
           displayName: { $first: "$players.displayName" },
           avatar: { $first: "$players.avatar" },
-          totalScore: { $sum: "$players.score" },
+          totalScore: { $sum: { $ifNull: ["$players.score", 0] } },
           gamesPlayed: { $sum: 1 },
           wins: { $sum: { $cond: [{ $eq: ["$players.rank", 1] }, 1, 0] } },
         },
@@ -344,27 +365,11 @@ export const getGlobalLeaderboard = async (req, res) => {
       { $sort: { totalScore: -1 } },
       { $limit: 50 },
       {
-        $lookup: {
-          from: usersCol,
-          let: { uid: "$_id" },
-          pipeline: [
-            { $match: { $expr: { $eq: ["$_id", "$$uid"] } } },
-            { $project: { name: 1, displayName: 1, avatar: 1 } },
-          ],
-          as: "userInfo",
-        },
-      },
-      { $unwind: { path: "$userInfo", preserveNullAndEmpty: true } },
-      {
         $project: {
+          _id: 0,
           userId: "$_id",
-          displayName: {
-            $ifNull: [
-              { $ifNull: ["$userInfo.displayName", "$userInfo.name"] },
-              "$displayName",
-            ],
-          },
-          avatar: { $ifNull: ["$userInfo.avatar", "$avatar"] },
+          displayName: { $ifNull: ["$displayName", "Player"] },
+          avatar: { $ifNull: ["$avatar", "🎓"] },
           totalScore: 1,
           gamesPlayed: 1,
           wins: 1,
@@ -372,11 +377,7 @@ export const getGlobalLeaderboard = async (req, res) => {
       },
     ];
 
-    const cursor = RapidFireGame.aggregate(pipeline).allowDiskUse(true);
-    if (typeof cursor.option === "function") {
-      cursor.option({ maxTimeMS: 25_000 });
-    }
-    const leaderboard = await cursor;
+    const leaderboard = await RapidFireGame.aggregate(pipeline).exec();
 
     await HybridCache.set(cacheKey, leaderboard, 300).catch(() => {}); // 5 min cache
 

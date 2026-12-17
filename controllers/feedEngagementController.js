@@ -10,11 +10,13 @@ import {
     getDailyPoll,
     getFriendsPostedToday,
     getStudyBuddyMatch,
+    connectStudyBuddy,
     getWeeklyRankStats,
     votePoll,
     getPollCounts,
     getTrendingHashtags,
 } from "../services/feedEngagementService.js";
+import { getWeeklyTopperScheduleMeta } from "../utils/weeklyTopperSchedule.js";
 
 export const streakCheckIn = async (req, res) => {
     try {
@@ -56,7 +58,11 @@ export const xpAward = async (req, res) => {
 export const topperOfDay = async (_req, res) => {
     try {
         const data = await getTopperOfTheDay();
-        res.json({ success: true, data });
+        res.json({
+            success: true,
+            data,
+            schedule: getWeeklyTopperScheduleMeta(),
+        });
     } catch (err) {
         console.error("[feed/topper]", err?.message || err);
         res.status(500).json({ success: false, message: "Failed to load topper." });
@@ -121,11 +127,36 @@ export const buddyMatch = async (req, res) => {
     }
 };
 
+export const buddyConnect = async (req, res) => {
+    try {
+        const userId = req.user._id || req.user.id;
+        const { targetId } = req.params;
+        const result = await connectStudyBuddy(userId, targetId);
+        if (!result.ok) {
+            return res.status(result.status).json({ success: false, message: result.message });
+        }
+        res.json({
+            success: true,
+            message: result.message,
+            isFollowing: result.isFollowing,
+            alreadyFollowing: result.alreadyFollowing,
+            sharedExams: result.sharedExams,
+        });
+    } catch (err) {
+        console.error("[feed/buddy-connect]", err?.message || err);
+        res.status(500).json({ success: false, message: "Could not connect study buddy." });
+    }
+};
+
 export const weeklyRank = async (req, res) => {
     try {
         const userId = req.user._id || req.user.id;
         const data = await getWeeklyRankStats(userId);
-        res.json({ success: true, data });
+        res.json({
+            success: true,
+            data,
+            schedule: getWeeklyTopperScheduleMeta(),
+        });
     } catch (err) {
         console.error("[feed/weekly-rank]", err?.message || err);
         res.status(500).json({ success: false, message: "Failed to load rank." });

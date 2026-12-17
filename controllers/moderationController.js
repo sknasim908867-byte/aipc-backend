@@ -2,7 +2,8 @@ import mongoose from "mongoose";
 import User from "../models/userModel.js";
 import UserReport from "../models/UserReport.js";
 // WhatsApp Architecture: O(1) Redis Set block cache
-import { addToBlockSet, invalidateBlockCache } from "../services/blockCacheService.js";
+import { addToBlockSet, removeFromBlockSet, invalidateBlockCache } from "../services/blockCacheService.js";
+import { normalizeBlockTargetId, pullBlockedUser } from "../utils/blockHelpers.js";
 
 /**
  * POST /api/moderation/report  (also /api/v1/moderation/report)
@@ -69,32 +70,32 @@ export const blockUser = async (req, res) => {
             });
         }
 
-        if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+        const targetOid = normalizeBlockTargetId(targetUserId);
+        if (!targetOid) {
             return res.status(400).json({ success: false, message: "Invalid target user id." });
         }
 
-        if (currentUserId.toString() === String(targetUserId)) {
+        if (currentUserId.toString() === targetOid.toString()) {
             return res.status(400).json({ success: false, message: "Cannot block yourself." });
         }
 
-        const target = await User.findById(targetUserId).select("_id").lean();
+        const target = await User.findById(targetOid).select("_id").lean();
         if (!target) {
             return res.status(404).json({ success: false, message: "User not found." });
         }
 
         await Promise.all([
             User.findByIdAndUpdate(currentUserId, {
-                $addToSet: { blockedUsers: targetUserId },
-                $pull: { following: targetUserId, followers: targetUserId },
+                $addToSet: { blockedUsers: targetOid },
+                $pull: { following: targetOid, followers: targetOid },
             }),
-            User.findByIdAndUpdate(targetUserId, {
+            User.findByIdAndUpdate(targetOid, {
                 $pull: { following: currentUserId, followers: currentUserId },
             }),
         ]);
 
-        // Sync block into Redis Set for O(1) socket checks + invalidate JSON list cache
         await Promise.all([
-            addToBlockSet(currentUserId.toString(), targetUserId.toString()),
+            addToBlockSet(currentUserId.toString(), targetOid.toString()),
             invalidateBlockCache(currentUserId.toString()),
         ]);
 
@@ -102,5 +103,36 @@ export const blockUser = async (req, res) => {
     } catch (err) {
         console.error("[moderation] blockUser", err);
         return res.status(500).json({ success: false, message: "Could not block user." });
+    }
+};
+
+/**
+ * DELETE /api/moderation/block/:targetId
+ * Body optional: { targetUserId } — unblocks a previously blocked user.
+ */
+export const unblockUser = async (req, res) => {
+    try {
+        const currentUserId = req.user._id || req.user.id;
+        const rawTarget = req.params.targetId ?? req.body?.targetUserId ?? req.body?.userId;
+        const targetOid = normalizeBlockTargetId(rawTarget);
+
+        if (!targetOid) {
+            return res.status(400).json({ success: false, message: "Invalid target user id." });
+        }
+
+        const removed = await pullBlockedUser(currentUserId, targetOid);
+
+        await Promise.all([
+            removeFromBlockSet(currentUserId.toString(), targetOid.toString()),
+            invalidateBlockCache(currentUserId.toString()),
+        ]);
+
+        return res.json({
+            success: true,
+            message: removed ? "User unblocked." : "User was not blocked.",
+        });
+    } catch (err) {
+        console.error("[moderation] unblockUser", err);
+        return res.status(500).json({ success: false, message: "Could not unblock." });
     }
 };

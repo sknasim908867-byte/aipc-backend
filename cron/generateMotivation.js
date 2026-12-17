@@ -4,11 +4,14 @@
 import cron from "node-cron";
 import axios from "axios";
 import redis from "../config/redis.js";
-import { collectEnvKeys } from "../services/ApiKeyRotator.js";
+import { collectTextGeminiKeys, getGeminiImageOnlyKeys } from "../services/ApiKeyRotator.js";
 import { geminiDefaultModel } from "../config/aiConfig.js";
 
+const legacyGem = String(process.env.GEMINI_API_KEY || "").trim();
+const imageKeys = new Set(getGeminiImageOnlyKeys());
 const GEMINI_API_KEY =
-    collectEnvKeys("GEMINI_KEY")[0] || process.env.GEMINI_API_KEY || "";
+    collectTextGeminiKeys()[0]
+    || (legacyGem && !imageKeys.has(legacyGem) ? legacyGem : "");
 
 /** @type {import("node-cron").ScheduledTask | null} */
 let motivationTask = null;

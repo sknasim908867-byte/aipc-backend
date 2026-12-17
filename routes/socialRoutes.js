@@ -8,33 +8,32 @@
 
 import express from "express";
 import { protect } from "../middleware/authMiddleware.js";
+import { socialPostRateLimit } from "../middleware/rateLimiter.js";
 import messageRoutes from "./messageRoutes.js";
+import { searchGifs } from "../controllers/giphyController.js";
 import {
     followUser, unfollowUser,
     blockUser, unblockUser, getBlockedUsers,
     getFeed,
     getFriendSuggestions,
-    createPost, deletePost,
+    getNearbyUsers,
+    createPost, deletePost, updatePost,
     toggleLike,
     addComment, getComments,
     reportPost,
     getNotifications, markAllNotificationsRead, markNotificationRead,
-    deleteNotification, deleteAllNotifications,
+    deleteNotification, deleteAllNotifications, getUnreadCount,
     getPostById,
     saveFcmToken,
     getPublicProfile, getUserPosts,
     getFollowersList, getFollowingList, getLikedPosts,
     repostBankPost, getImportStatus,
-    getFriendSearch
+    getFriendSearch,
+    globalSocialSearch,
+    searchUsersQuick,
 } from "../controllers/socialController.js";
 
 const router = express.Router();
-
-// ---- PUBLIC: Notifications count placeholder (no auth required) ----
-// Prevents 404 log-flooding from frontend polling before/during login.
-router.get("/notifications/count", (req, res) => {
-    res.status(200).json({ success: true, count: 0, message: "Notifications placeholder" });
-});
 
 // All social routes require auth
 router.use(protect);
@@ -42,14 +41,19 @@ router.use(protect);
 // ---- MESSAGES (placeholder) ----
 router.use("/messages", messageRoutes);
 
+// ---- GIPHY (Study Connect GIF search) ----
+router.get("/gifs/search", searchGifs);
+
 // ---- FEED ----
 router.get("/feed", getFeed);
 router.get("/suggestions", getFriendSuggestions);
+router.get("/nearby", getNearbyUsers);
 
 // ---- POSTS ----
-router.post("/posts", createPost);
+router.post("/posts", socialPostRateLimit, createPost);
 router.get("/posts/:postId", getPostById);
 router.delete("/posts/:postId", deletePost);
+router.patch("/posts/:postId", updatePost);
 router.post("/posts/:postId/like", toggleLike);
 router.post("/posts/:postId/comments", addComment);
 router.get("/posts/:postId/comments", getComments);
@@ -67,6 +71,7 @@ router.delete("/block/:targetId", unblockUser);
 router.get("/blocked", getBlockedUsers);
 
 // ---- NOTIFICATIONS ----
+router.get("/notifications/count", getUnreadCount);
 router.get("/notifications", getNotifications);
 router.put("/notifications/read-all", markAllNotificationsRead);
 router.delete("/notifications/all", deleteAllNotifications);
@@ -85,5 +90,9 @@ router.get("/profile/:userId/liked", getLikedPosts);
 
 // ---- @MENTION FRIEND SEARCH ----
 router.get("/friends", getFriendSearch);
+
+// ---- GLOBAL SEARCH (people, posts, hashtags) ----
+router.get("/search", globalSocialSearch);
+router.get("/search/users", searchUsersQuick);
 
 export default router;

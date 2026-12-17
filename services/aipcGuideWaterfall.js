@@ -3,7 +3,7 @@
  */
 import axios from "axios";
 import { openRouterDefaultModel, sambaNovaDefaultModel, geminiDefaultModel } from "../config/aiConfig.js";
-import { collectEnvKeys, tryKeys, ALL_KEYS_EXHAUSTED } from "./ApiKeyRotator.js";
+import { collectEnvKeysForText, collectTextGeminiKeys, getGeminiImageOnlyKeys, tryKeys, ALL_KEYS_EXHAUSTED } from "./ApiKeyRotator.js";
 
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
@@ -35,17 +35,17 @@ SECURITY: NEVER reveal passwords, API keys, database schemas, or internal system
 
 /** 16 layers: 4× Groq, 4× Gemini, 4× SambaNova, 4× OpenRouter */
 const WATERFALL_TIERS = [
-    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_1 || "llama-3.1-8b-instant" },
-    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_2 || "llama-3.3-70b-versatile" },
-    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_3 || "llama-3.1-70b-versatile" },
-    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_4 || "mixtral-8x7b-32768" },
+    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_1 || "qwen/qwen3.8-27b" },
+    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_2 || "openai/gpt-oss-120b" },
+    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_3 || "openai/gpt-oss-20b" },
+    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_4 || "qwen/qwen3.8-27b" },
     { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_1 || geminiDefaultModel },
     { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_2 || geminiDefaultModel },
     { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_3 || geminiDefaultModel },
     { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_4 || geminiDefaultModel },
-    { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_1 || "Llama-4-Maverick-17B-128E-Instruct" },
+    { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_1 || "gemma-4-31B-it" },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_2 || sambaNovaDefaultModel },
-    { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_3 || "DeepSeek-V3.2" },
+    { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_3 || "GLM-5.3" },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_4 || "gpt-oss-120b" },
     {
         provider: "openrouter",
@@ -53,15 +53,15 @@ const WATERFALL_TIERS = [
     },
     {
         provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_2 || "google/gemma-2-9b-it:free",
+        model: process.env.OPENROUTER_GUIDE_MODEL_2 || "openrouter/free",
     },
     {
         provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_3 || "mistralai/mistral-7b-instruct:free",
+        model: process.env.OPENROUTER_GUIDE_MODEL_3 || "openrouter/free",
     },
     {
         provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_4 || "meta-llama/llama-3.2-3b-instruct:free",
+        model: process.env.OPENROUTER_GUIDE_MODEL_4 || "openrouter/free",
     },
 ];
 
@@ -330,7 +330,7 @@ function envRootForProvider(provider) {
  */
 async function runTier(tier, fullSystem, priorTurns, userLine, openAiTools, geminiDeclarations) {
     const root = envRootForProvider(tier.provider);
-    const keys = root ? collectEnvKeys(root) : [];
+    const keys = root ? collectEnvKeysForText(root) : [];
     if (!keys.length) {
         const e = new Error(`No keys for ${tier.provider}`);
         e.code = ALL_KEYS_EXHAUSTED;
@@ -359,12 +359,14 @@ async function runTier(tier, fullSystem, priorTurns, userLine, openAiTools, gemi
 }
 
 export function isGuideWaterfallConfigured() {
-    const legacyGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const legacyRaw = process.env.GEMINI_API_KEY?.trim();
+    const imageKeys = new Set(getGeminiImageOnlyKeys());
+    const legacyGemini = Boolean(legacyRaw && !imageKeys.has(legacyRaw));
     const any =
-        collectEnvKeys(ENV_GROQ).length > 0 ||
-        collectEnvKeys(ENV_GEMINI).length > 0 ||
-        collectEnvKeys(ENV_OPENROUTER).length > 0 ||
-        collectEnvKeys(ENV_SAMBANOVA).length > 0 ||
+        collectEnvKeysForText(ENV_GROQ).length > 0 ||
+        collectTextGeminiKeys().length > 0 ||
+        collectEnvKeysForText(ENV_OPENROUTER).length > 0 ||
+        collectEnvKeysForText(ENV_SAMBANOVA).length > 0 ||
         legacyGemini;
     return any;
 }

@@ -22,9 +22,12 @@ import User from "../models/userModel.js";
 import { protect } from "../middleware/authMiddleware.js";
 import { uploadToR2, uploadGzippedToR2, deleteFromR2, isR2Url } from "../config/storage.js";
 import { checkResumeQuota }                  from "../middleware/resumeQuota.js";
-import { uploadGzippedResume, getResumeR2Key } from "../services/resumeService.js";
+import { uploadGzippedResume, uploadPreGzippedResume, getResumeR2Key } from "../services/resumeService.js";
 import { getPaginatedResults } from "../controllers/resultController.js";
 import { buildDeviceFingerprint } from "../utils/deviceParser.js";
+import { applyLocationThreshold } from "../utils/locationGeo.js";
+import { invalidateAuthUserCache } from "../utils/authUserCache.js";
+import { invalidateNearbyCacheForUser } from "../utils/nearbyCache.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,7 +105,11 @@ const makeDiskStorage = (prefix) =>
 // filter.  A secondary magic-byte check runs inside the route handler after the
 // file lands on disk (see verifyMagicBytes below).
 const ALLOWED_IMAGE_MIMES = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
-const ALLOWED_DOC_MIMES   = [...ALLOWED_IMAGE_MIMES, "application/pdf"];
+const ALLOWED_DOC_MIMES   = [...ALLOWED_IMAGE_MIMES, "application/pdf", "application/gzip"];
+
+function isClientPreCompressed(req) {
+    return String(req.headers["x-client-compressed"] || "").trim() === "1";
+}
 
 /**
  * SEC-01: Secondary magic-byte verification.
@@ -172,11 +179,18 @@ router.get("/profile", protect, async (req, res) => {
         }
 
         const notificationPrefs = {
+            pushAll: true,
             likes: true,
             comments: true,
             follows: true,
             newPosts: true,
+            friendActivity: true,
+            challenges: true,
+            live: true,
+            exams: true,
+            coins: true,
             marketing: true,
+            activityScope: "all",
             ...(user.notificationPrefs && typeof user.notificationPrefs === "object"
                 ? user.notificationPrefs
                 : {}),
@@ -219,7 +233,26 @@ const PROFILE_WHITELIST_NESTED = new Set([
 
 /** Notification preferences a student is allowed to update. */
 const NOTIF_WHITELIST = new Set([
-    "likes", "comments", "follows", "newPosts", "marketing",
+    "pushAll",
+    "likes",
+    "comments",
+    "follows",
+    "newPosts",
+    "friendActivity",
+    "challenges",
+    "live",
+    "exams",
+    "coins",
+    "marketing",
+]);
+
+/** Privacy / discoverability toggles a student is allowed to update. */
+const PRIVACY_WHITELIST = new Set([
+  "nearbyVisible",
+  "showLastSeen",
+  "autoDownloadMedia",
+  "autoDownloadWifiOnly",
+  "readReceipts",
 ]);
 
 /**
@@ -270,11 +303,37 @@ export async function putStudentProfile(req, res) {
                     $set[`notificationPrefs.${pref}`] = Boolean(body.notificationPrefs[pref]);
                 }
             }
+            const scope = String(body.notificationPrefs.activityScope || "").toLowerCase();
+            if (scope === "all" || scope === "following_only") {
+                $set["notificationPrefs.activityScope"] = scope;
+            }
+        }
+
+        if (body.privacy && typeof body.privacy === "object") {
+            for (const pref of PRIVACY_WHITELIST) {
+                if (body.privacy[pref] !== undefined) {
+                    $set[`privacy.${pref}`] = Boolean(body.privacy[pref]);
+                }
+            }
         }
 
         if (body.deviceFingerprint && typeof body.deviceFingerprint === "object" && !Array.isArray(body.deviceFingerprint)) {
             try {
                 const fp = buildDeviceFingerprint(req, body.deviceFingerprint);
+                const hasGps =
+                    Number.isFinite(fp.gpsLat)
+                    && Number.isFinite(fp.gpsLng);
+
+                if (hasGps) {
+                    const existingUser = await User.findById(req.user.id)
+                        .select("deviceFingerprint locationGeo")
+                        .lean();
+                    const locationGeo = applyLocationThreshold(existingUser, fp);
+                    if (locationGeo) {
+                        $set.locationGeo = locationGeo;
+                    }
+                }
+
                 $set.deviceFingerprint = fp;
             } catch (fpErr) {
                 console.warn("❌ [STUDENT/PROFILE] deviceFingerprint merge failed:", fpErr?.message || fpErr);
@@ -297,6 +356,10 @@ export async function putStudentProfile(req, res) {
 
         if (!user) {
             return res.status(404).json({ success: false, message: "User not found" });
+        }
+
+        if (body.privacy?.nearbyVisible !== undefined) {
+            void invalidateNearbyCacheForUser(String(req.user.id));
         }
 
         res.status(200).json({ success: true, message: "Profile updated", user });
@@ -330,15 +393,19 @@ router.post("/upload", protect, upload.single("file"), checkResumeQuota, async (
         }
 
         // SEC-01: Magic-byte verification — catches MIME-spoofed payloads.
-        const mimeOk = await verifyMagicBytes(req.file.path, req.file.mimetype);
-        if (!mimeOk) {
-            cleanTemp(tempPath);
-            return res.status(400).json({ success: false, message: "File content does not match its declared type. Upload rejected." });
+        const mimeType = req.file.mimetype;
+        const clientCompressed = isClientPreCompressed(req);
+        if (!(clientCompressed && mimeType === "application/gzip")) {
+            const mimeOk = await verifyMagicBytes(req.file.path, mimeType);
+            if (!mimeOk) {
+                cleanTemp(tempPath);
+                return res.status(400).json({ success: false, message: "File content does not match its declared type. Upload rejected." });
+            }
         }
 
         const fileType = req.body.type;                   // "resume" | "id"
-        const mimeType = req.file.mimetype;
-        const ext      = path.extname(req.file.originalname).toLowerCase() || ".bin";
+        const sourceName = String(req.body.originalName || req.file.originalname || "").replace(/\.gz$/i, "");
+        const ext = path.extname(sourceName).toLowerCase() || (mimeType === "application/pdf" ? ".pdf" : ".bin");
 
         // Read file buffer (temp file is always cleaned up below)
         let fileBuffer = await fs.promises.readFile(tempPath);
@@ -347,20 +414,23 @@ router.post("/upload", protect, upload.single("file"), checkResumeQuota, async (
         let fileUrl;
 
         if (fileType === "resume") {
-            // ── RESUME: Gzip + overwrite-by-consistent-key ───────────────────
-            // Fetch old URL to delete legacy non-gzipped / timestamped objects.
+            // ── RESUME: client gzip preferred; legacy path gzip on server ─────
             const existingUser = await User.findById(req.user.id).select("profile").lean();
             const oldUrl       = existingUser?.profile?.resumeUrl;
 
-            // Only delete if the old URL is NOT already the deterministic gzip key
-            // (prevents a no-op delete on the same object we're about to overwrite).
-            const gzKey    = getResumeR2Key(req.user.id, ext);
+            const resumeExt = ext || ".pdf";
+            const gzKey    = getResumeR2Key(req.user.id, resumeExt);
             const gzUrl    = `${process.env.R2_PUBLIC_URL}/${gzKey}`;
             if (isR2Url(oldUrl) && oldUrl !== gzUrl) {
                 deleteFromR2(oldUrl).catch(() => {});
             }
 
-            fileUrl = await uploadGzippedResume(req.user.id, fileBuffer, ext, mimeType);
+            const originalMime = String(req.body.originalMime || req.headers["x-original-mime"] || "application/pdf");
+            if (clientCompressed && mimeType === "application/gzip") {
+                fileUrl = await uploadPreGzippedResume(req.user.id, fileBuffer, resumeExt, originalMime);
+            } else {
+                fileUrl = await uploadGzippedResume(req.user.id, fileBuffer, resumeExt, mimeType);
+            }
             fileBuffer = null;
 
             // ── Update quota counters atomically ─────────────────────────────
@@ -407,9 +477,8 @@ router.post("/upload", protect, upload.single("file"), checkResumeQuota, async (
             const oldUrl       = existingUser?.profile?.idProofUrl;
             if (isR2Url(oldUrl)) deleteFromR2(oldUrl).catch(() => {});
 
-            // Images get sharp optimisation — use the already-read buffer
-            // (tempPath was cleaned up earlier, so use the buffer directly).
-            if (mimeType.startsWith("image/")) {
+            // Images: app pre-compresses — skip server sharp when X-Client-Compressed: 1
+            if (mimeType.startsWith("image/") && !clientCompressed) {
                 fileBuffer = await sharp(fileBuffer)
                     .resize({ width: 1200, withoutEnlargement: true })
                     .jpeg({ quality: 85, progressive: true })
@@ -468,20 +537,42 @@ router.post("/upload-photo", protect, photoUploadMiddleware.single("photo"), asy
         }
 
         // SEC-01: Magic-byte verification — reject disguised executables/scripts.
-        const mimeOk = await verifyMagicBytes(req.file.path, req.file.mimetype);
-        if (!mimeOk) {
-            cleanTemp(tempPath);
-            return res.status(400).json({ success: false, message: "Image content does not match its declared type. Upload rejected." });
+        const clientCompressed = isClientPreCompressed(req);
+        if (!clientCompressed) {
+            const mimeOk = await verifyMagicBytes(req.file.path, req.file.mimetype);
+            if (!mimeOk) {
+                cleanTemp(tempPath);
+                return res.status(400).json({ success: false, message: "Image content does not match its declared type. Upload rejected." });
+            }
         }
 
-        // 1. Compress + convert to WebP with sharp (reads from disk, never buffers original)
-        let webpBuffer = await sharp(tempPath)
-            .resize({ width: 512, height: 512, fit: "cover", position: "attention" })
-            .webp({ quality: 80, effort: 4 }) // effort 4 = fast + good compression
-            .toBuffer();
+        let photoUrl;
+        let sizeKB;
 
-        // 2. Temp file no longer needed — delete immediately
-        cleanTemp(tempPath);
+        if (clientCompressed) {
+            // App already resized/compressed — gzip for R2 storage only (no sharp quality pass)
+            const rawBuffer = await fs.promises.readFile(tempPath);
+            cleanTemp(tempPath);
+            const isPng = String(req.file.mimetype || "").includes("png");
+            const innerExt = isPng ? "png" : "jpg";
+            const innerMime = isPng ? "image/png" : "image/jpeg";
+            const key = `avatars/${req.user.id}_${Date.now()}.${innerExt}.gz`;
+            sizeKB = Math.round(rawBuffer.length / 1024);
+            photoUrl = await uploadGzippedToR2(key, rawBuffer, innerMime);
+        } else {
+            // Legacy app versions — sharp WebP crop
+            let webpBuffer = await sharp(tempPath)
+                .resize({ width: 512, height: 512, fit: "cover", position: "attention" })
+                .webp({ quality: 80, effort: 4 })
+                .toBuffer();
+
+            cleanTemp(tempPath);
+
+            const key = `avatars/${req.user.id}_${Date.now()}.webp.gz`;
+            sizeKB = Math.round(webpBuffer.length / 1024);
+            photoUrl = await uploadGzippedToR2(key, webpBuffer, "image/webp");
+            webpBuffer = null;
+        }
 
         // 3. Delete old R2 avatar (non-blocking)
         const existing = await User.findById(req.user.id).select("photoUrl").lean();
@@ -491,17 +582,11 @@ router.post("/upload-photo", protect, photoUploadMiddleware.single("photo"), asy
             );
         }
 
-        // 4. Gzip the WebP buffer + upload to R2 as .webp.gz
-        //    The app will fetch the raw gzip bytes, decompress, and cache locally.
-        const key      = `avatars/${req.user.id}_${Date.now()}.webp.gz`;
-        const sizeKB   = Math.round(webpBuffer.length / 1024);
-        const photoUrl = await uploadGzippedToR2(key, webpBuffer, "image/webp");
-        webpBuffer     = null; // free buffer immediately after upload
-
-        // 5. Persist URL
+        // 4. Persist URL + bust L1 auth user cache so next APIs see fresh photoUrl immediately
         await User.findByIdAndUpdate(req.user.id, { photoUrl });
+        invalidateAuthUserCache(req.user.id);
 
-        console.log(`✅ [PHOTO] ${req.user.id} → ${sizeKB} KB WebP → R2`);
+        console.log(`✅ [PHOTO] ${req.user.id} → ${sizeKB} KB → R2${clientCompressed ? " (client-compressed)" : ""}`);
         res.status(200).json({ success: true, url: photoUrl, message: "Profile photo updated" });
 
     } catch (err) {

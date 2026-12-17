@@ -19,6 +19,15 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
+async function safeIndex(collection, spec, options, label) {
+    try {
+        await collection.createIndex(spec, options);
+        console.log(`✅ ${label}`);
+    } catch (err) {
+        console.warn(`⚠️ ${label}: ${err.message}`);
+    }
+}
+
 const createIndexes = async () => {
     try {
         await mongoose.connect(process.env.MONGO_URI, {
@@ -33,80 +42,128 @@ const createIndexes = async () => {
         const QB = db.collection("questionbanks");
 
         // 1. getAllBanks: user-scoped list (most frequent query)
-        await QB.createIndex(
+        await safeIndex(
+            QB,
             { createdBy: 1, isActive: 1, createdAt: -1 },
-            { name: "idx_owner_active_date", background: true }
+            { name: "idx_owner_active_date", background: true },
+            "QuestionBank: idx_owner_active_date",
         );
-        console.log("✅ QuestionBank: idx_owner_active_date");
 
-        // 2. Feed endpoint: published banks sorted by date
-        await QB.createIndex(
+        await safeIndex(
+            QB,
             { isPublished: 1, createdAt: -1 },
-            { name: "idx_published_date", background: true }
+            { name: "idx_published_date", background: true },
+            "QuestionBank: idx_published_date",
         );
-        console.log("✅ QuestionBank: idx_published_date");
 
-        // 3. getBankById: slug lookup (used for SEO-friendly URLs)
-        await QB.createIndex(
+        await safeIndex(
+            QB,
             { slug: 1 },
-            { name: "idx_slug", unique: true, background: true }
+            { name: "idx_slug", unique: true, background: true },
+            "QuestionBank: idx_slug",
         );
-        console.log("✅ QuestionBank: idx_slug");
 
-        // 4. Text search on title + subject
-        await QB.createIndex(
+        await safeIndex(
+            QB,
             { title: "text", subject: "text", tags: "text" },
-            { name: "idx_text_search", background: true }
+            { name: "idx_text_search", background: true },
+            "QuestionBank: idx_text_search",
         );
-        console.log("✅ QuestionBank: idx_text_search");
 
-        // 5. Admin: filter by subject + active
-        await QB.createIndex(
+        await safeIndex(
+            QB,
             { subject: 1, isActive: 1 },
-            { name: "idx_subject_active", background: true }
+            { name: "idx_subject_active", background: true },
+            "QuestionBank: idx_subject_active",
         );
-        console.log("✅ QuestionBank: idx_subject_active");
 
         // ── Result Indexes ────────────────────────────────────────────────────────
         const Results = db.collection("results");
 
         // 6. Student result lookup (most frequent)
-        await Results.createIndex(
+        await safeIndex(
+            Results,
             { studentId: 1, createdAt: -1 },
-            { name: "idx_student_results", background: true }
+            { name: "idx_student_results", background: true },
+            "Result: idx_student_results",
         );
-        console.log("✅ Result: idx_student_results");
 
-        // 7. Bank result analytics
-        await Results.createIndex(
+        await safeIndex(
+            Results,
             { bankId: 1, createdAt: -1 },
-            { name: "idx_bank_results", background: true }
+            { name: "idx_bank_results", background: true },
+            "Result: idx_bank_results",
         );
-        console.log("✅ Result: idx_bank_results");
 
-        // 8. Student + bank: for "already attempted" checks
-        await Results.createIndex(
+        await safeIndex(
+            Results,
             { studentId: 1, bankId: 1 },
-            { name: "idx_student_bank" }
+            { name: "idx_student_bank" },
+            "Result: idx_student_bank",
         );
-        console.log("✅ Result: idx_student_bank");
 
         // ── User Indexes ──────────────────────────────────────────────────────────
         const Users = db.collection("users");
 
         // 9. Email lookup (login)
-        await Users.createIndex(
+        await safeIndex(
+            Users,
             { email: 1 },
-            { name: "idx_email", unique: true, background: true }
+            { name: "idx_email", unique: true, background: true },
+            "User: idx_email",
         );
-        console.log("✅ User: idx_email");
 
-        // 10. Phone lookup (OTP login)
-        await Users.createIndex(
+        await safeIndex(
+            Users,
             { phone: 1 },
-            { name: "idx_phone", sparse: true, background: true }
+            { name: "idx_phone", sparse: true, background: true },
+            "User: idx_phone",
         );
-        console.log("✅ User: idx_phone");
+
+        await safeIndex(
+            Users,
+            {
+                "privacy.nearbyVisible": 1,
+                lastActive: -1,
+                "deviceFingerprint.gpsLat": 1,
+                "deviceFingerprint.gpsLng": 1,
+            },
+            { name: "idx_nearby_map", background: true },
+            "User: idx_nearby_map",
+        );
+
+        await safeIndex(
+            Users,
+            { locationGeo: "2dsphere" },
+            { name: "idx_location_geo_2dsphere", sparse: true, background: true },
+            "User: idx_location_geo_2dsphere",
+        );
+
+        // ── PYQ + Semantic Index (real-exam RAG + dedup at scale) ───────────────
+        const PyqItems = db.collection("pyqitems");
+        await safeIndex(
+            PyqItems,
+            { examKey: 1, year: -1 },
+            { name: "idx_pyq_exam_year", background: true },
+            "PyqItem: idx_pyq_exam_year",
+        );
+        console.log("ℹ️  PyqItem Atlas Vector Search: create index on `embedding` (768-dim) filtered by examKey");
+        console.log("   Set VECTOR_SEARCH_ENABLED=true and ATLAS_PYQ_VECTOR_INDEX=pyq_vector_index");
+
+        const SemanticIndexes = db.collection("semanticindexes");
+        await safeIndex(
+            SemanticIndexes,
+            { examKey: 1, refType: 1 },
+            { name: "idx_semantic_exam_type", background: true },
+            "SemanticIndex: idx_semantic_exam_type",
+        );
+        await safeIndex(
+            SemanticIndexes,
+            { userId: 1, refType: 1, textHash: 1 },
+            { name: "idx_semantic_user_hash", background: true },
+            "SemanticIndex: idx_semantic_user_hash",
+        );
+        console.log("ℹ️  SemanticIndex Atlas Vector Search: index `embedding` for hybrid bank search at scale");
 
         console.log("\n🎉 All indexes created! Database optimized for 50,000+ users.");
         process.exit(0);

@@ -26,6 +26,14 @@ const adSettingsSchema = new mongoose.Schema(
          */
         engagementManualOverride: { type: Boolean, default: true },
         nativeEnabled: { type: Boolean, default: true },
+        /** Feed tab: full-screen interstitial on scroll (when native in-feed has no fill). */
+        feedInterstitialEnabled: { type: Boolean, default: true },
+        /** First feed interstitial after N unique organic posts viewed. */
+        feedInterstitialStartAfterPosts: { type: Number, default: 3, min: 1, max: 50 },
+        /** Repeat feed interstitial every N newly viewed organic posts. */
+        feedInterstitialEveryNPosts: { type: Number, default: 4, min: 1, max: 50 },
+        /** Minimum seconds between feed scroll interstitial requests (client guard). */
+        feedInterstitialMinGapSeconds: { type: Number, default: 45, min: 10, max: 600 },
         /** Silver rewarded-video cap (public API clamped to 10 in adController). */
         rewardLimitPerDay: { type: Number, default: 10, min: 0, max: 500 },
         globalAdsActive: { type: Boolean, default: true },

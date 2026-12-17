@@ -33,7 +33,7 @@ import v8 from "v8";
 // ======================================================
 
 import User from "../models/userModel.js";
-import { detachUserFromSocialGraph } from "../utils/socialGraphCleanup.js";
+import { cleanupDeletedUserParticipation } from "../utils/softDeleteUserCleanup.js";
 import UserActivity from "../models/UserActivity.js";
 import AuditLog from "../models/AuditLog.js";
 import { limiter, getClientIp } from "../utils/security.js";
@@ -41,12 +41,26 @@ import { SecurityController, isStaffAdmin } from "../middleware/authMiddleware.j
 import sendEmail from "../utils/sendEmail.js";
 import admin from "../config/firebase.js"; 
 import { queueUserSync } from "../services/hybridDb.js";
-import redisClient, { getRedisClient, isRedisReady, isCloudRedisReady, REDIS_CONFIG } from "../config/redis.js";
+import redisClient, { getRedisClient, isRedisReady, isCloudRedisReady, REDIS_CONFIG, TitanCache } from "../config/redis.js";
+import { invalidateAuthUserCache } from "../utils/authUserCache.js";
 import { uploadAuditToR2 } from "../utils/storageService.js";
 import { logActivity, cacheUserMeta, ACT, getCachedWallet } from "../services/activityTracker.js";
 import { buildDeviceFingerprint } from "../utils/deviceParser.js";
+import { applyLocationThreshold } from "../utils/locationGeo.js";
 import { serror } from "../utils/structuredLog.js";
 import { applyNewUserFollowsOfficialAccount } from "../services/officialAutoFollow.js";
+import { healLegacyOnboardingDiagnostic, clientOnboardingDiagnosticComplete } from "../services/onboardingLegacyHeal.js";
+import { applyReferralCode, ensureUserReferralCode } from "../services/referralRewardService.js";
+import { grantWelcomeSignupGold, getSignupDeviceId } from "../services/welcomeGoldSignupService.js";
+
+async function tryGrantWelcomeSignupGold(req, userId) {
+    try {
+        return await grantWelcomeSignupGold(userId, { deviceId: getSignupDeviceId(req) });
+    } catch (e) {
+        console.warn('[WELCOME-GOLD] grant failed:', e?.message || e);
+        return { granted: false, reason: 'error' };
+    }
+}
 
 /** Map fingerprint deviceType string → UserActivity.device.type enum */
 function mapTelemetryDeviceCategory(deviceType) {
@@ -100,14 +114,30 @@ async function persistAuthSessionTelemetry(req, userId, opts) {
     }
 
     try {
+        const updateFields = {
+            lastLogin: new Date(),
+            lastActive: new Date(),
+            deviceFingerprint: syncDevice,
+        };
+
+        const hasGps =
+            Number.isFinite(syncDevice.gpsLat)
+            && Number.isFinite(syncDevice.gpsLng);
+
+        if (hasGps) {
+            const existingUser = await User.findById(userId)
+                .select("deviceFingerprint locationGeo")
+                .lean();
+            const locationGeo = applyLocationThreshold(existingUser, syncDevice);
+            if (locationGeo) {
+                updateFields.locationGeo = locationGeo;
+            }
+        }
+
         await User.updateOne(
             { _id: userId },
             {
-                $set: {
-                    lastLogin: new Date(),
-                    lastActive: new Date(),
-                    deviceFingerprint: syncDevice,
-                },
+                $set: updateFields,
                 $inc: { loginCount: 1 },
                 $push: {
                     loginHistory: {
@@ -242,6 +272,56 @@ function normalizeFirebaseIdTokenFromBody(body) {
     return { ok: true, token };
 }
 
+const FACEBOOK_SYNTHETIC_EMAIL_DOMAIN = "oauth.aipcportal.in";
+
+/**
+ * Firebase Facebook tokens often omit email even when the user granted it.
+ * Fall back to Graph API (client-supplied access token), then a stable synthetic email.
+ */
+async function resolveFacebookLoginIdentity(decodedToken, body) {
+    const uid = decodedToken.uid;
+    const fbUserId = decodedToken.firebase?.identities?.["facebook.com"]?.[0] ?? null;
+
+    let email =
+        typeof decodedToken.email === "string"
+            ? decodedToken.email.toLowerCase().trim()
+            : "";
+    let name = decodedToken.name || "Facebook User";
+    let picture = decodedToken.picture || CONFIG.DEFAULT_AVATAR;
+
+    const accessToken = body?.facebookAccessToken ?? body?.accessToken;
+    if (accessToken && typeof accessToken === "string") {
+        try {
+            const { data } = await axios.get("https://graph.facebook.com/me", {
+                params: {
+                    fields: "id,email,name,picture.type(large)",
+                    access_token: accessToken.trim(),
+                },
+                timeout: 10_000,
+            });
+            if (data?.id && fbUserId && String(data.id) !== String(fbUserId)) {
+                return { ok: false, status: 401, message: "Facebook token does not match signed-in user." };
+            }
+            if (data?.name) name = String(data.name).trim() || name;
+            if (data?.picture?.data?.url) picture = data.picture.data.url;
+            if (!email && data?.email) {
+                email = String(data.email).toLowerCase().trim();
+            }
+        } catch (graphErr) {
+            console.warn(
+                "[TITAN-FACEBOOK] Graph API profile fetch failed:",
+                graphErr?.response?.data?.error?.message || graphErr?.message
+            );
+        }
+    }
+
+    if (!email) {
+        email = `fb_${uid}@${FACEBOOK_SYNTHETIC_EMAIL_DOMAIN}`;
+    }
+
+    return { ok: true, uid, email, name, picture, isSyntheticEmail: email.endsWith(`@${FACEBOOK_SYNTHETIC_EMAIL_DOMAIN}`) };
+}
+
 /** Verbose step logs for POST /auth/register (+ route guard rejects when used with authRoutes). */
 const isAuthSignupDebug = () => process.env.AUTH_DEBUG_SIGNUP === 'true';
 
@@ -311,16 +391,32 @@ const checkMemoryHealth = () => {
  * Generates both Access and Refresh tokens with versioning logic.
  */
 const generateTokens = (user) => {
-    const payload = { 
-        id: user._id, 
-        role: user.role, 
-        v: 1 // Token version for global invalidation
+    const tokenVersion = Number(user?.tokenVersion) || 0;
+    const payload = {
+        id: user._id,
+        role: user.role,
+        v: tokenVersion,
     };
 
     const accessToken = jwt.sign(payload, CONFIG.JWT_SECRET, { expiresIn: CONFIG.JWT_EXPIRY });
-    const refreshToken = jwt.sign({ id: user._id, v: 1 }, CONFIG.REFRESH_SECRET, { expiresIn: CONFIG.REFRESH_EXPIRY });
+    const refreshToken = jwt.sign({ id: user._id, v: tokenVersion }, CONFIG.REFRESH_SECRET, { expiresIn: CONFIG.REFRESH_EXPIRY });
 
     return { accessToken, refreshToken };
+};
+
+const REFRESH_COOKIE_OPTS = {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'strict',
+    maxAge: 365 * 24 * 60 * 60 * 1000,
+};
+
+/** Redis session index + L1 user cache warm — fire-and-forget after login/refresh. */
+const cacheAuthSession = (user, accessToken) => {
+    const uid = String(user._id || user.id || '');
+    if (!uid || !accessToken) return;
+    TitanCache.setSession(uid, accessToken, { role: user.role, v: 1 }).catch(() => {});
+    invalidateAuthUserCache(uid);
 };
 
 /**
@@ -446,7 +542,9 @@ export const login = async (req, res) => {
         }
 
         // 3. Fetch User with Sensitive Fields
-        const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+password +isBanned +authSource +loginAttempts +lockoutTime').lean();
+        const user = await User.findOne({ email: email.toLowerCase().trim() })
+            .select('+password +isBanned +authSource +loginAttempts +lockoutTime +tokenVersion')
+            .lean();
 
         // 3. User Not Found Handling
         if (!user) {
@@ -515,26 +613,25 @@ export const login = async (req, res) => {
         // 7. Token Generation
         const { accessToken, refreshToken } = generateTokens(user);
 
-        // 8. Device fingerprint + login history + activity (req.body.deviceInfo from clients at auth time)
-        await persistAuthSessionTelemetry(req, user._id, {
+        // 8. Telemetry — non-blocking (keeps login response fast on 1GB VPS)
+        void persistAuthSessionTelemetry(req, user._id, {
             loginVia: "email_password",
             sessionLabel: "EMAIL_LOGIN",
             mongoAction: "PASSWORD_LOGIN",
             mongoDescription: "Email & password sign-in",
             firebaseProvider: null,
-        });
+        }).catch((e) => console.warn("[TITAN-AUTH] telemetry:", e?.message));
 
         // 9. Audit Log + Redis user meta
         logAudit(req, 'LOGIN', 'SUCCESS', user._id);
         cacheUserMeta(user._id.toString(), user).catch(() => {});
 
         // 10. Set Cookie
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict',
-            maxAge: 365 * 24 * 60 * 60 * 1000 // 1 year
-        });
+        res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(user, accessToken);
+
+        void clientOnboardingDiagnosticComplete(user._id, user).catch(() => {});
+        const diagnosticComplete = user.hasCompletedOnboardingDiagnostic === true;
 
         // 11. Final Response — explicit field mapping prevents stale spreads from toPublicProfile()
         const userPayload = {
@@ -544,8 +641,10 @@ export const login = async (req, res) => {
             email: user.email,
             role: user.role,
             isProfileComplete: Boolean(user.isProfileComplete), // CRITICAL: Boolean cast prevents type mismatch
+            hasCompletedOnboardingDiagnostic: diagnosticComplete,
             photo: user.photoUrl || user.profile?.photoUrl,
-            discordId: user.discordId || null
+            discordId: user.discordId || null,
+            phone: user.phone || null,
         };
         if ((user.role || '').toLowerCase() === 'subadmin') {
             userPayload.adminPermissions = user.adminPermissions || [];
@@ -664,9 +763,15 @@ export const register = async (req, res) => {
         }
         const regNow = new Date();
 
-        const [newUser] = await User.create(
-            [
-                {
+        let regLocationGeo = null;
+        if (
+            Number.isFinite(regDeviceInfo.gpsLat)
+            && Number.isFinite(regDeviceInfo.gpsLng)
+        ) {
+            regLocationGeo = applyLocationThreshold(null, regDeviceInfo);
+        }
+
+        const regUserPayload = {
                     userId: `user_${uuidv4().split('-')[0]}`,
                     name,
                     email: emailNorm,
@@ -675,7 +780,7 @@ export const register = async (req, res) => {
                     photoUrl: CONFIG.DEFAULT_AVATAR,
                     authSource: 'local',
                     isVerified: true,
-                    isProfileComplete: true,
+                    isProfileComplete: false,
                     role: 'student',
                     profile: {
                         state,
@@ -696,8 +801,13 @@ export const register = async (req, res) => {
                         loginVia: 'email_register',
                         timestamp: regNow,
                     }],
-                },
-            ],
+        };
+        if (regLocationGeo) {
+            regUserPayload.locationGeo = regLocationGeo;
+        }
+
+        const [newUser] = await User.create(
+            [regUserPayload],
             { session }
         );
 
@@ -724,20 +834,19 @@ export const register = async (req, res) => {
 
         await applyNewUserFollowsOfficialAccount(newUser._id);
 
+        const welcomeGold = await tryGrantWelcomeSignupGold(req, newUser._id);
+
         const { accessToken, refreshToken } = generateTokens(newUser);
 
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict',
-            maxAge: 365 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(newUser, accessToken);
 
         res.status(201).json({
             success: true,
             message: 'Registration Successful',
             token: accessToken,
             user: newUser.toPublicProfile ? newUser.toPublicProfile() : newUser,
+            welcomeGold,
         });
     } catch (error) {
         await session.abortTransaction().catch(() => {});
@@ -834,23 +943,19 @@ export const googleLogin = async (req, res) => {
         if (user.isBanned) return res.status(403).json({ success: false, message: "Account banned." });
 
         const firebaseProvGoogle = decodedToken.firebase?.sign_in_provider || null;
-        await persistAuthSessionTelemetry(req, user._id, {
+        void persistAuthSessionTelemetry(req, user._id, {
             loginVia: firebaseProvGoogle ? `firebase:${firebaseProvGoogle}` : "firebase:google.com",
             sessionLabel: "GOOGLE_AUTH",
             mongoAction: "FIREBASE_LOGIN",
             mongoDescription: "Google sign-in (/auth/google)",
             firebaseProvider: firebaseProvGoogle,
-        });
+        }).catch((e) => console.warn("[TITAN-AUTH] telemetry:", e?.message));
 
         // 3. Generate Session
         const { accessToken, refreshToken } = generateTokens(user);
 
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict',
-            maxAge: 365 * 24 * 60 * 60 * 1000 // 1 year
-        });
+        res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(user, accessToken);
 
         // ✅ FIXED: name from user.name, photo from user.photoUrl (top-level)
         res.status(200).json({
@@ -918,15 +1023,16 @@ export const facebookLogin = async (req, res) => {
             return res.status(401).json({ success: false, message: "Invalid Facebook credentials." });
         }
 
-        const { email, name, picture, uid } = decodedToken;
-        if (!email || typeof email !== "string") {
-            return res.status(400).json({
-                success: false,
-                message: "Facebook did not return an email. Grant email permission or use another sign-in method.",
-            });
+        const identity = await resolveFacebookLoginIdentity(decodedToken, req.body);
+        if (!identity.ok) {
+            return res.status(identity.status).json({ success: false, message: identity.message });
         }
 
-        let user = await User.findOne({ email: email.toLowerCase().trim() });
+        const { email, name, picture, uid } = identity;
+
+        let user =
+            (await User.findOne({ email })) ||
+            (await User.findOne({ facebookId: uid }).select("+facebookId"));
 
         if (user) {
             if (user.authSource !== AUTH_SOURCES.FACEBOOK) {
@@ -954,22 +1060,18 @@ export const facebookLogin = async (req, res) => {
 
         if (user.isBanned) return res.status(403).json({ success: false, message: "Account banned." });
 
-        await persistAuthSessionTelemetry(req, user._id, {
+        void persistAuthSessionTelemetry(req, user._id, {
             loginVia: "firebase:facebook.com",
             sessionLabel: "FACEBOOK_AUTH",
             mongoAction: "FIREBASE_LOGIN",
             mongoDescription: "Firebase sign-in (Facebook)",
             firebaseProvider: "facebook.com",
-        });
+        }).catch((e) => console.warn("[TITAN-AUTH] telemetry:", e?.message));
 
         const { accessToken, refreshToken } = generateTokens(user);
 
-        res.cookie("refreshToken", refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict",
-            maxAge: 365 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie("refreshToken", refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(user, accessToken);
 
         res.status(200).json({
             success: true,
@@ -984,6 +1086,7 @@ export const facebookLogin = async (req, res) => {
                 photo: user.photoUrl || user.profile?.photoUrl,
                 isProfileComplete: user.isProfileComplete ?? false,
                 discordId: user.discordId || null,
+                phone: user.phone || null,
             },
         });
     } catch (error) {
@@ -1067,22 +1170,18 @@ export const truecallerOAuthLogin = async (req, res) => {
             return res.status(403).json({ success: false, message: "Account banned." });
         }
 
-        await persistAuthSessionTelemetry(req, user._id, {
+        void persistAuthSessionTelemetry(req, user._id, {
             loginVia: "truecaller",
             sessionLabel: "TRUECALLER_AUTH",
             mongoAction: "TRUECALLER_LOGIN",
             mongoDescription: "Truecaller verified phone sign-in",
             firebaseProvider: null,
-        });
+        }).catch((e) => console.warn("[TITAN-AUTH] telemetry:", e?.message));
 
         const { accessToken: jwtAccess, refreshToken } = generateTokens(user);
 
-        res.cookie("refreshToken", refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === "production",
-            sameSite: "strict",
-            maxAge: 365 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie("refreshToken", refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(user, jwtAccess);
 
         res.status(200).json({
             success: true,
@@ -1135,6 +1234,9 @@ export const refreshToken = async (req, res) => {
         // Rotate Tokens
         const tokens = generateTokens(user);
 
+        res.cookie('refreshToken', tokens.refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(user, tokens.accessToken);
+
         res.status(200).json({ 
             success: true, 
             token: tokens.accessToken 
@@ -1167,10 +1269,12 @@ export const logout = async (req, res) => {
             try {
                 const criticalRedis = getRedisClient("critical");
                 const uid = req.user.id.toString();
+                invalidateAuthUserCache(uid);
                 await Promise.all([
                     criticalRedis.del(`session:${uid}`),
                     criticalRedis.del(`user:${uid}`),
-                    criticalRedis.del(`auth:${uid}`)
+                    criticalRedis.del(`auth:${uid}`),
+                    criticalRedis.del(`${REDIS_CONFIG.PREFIXES.AUTH}user:${uid}`),
                 ]);
             } catch (_) {
                 // Redis is optional — logout must never fail because of cache
@@ -1213,7 +1317,7 @@ export const verifySession = async (req, res) => {
         // the JWT payload for profile state, as it may be stale after onboarding.
         // Wallet fields + recent transactions are included so mobile can sync balances on session poll.
         const user = await User.findById(req.user.id)
-            .select('_id userId name email role adminPermissions isBanned photoUrl isProfileComplete phone state targetExams discordId goldBalance silverBalance dailyAdCount lastAdWatchedDate lastDailyCheckin transactions')
+            .select('_id userId name email role adminPermissions isBanned photoUrl isProfileComplete hasCompletedOnboardingDiagnostic onboardingDiagnosticResultId phone state targetExams discordId goldBalance silverBalance dailyAdCount lastAdWatchedDate lastDailyCheckin transactions feedStreak feedStreakLastDate feedXp feedLevel lastActive appLanguage preferredLanguage')
             .lean();
         
         if (process.env.NODE_ENV !== 'production') {
@@ -1225,7 +1329,12 @@ export const verifySession = async (req, res) => {
         }
 
         if (user.isBanned) {
-            return res.status(403).json({ success: false, valid: false, message: "Account banned" });
+            return res.status(403).json({
+                success: false,
+                valid: false,
+                code: "ACCOUNT_SUSPENDED",
+                message: "Your account has been suspended. Contact support if you believe this is a mistake.",
+            });
         }
 
         // Always send isProfileComplete as boolean so frontend never receives undefined
@@ -1259,6 +1368,25 @@ export const verifySession = async (req, res) => {
             todayCheckedIn,
         };
 
+        const todayIst = (() => {
+            const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+            return ist.toISOString().slice(0, 10);
+        })();
+        const yesterdayIst = (() => {
+            const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000 - 86400000);
+            return ist.toISOString().slice(0, 10);
+        })();
+        const feedStreak = Number(user.feedStreak) || 0;
+        const feedXp = Number(user.feedXp) || 0;
+        const feedLevel = Number(user.feedLevel) || 1;
+        const streakCheckedInToday = user.feedStreakLastDate === todayIst;
+        const streakAtRisk =
+            !streakCheckedInToday &&
+            user.feedStreakLastDate === yesterdayIst &&
+            feedStreak > 0;
+
+        const diagnosticComplete = await healLegacyOnboardingDiagnostic(req.user.id, user);
+
         const sessionUser = {
             id: user._id,
             userId: user.userId,
@@ -1270,7 +1398,20 @@ export const verifySession = async (req, res) => {
             targetExams: user.targetExams || [],
             photo: user.photoUrl || user.profile?.photoUrl,
             isProfileComplete,
+            hasCompletedOnboardingDiagnostic:
+                diagnosticComplete || user.hasCompletedOnboardingDiagnostic === true,
+            appLanguage: user.appLanguage || 'en',
+            preferredLanguage: user.preferredLanguage || '',
             discordId: user.discordId || null,
+            // Feed engagement — surfaced on mobile home + analytics cards
+            streak: feedStreak,
+            feedStreak,
+            xp: feedXp,
+            feedXp,
+            feedLevel,
+            streakCheckedInToday,
+            streakAtRisk,
+            lastActive: user.lastActive || null,
         };
         if ((user.role || '').toLowerCase() === 'subadmin') {
             sessionUser.adminPermissions = user.adminPermissions || [];
@@ -1868,9 +2009,11 @@ export const syncUser = async (req, res) => {
             { email: emailNorm },
             { lastActive: Date.now() },
             { new: true }
-        ).select('_id userId name email role isBanned photoUrl isProfileComplete authSource discordId').lean();
+        ).select('_id userId name email role isBanned photoUrl isProfileComplete hasCompletedOnboardingDiagnostic authSource discordId tokenVersion phone createdAt feedXp feedStreak onboardingDiagnosticBankId onboardingDiagnosticResultId welcomeSignupGoldGrantedAt').lean();
 
+        let isNewUser = false;
         if (!user) {
+            isNewUser = true;
             console.log(`[BACKEND DEBUG] New user — creating: ${emailNorm}`);
             // New user — create with isProfileComplete: false
             // A random dummy password silences the Mongoose `password required` validator
@@ -1917,25 +2060,27 @@ export const syncUser = async (req, res) => {
 
         const loginViaFirebase = provider ? `firebase:${provider}` : "firebase";
 
-        await persistAuthSessionTelemetry(req, user._id, {
+        void persistAuthSessionTelemetry(req, user._id, {
             loginVia: loginViaFirebase,
             sessionLabel: "FIREBASE_SYNC",
             mongoAction: "FIREBASE_LOGIN",
             mongoDescription: "Firebase sign-in (token sync)",
             firebaseProvider: provider || null,
-        });
+        }).catch((e) => console.warn("[TITAN-AUTH] telemetry:", e?.message));
 
         cacheUserMeta(user._id.toString(), user).catch(() => {});
 
         // 3. Generate session
         const { accessToken, refreshToken } = generateTokens(user);
 
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict',
-            maxAge: 365 * 24 * 60 * 60 * 1000 // 1 year
-        });
+        res.cookie('refreshToken', refreshToken, REFRESH_COOKIE_OPTS);
+        cacheAuthSession(user, accessToken);
+
+        void clientOnboardingDiagnosticComplete(user._id, user).catch(() => {});
+        const diagnosticComplete = user.hasCompletedOnboardingDiagnostic === true;
+        const welcomeGold = isNewUser
+            ? await tryGrantWelcomeSignupGold(req, user._id)
+            : { granted: false, reason: 'existing_user' };
 
         // 4. Response — include isProfileComplete so frontend can route correctly
         return res.status(200).json({
@@ -1949,8 +2094,11 @@ export const syncUser = async (req, res) => {
                 role: user.role,
                 photo: user.photoUrl,
                 isProfileComplete: Boolean(user.isProfileComplete),
-                discordId: user.discordId || null
-            }
+                hasCompletedOnboardingDiagnostic: diagnosticComplete,
+                discordId: user.discordId || null,
+                phone: user.phone || null,
+            },
+            welcomeGold,
         });
 
     } catch (error) {
@@ -1991,9 +2139,39 @@ export const syncUser = async (req, res) => {
  * Stores targetExams array (max 20) for multi-exam Social Matching.
  * Optionally sets/updates password with CPU-safe conditional hashing.
  */
+const parseDateOfBirthInput = (raw) => {
+    if (!raw) return null;
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw;
+    const s = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        const d = new Date(`${s}T12:00:00.000Z`);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+    if (!m) return null;
+    const day = Number(m[1]);
+    const month = Number(m[2]) - 1;
+    const year = Number(m[3]);
+    const d = new Date(Date.UTC(year, month, day, 12, 0, 0));
+    if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month || d.getUTCDate() !== day) return null;
+    return d;
+};
+
+const ageFromDateOfBirth = (dob) => {
+    const today = new Date();
+    let age = today.getUTCFullYear() - dob.getUTCFullYear();
+    const md = today.getUTCMonth() - dob.getUTCMonth();
+    if (md < 0 || (md === 0 && today.getUTCDate() < dob.getUTCDate())) age -= 1;
+    return age;
+};
+
 export const completeProfile = async (req, res) => {
     try {
-        const { name, phone, state, location, targetExams: targetExamsRaw, password, telemetry } = req.body;
+        const {
+            name, phone, state, location, targetExams: targetExamsRaw, password, telemetry,
+            gender, age: ageRaw, dateOfBirth, dob: dobRaw,
+            appLanguage, preferredLanguage, referralCode,
+        } = req.body;
         const targetExamRaw = targetExamsRaw ?? req.body.targetExam;
 
         const userState = (state || location || '').trim();
@@ -2002,6 +2180,33 @@ export const completeProfile = async (req, res) => {
 
         if (!name?.trim() || !phone || !userState || !targetExamRaw) {
             return res.status(400).json({ success: false, message: "Name, phone, state, and target exams are required." });
+        }
+
+        const cleanGenderRaw = String(gender || '').trim();
+        const cleanGender = ['Male', 'Female', 'Other'].includes(cleanGenderRaw)
+            ? cleanGenderRaw
+            : '';
+        if (cleanGenderRaw && !cleanGender) {
+            return res.status(400).json({ success: false, message: "Please select a valid gender." });
+        }
+
+        const hasDobInput = Boolean(String(dateOfBirth || dobRaw || '').trim());
+        const parsedDob = hasDobInput ? parseDateOfBirthInput(dateOfBirth || dobRaw) : null;
+        let resolvedAge = null;
+        if (hasDobInput) {
+            if (!parsedDob) {
+                return res.status(400).json({ success: false, message: "Valid date of birth is required (DD/MM/YYYY or YYYY-MM-DD)." });
+            }
+            if (parsedDob.getTime() > Date.now()) {
+                return res.status(400).json({ success: false, message: "Date of birth cannot be in the future." });
+            }
+            resolvedAge = ageFromDateOfBirth(parsedDob);
+        } else if (ageRaw !== undefined && ageRaw !== null && String(ageRaw).trim() !== '') {
+            resolvedAge = Number(ageRaw);
+        }
+
+        if (resolvedAge !== null && (!Number.isFinite(resolvedAge) || resolvedAge < 10 || resolvedAge > 100)) {
+            return res.status(400).json({ success: false, message: "Age must be between 10 and 100 years." });
         }
 
         const cleanPhone = String(phone).trim();
@@ -2015,9 +2220,15 @@ export const completeProfile = async (req, res) => {
             }
         }
 
+        const cleanExamList = (arr) =>
+            arr
+                .map(e => String(e || '').replace(/\s+/g, ' ').trim().slice(0, 120))
+                .filter(e => e && !/^others:\s*$/i.test(e))
+                .slice(0, 20);
+
         const targetExams = Array.isArray(targetExamRaw)
-            ? targetExamRaw.map(e => String(e).trim()).filter(Boolean).slice(0, 20)
-            : [String(targetExamRaw).trim()].filter(Boolean);
+            ? cleanExamList(targetExamRaw)
+            : cleanExamList([targetExamRaw]);
 
         if (targetExams.length === 0) {
             return res.status(400).json({ success: false, message: "Please select at least one target exam." });
@@ -2042,33 +2253,57 @@ export const completeProfile = async (req, res) => {
 
         console.log(`[BACKEND DEBUG] Saving complete profile for user: ${req.user.id} | targetExams: ${targetExams}`);
         try {
-            const updatePayload = {
-                $set: {
-                    name: name.trim(),
-                    phone: cleanPhone,
-                    state: userState,
-                    targetExams,
-                    isProfileComplete: true,
-                    authSource: hashedPassword ? AUTH_SOURCES.HYBRID : (req.user.authSource || AUTH_SOURCES.GOOGLE),
-                    'deviceInfo.model': telemetry?.deviceModel || 'Unknown',
-                    'deviceInfo.os': telemetry?.os || 'Unknown',
-                    'deviceInfo.lastIp': req.ip || req.headers['x-forwarded-for'] || 'Unknown',
-                    lastActive: Date.now()
-                }
+            const setFields = {
+                name: name.trim(),
+                phone: cleanPhone,
+                state: userState,
+                location: userState,
+                targetExams,
+                isProfileComplete: true,
+                authSource: hashedPassword ? AUTH_SOURCES.HYBRID : (req.user.authSource || AUTH_SOURCES.GOOGLE),
+                'deviceInfo.model': telemetry?.deviceModel || 'Unknown',
+                'deviceInfo.os': telemetry?.os || 'Unknown',
+                'deviceInfo.networkSpeed': telemetry?.speed || telemetry?.tier || 'Unknown',
+                'deviceInfo.lastIp': req.ip || req.headers['x-forwarded-for'] || 'Unknown',
+                lastActive: Date.now(),
             };
+            if (cleanGender) {
+                setFields.gender = cleanGender;
+                setFields['profile.gender'] = cleanGender;
+            }
+            if (resolvedAge !== null) {
+                setFields.age = resolvedAge;
+            }
+            if (parsedDob) {
+                setFields['profile.dob'] = parsedDob;
+            }
+            const updatePayload = { $set: setFields };
 
             if (hashedPassword) updatePayload.$set.password = hashedPassword;
+
+            const cleanAppLang = String(appLanguage || 'en').trim().slice(0, 8) || 'en';
+            if (cleanAppLang) updatePayload.$set.appLanguage = cleanAppLang;
+
+            const cleanPrefLang = String(preferredLanguage || '').trim().slice(0, 32);
+            if (cleanPrefLang) updatePayload.$set.preferredLanguage = cleanPrefLang;
 
             const updatedUser = await User.findByIdAndUpdate(
                 req.user.id,
                 updatePayload,
                 { new: true, runValidators: true }
             )
-                .select('_id userId name email role phone state targetExams photoUrl isProfileComplete discordId')
+                .select('_id userId name email role phone state targetExams photoUrl isProfileComplete discordId age gender profile.dob appLanguage preferredLanguage hasCompletedOnboardingDiagnostic')
                 .lean();
 
             if (!updatedUser) {
                 return res.status(404).json({ success: false, message: "User not found." });
+            }
+
+            await ensureUserReferralCode(req.user.id);
+            if (referralCode) {
+                applyReferralCode(req.user.id, referralCode).catch((e) => {
+                    console.warn('[REFERRAL] completeProfile apply failed:', e?.message);
+                });
             }
 
             // Ensure isProfileComplete is always true after completion (persist + response)
@@ -2076,6 +2311,9 @@ export const completeProfile = async (req, res) => {
                 ...updatedUser,
                 id: updatedUser._id,
                 isProfileComplete: true,
+                hasCompletedOnboardingDiagnostic: updatedUser.hasCompletedOnboardingDiagnostic === true,
+                appLanguage: updatedUser.appLanguage || 'en',
+                preferredLanguage: updatedUser.preferredLanguage || '',
                 discordId: updatedUser.discordId || null
             };
 
@@ -2088,11 +2326,13 @@ export const completeProfile = async (req, res) => {
             try {
                 const criticalRedis = getRedisClient("critical");
                 const userIdStr = req.user.id.toString();
+                invalidateAuthUserCache(userIdStr);
                 await Promise.all([
                     criticalRedis.del(`session:${userIdStr}`),
                     criticalRedis.del(`user:${userIdStr}`),
                     criticalRedis.del(`profile:${userIdStr}`),
-                    criticalRedis.del(`auth:${userIdStr}`)
+                    criticalRedis.del(`auth:${userIdStr}`),
+                    criticalRedis.del(`${REDIS_CONFIG.PREFIXES.AUTH}user:${userIdStr}`),
                 ]);
                 console.log(`🧹 [CACHE-BUST] Session keys cleared via critical Redis for User: ${userIdStr}`);
             } catch(cacheError) {
@@ -2102,7 +2342,13 @@ export const completeProfile = async (req, res) => {
             res.status(200).json({
                 success: true,
                 user: userForResponse,
-                message: "Profile completed successfully"
+                message: "Profile completed successfully",
+                telemetry: {
+                    networkSpeed: telemetry?.speed || telemetry?.tier || 'Unknown',
+                    tier: telemetry?.tier || null,
+                    networkType: telemetry?.networkType || null,
+                    effectiveType: telemetry?.effectiveType || null,
+                },
             });
 
             // FIRE-AND-FORGET: R2 Audit (placed AFTER response — never blocks client)
@@ -2176,7 +2422,9 @@ export const deleteAccount = async (req, res) => {
             return res.status(404).json({ success: false, message: "User not found." });
         }
 
-        detachUserFromSocialGraph(String(uid)).catch(() => {});
+        await cleanupDeletedUserParticipation(uid, { slug: req.user.userId }).catch((e) => {
+            console.warn("[deleteAccount] participation cleanup failed:", e?.message || e);
+        });
 
         SecurityController.banUser(uid);
         SecurityController.revokeUserTokens(uid.toString(), 999);
@@ -2215,16 +2463,17 @@ export const heartbeat = async (req, res) => {
         if (now - last > 60_000) {
             _hbLastFlush.set(userId, now);
 
-            // Update admin:online sorted set directly (lightweight — no activity log entry)
-            const redis = redisClient;
-            const pipe  = redis.pipeline ? redis.pipeline() : null;
-            if (pipe) {
-                pipe.zadd('admin:online', now, userId);
-                pipe.zremrangebyscore('admin:online', '-inf', now - 300_000); // prune >5 min
-                await pipe.exec();
-            } else {
-                await redis.zadd('admin:online', now, userId);
-                await redis.zremrangebyscore('admin:online', '-inf', now - 300_000);
+            if (isRedisReady()) {
+                const redis = redisClient;
+                const pipe  = redis.pipeline ? redis.pipeline() : null;
+                if (pipe) {
+                    pipe.zadd('admin:online', now, userId);
+                    pipe.zremrangebyscore('admin:online', '-inf', now - 300_000); // prune >5 min
+                    await pipe.exec().catch(() => {});
+                } else {
+                    await redis.zadd('admin:online', now, userId).catch(() => {});
+                    await redis.zremrangebyscore('admin:online', '-inf', now - 300_000).catch(() => {});
+                }
             }
 
             // Persist lastActive to MongoDB (non-blocking — fire and forget)

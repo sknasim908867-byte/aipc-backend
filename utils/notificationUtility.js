@@ -21,6 +21,7 @@
 
 import admin from "../config/firebase.js";
 import { isUnregisteredFcmError, removeDeadFcmTokenFromDb } from "../services/pushNotification.js";
+import { pkBattleRoute, yoloRoomRoute, classroomRoute, ROUTES } from "./notificationDeepLinks.js";
 
 // ── Shared constants ─────────────────────────────────────────────────────────
 
@@ -240,9 +241,17 @@ class NotificationUtility {
      * @param {string}   roomId      Live room ID (used to build deep-link)
      * @param {string}   roomPhotoUrl
      */
-    static async notifyLiveRoom(tokens, hostName, roomName, roomId, roomPhotoUrl = "") {
+    static async notifyLiveRoom(tokens, hostName, roomName, roomId, roomPhotoUrl = "", opts = {}) {
         if (!hostName || !roomId) return 0;
-        const link = `aipc://live-arena/${roomId}`;
+        const kind = String(opts.kind || "pk").toLowerCase();
+        const route =
+            kind === "yolo"
+                ? yoloRoomRoute(roomId)
+                : kind === "classroom"
+                  ? classroomRoute(roomId)
+                  : pkBattleRoute(roomId);
+        const type =
+            kind === "yolo" ? "yolo_live" : kind === "classroom" ? "classroom_live" : "pk_battle";
 
         console.log(`📢 [FCM:notifyLiveRoom] Notifying ${tokens.length} users → room "${roomId}" by "${hostName}"`);
 
@@ -251,14 +260,13 @@ class NotificationUtility {
             `🔥 ${hostName} is Live: ${roomName || "PK Battle"}`,
             "Join now to win Silver and climb the rank!",
             {
-                link,
-                type:               "battle_alert",
+                link: route,
+                route,
+                type,
                 requireInteraction: true,
-                vibrate:            [100, 50, 100, 50, 200],
-                imageUrl:           roomPhotoUrl || undefined,
-                actions: [
-                    { action: "join",  title: "JOIN NOW" },
-                ],
+                vibrate: [100, 50, 100, 50, 200],
+                imageUrl: roomPhotoUrl || undefined,
+                actions: [{ action: "join", title: "JOIN NOW" }],
             }
         );
     }

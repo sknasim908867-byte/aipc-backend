@@ -153,6 +153,68 @@ const userSchema = new mongoose.Schema(
         index: true
     },
 
+    /** First free 13-Q diagnostic after onboarding */
+    hasCompletedOnboardingDiagnostic: {
+        type: Boolean,
+        default: false,
+        index: true,
+    },
+
+    // --------------------------------------------------
+    // 🤝 REFERRAL & INVITE
+    // --------------------------------------------------
+    myReferralCode: {
+        type: String,
+        unique: true,
+        sparse: true,
+        trim: true,
+        uppercase: true,
+        maxlength: [16, 'Referral code too long'],
+    },
+
+    referredBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null,
+        index: true,
+    },
+
+    referralLinkedAt: {
+        type: Date,
+        default: null,
+    },
+
+    referralFirstExamAt: {
+        type: Date,
+        default: null,
+    },
+
+    referralStats: {
+        invitesSent: { type: Number, default: 0, min: 0 },
+        successfulReferrals: { type: Number, default: 0, min: 0 },
+        goldEarned: { type: Number, default: 0, min: 0 },
+    },
+
+    /** UI language code — en, hi, bn, etc. */
+    appLanguage: {
+        type: String,
+        default: 'en',
+        trim: true,
+        maxlength: [8, 'appLanguage too long'],
+    },
+
+    onboardingDiagnosticBankId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'QuestionBank',
+        default: null,
+    },
+
+    onboardingDiagnosticResultId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Result',
+        default: null,
+    },
+
     // --------------------------------------------------
     // 📊 ONBOARDING DATA (Top-level for fast access)
     // --------------------------------------------------
@@ -241,6 +303,18 @@ const userSchema = new mongoose.Schema(
     /** Set when admin or user deletes the account — hidden from user lists and blocked at auth. */
     accountDeletedAt: { type: Date, default: null, index: true },
 
+    /** While an exam countdown post is flagged fake (under review), author cannot post another. */
+    examCountdownUnderReviewPostId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Post",
+        default: null,
+        sparse: true,
+    },
+
+    /** Admin penalty: cannot report feed posts until this date (false report on exam alerts). */
+    reportBanUntil: { type: Date, default: null, index: true, sparse: true },
+    reportBanCount: { type: Number, default: 0 },
+
     /**
      * Client device IDs (same format as x-device-id / FCM map keys) blocked for this account.
      * Checked in auth middleware when the client sends x-device-id.
@@ -290,13 +364,35 @@ const userSchema = new mongoose.Schema(
         select: false,
     },
 
-    /** In-app / push category opt-in (defaults true; marketing covers retention & promos) */
+    /** In-app / push category opt-in (defaults true). pushAll=false stops all non-system pushes. */
     notificationPrefs: {
-        likes:     { type: Boolean, default: true },
-        comments:  { type: Boolean, default: true },
-        follows:   { type: Boolean, default: true },
-        newPosts:  { type: Boolean, default: true },
-        marketing: { type: Boolean, default: true },
+        pushAll:        { type: Boolean, default: true },
+        likes:          { type: Boolean, default: true },
+        comments:       { type: Boolean, default: true },
+        follows:        { type: Boolean, default: true },
+        newPosts:       { type: Boolean, default: true },
+        friendActivity: { type: Boolean, default: true },
+        challenges:     { type: Boolean, default: true },
+        live:           { type: Boolean, default: true },
+        exams:          { type: Boolean, default: true },
+        coins:          { type: Boolean, default: true },
+        marketing:      { type: Boolean, default: true },
+        /** all = activity from your followers/network; following_only = only people you follow */
+        activityScope:  { type: String, enum: ["all", "following_only"], default: "all" },
+    },
+
+    /** Discoverability — opt-in only (Play Store / privacy). */
+    privacy: {
+        /** Show approximate location on Nearby Friends map for other opted-in users. */
+        nearbyVisible: { type: Boolean, default: false },
+        /** Let mutual contacts see online / last seen in DMs (WhatsApp-style). */
+        showLastSeen: { type: Boolean, default: true },
+        /** Auto-save incoming chat media on device (client-side; default ON). */
+        autoDownloadMedia: { type: Boolean, default: true },
+        /** Only auto-download on Wi‑Fi when autoDownloadMedia is on. */
+        autoDownloadWifiOnly: { type: Boolean, default: false },
+        /** Send read receipts (blue ticks) to senders. */
+        readReceipts: { type: Boolean, default: true },
     },
 
     // Bio / short description for social profile
@@ -614,11 +710,33 @@ const userSchema = new mongoose.Schema(
         // GPS location (only if user granted permission)
         gpsLat: { type: Number, default: null },
         gpsLng: { type: Number, default: null },
-        // City & country from IP geolocation
+        // Reverse-geocoded place (from device GPS)
+        address: { type: String, maxlength: 240, default: '' },
+        placeName: { type: String, maxlength: 160, default: '' },
+        region: { type: String, maxlength: 80, default: '' },
+        district: { type: String, maxlength: 80, default: '' },
+        postalCode: { type: String, maxlength: 20, default: '' },
+        // City & country — GPS reverse-geocode when available, else IP geolocation
         city: { type: String, maxlength: 80, default: '' },
         country: { type: String, maxlength: 60, default: '' },
         // Last updated
         updatedAt: { type: Date, default: Date.now },
+    },
+
+    // --------------------------------------------------
+    // 📍 PRIVACY-FIRST GEO (GeoJSON Point — query via 2dsphere)
+    // coordinates: [longitude, latitude]. Grid-snapped server-side (~500 m).
+    // Legacy nearby map still reads deviceFingerprint until migrated.
+    // --------------------------------------------------
+    locationGeo: {
+        type: {
+            type: String,
+            enum: ["Point"],
+            default: "Point",
+        },
+        coordinates: {
+            type: [Number],
+        },
     },
 
     // --------------------------------------------------
@@ -628,6 +746,25 @@ const userSchema = new mongoose.Schema(
 
     // 🕒 LAST ACTIVE — used by TTL index to auto-delete dormant accounts
     lastActive: { type: Date, default: Date.now },
+
+    /** DM inbox: peer user ids hidden by this user (soft-delete conversation). */
+    hiddenDmPeers: {
+        type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+        default: [],
+    },
+
+    /** Pinned DM message id per peer user (WhatsApp-style). */
+    dmPinnedMessages: {
+        type: Map,
+        of: {
+            messageId: { type: String, default: "" },
+            pinnedAt: { type: Date, default: Date.now },
+        },
+        default: {},
+    },
+
+    /** Last push suggesting a same-exam competitor to follow (72 h cooldown). */
+    lastCompetitorSuggestAt: { type: Date, default: null },
 
     // 🔥 MEMORY OPTIMIZATION: Capped Array
     // We only store the last 50 logins to prevent document unlimited growth.
@@ -852,6 +989,9 @@ userSchema.index({ subscriptionExp: 1 });
 // ✅ 5. AUTO-DELETE TTL Index (1 year = 31536000 seconds)
 // MongoDB automatically removes user documents where lastActive is older than 1 year.
 userSchema.index({ lastActive: 1 }, { expireAfterSeconds: 31536000 });
+
+// ✅ 6. Nearby / geo queries on privacy-snapped coordinates
+userSchema.index({ locationGeo: "2dsphere" });
 
 const User = mongoose.models.User || mongoose.model("User", userSchema);
 

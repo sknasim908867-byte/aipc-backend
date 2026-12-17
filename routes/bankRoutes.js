@@ -25,6 +25,8 @@ import {
     getBankById,
     updateBank,
     deleteBank,
+    getQuarantine,
+    restoreBank,
     
     // Granular Editing (Single Question)
     updateQuestionInBank,
@@ -151,6 +153,7 @@ router.get('/view-raw/:id', protect, viewBankRawData);
 
 // Get All Banks List — requires auth so we can scope to the logged-in user
 // Supports query params: page, limit, search, category, scope
+router.get("/quarantine", protect, getQuarantine);   // BEFORE /:id — Recycle Bin list
 router.get("/",       protect, getAllBanks);        // GET /banks  (root — with query params)
 router.get("/all",    protect, getAllBanks);        // GET /banks/all (legacy alias)
 
@@ -185,8 +188,9 @@ router.put("/:id", protect, updateBank);
 // Must be declared BEFORE /:id to prevent "imported" being captured as an ObjectId param.
 router.delete("/imported/:id", protect, removeImportedBank);
 
-// ✅ Delete Entire Bank
+// ✅ Delete Entire Bank (soft delete → 24h Recycle Bin)
 router.delete("/:id", protect, deleteBank);
+router.patch("/:id/restore", protect, restoreBank);
 
 
 // ==================================================================================

@@ -21,7 +21,7 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import crypto from "crypto"; 
 import sendEmail from "../utils/sendEmail.js";
-import TitanCache, { REDIS_CONFIG, getRedisClient } from "../config/redis.js";
+import { TitanCache, REDIS_CONFIG, getRedisClient } from "../config/redis.js";
 import { isStaffAdmin } from "../middleware/authMiddleware.js";
 import AdmZip from "adm-zip";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
@@ -35,11 +35,18 @@ const JWT_SECRET = process.env.JWT_SECRET || "titan_secret_key_prod";
 const TOKEN_EXPIRY = "365d"; // Permanent — 1 year, users should never auto-logout
 
 const DEFAULT_NOTIFICATION_PREFS = {
+    pushAll: true,
     likes: true,
     comments: true,
     follows: true,
     newPosts: true,
+    friendActivity: true,
+    challenges: true,
+    live: true,
+    exams: true,
+    coins: true,
     marketing: true,
+    activityScope: "all",
 };
 
 /** Merge stored prefs with defaults so API never returns partial/undefined toggles. */
@@ -760,7 +767,21 @@ export const getProfile = getMyProfile;
 // ======================================================================================
 // 12. NOTIFICATION PREFERENCES (mobile / policy)
 // ======================================================================================
-const NOTIFICATION_PREF_KEYS = ["likes", "comments", "follows", "newPosts", "marketing"];
+const NOTIFICATION_PREF_KEYS = [
+    "pushAll",
+    "likes",
+    "comments",
+    "follows",
+    "newPosts",
+    "friendActivity",
+    "challenges",
+    "live",
+    "exams",
+    "coins",
+    "marketing",
+];
+
+const ACTIVITY_SCOPE_VALUES = new Set(["all", "following_only"]);
 
 /**
  * @route   PUT /api/v1/users/notification-settings
@@ -778,10 +799,18 @@ export const updateNotificationSettings = async (req, res) => {
             }
         }
 
+        if (body.activityScope != null) {
+            const scope = String(body.activityScope).toLowerCase();
+            if (ACTIVITY_SCOPE_VALUES.has(scope)) {
+                $set["notificationPrefs.activityScope"] = scope;
+            }
+        }
+
         if (Object.keys($set).length === 0) {
             return res.status(400).json({
                 success: false,
-                message: "Provide one or more boolean fields: likes, comments, follows, newPosts, marketing",
+                message:
+                    "Provide boolean fields: pushAll, likes, comments, follows, newPosts, friendActivity, challenges, live, exams, coins, marketing — or activityScope: all | following_only",
             });
         }
 

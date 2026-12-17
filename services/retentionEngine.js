@@ -17,11 +17,71 @@
  */
 
 import cron        from "node-cron";
+import {
+    runMorningGoalPush,
+    runRescuePush,
+    runDailyLogPrep,
+    runHourlyEngagementPush,
+    runTimetableSlotPush,
+    runFocusGuardMidSlotCheck,
+} from "./studyJourney/studyJourneyPushService.js";
 import mongoose    from "mongoose";
 import User             from "../models/userModel.js";
 import YoloFollow       from "../models/YoloFollow.js";
 import CourseEnrollment from "../models/CourseEnrollment.js";
-import { sendPushNotification, sendMulticastPush } from "./pushNotification.js";
+import { resolveUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
+import {
+    sendPushNotification,
+    sendMulticastPush,
+    sendPushToUser,
+    collectFcmTokensFromLeanUser,
+    userAllowsNotificationPush,
+} from "./pushNotification.js";
+import {
+    dailySilverCoinPayload,
+    goldLootPromoPayload,
+    yoloLiveTalkPayload,
+    pkBattleLivePayload,
+    classroomLivePayload,
+    roomCreatedPayload,
+    recipientAllowsActivity,
+} from "./engagementPushService.js";
+import {
+    collectFollowerUserIdsForHosts,
+    loadFollowerUsersWithPushTokens,
+} from "./followerReachService.js";
+import {
+    buildPushTopicKey,
+    canSendPushTopicToday,
+    filterUsersForPushTopicToday,
+    isBroadcastNotificationType,
+    markPushTopicToday,
+} from "./pushDailyDedupeService.js";
+import {
+    ROUTES,
+    pkBattleRoute,
+    yoloRoomRoute,
+    classroomRoute,
+} from "../utils/notificationDeepLinks.js";
+import {
+    persistInboxForUser,
+    persistInboxBatch,
+    inboxPayloadFromPush,
+} from "./inboxNotificationService.js";
+import {
+    getNotificationAutomationConfig,
+    isAutomationEnabled,
+    renderAutomationText,
+} from "./notificationAutomationService.js";
+
+/** Dedupe FCM tokens across many user documents (multi-device). */
+function collectTokensFromUsers(users) {
+    const set = new Set();
+    for (const u of users || []) {
+        for (const t of collectFcmTokensFromLeanUser(u)) set.add(t);
+    }
+    return [...set];
+}
 
 const IS_PROD = process.env.NODE_ENV === "production";
 
@@ -47,24 +107,58 @@ export const sendAIPCNotification = async (userId, title, body, data = {}) => {
         // Resolve the fcmToken by either MongoDB _id or custom userId string
         let user = null;
         if (mongoose.isValidObjectId(String(userId))) {
-            user = await User.findById(userId).select("+fcmToken").lean();
+            user = await User.findById(userId).select("+fcmToken +fcmTokens").lean();
         }
         if (!user) {
-            user = await User.findOne({ userId: String(userId) }).select("+fcmToken").lean();
+            user = await User.findOne({ userId: String(userId) }).select("+fcmToken +fcmTokens").lean();
         }
 
-        if (!user?.fcmToken) return false;
+        const userTokens = collectFcmTokensFromLeanUser(user);
+        if (!userTokens.length) return false;
 
         const link = deepLinkPath(data.link, data.url);
-        await sendPushNotification(user.fcmToken, {
+        const payload = {
             title,
             body,
             link,
             type: data.type || "system",
             route: data.route,
+            url: data.url || data.route || link,
+            campaignId: data.campaignId,
+            examName: data.examName,
             postId: data.postId,
-            data: data.data,
-        });
+            senderId: data.senderId,
+            imageUrl: data.imageUrl,
+            senderAvatar: data.senderAvatar || data.imageUrl,
+            channelId: data.channelId,
+            categoryId: data.categoryId,
+            data: {
+                ...(data.data && typeof data.data === "object" ? data.data : {}),
+                ...(data.bigText ? { bigText: data.bigText } : {}),
+                ...(data.timerEndsAt ? { timerEndsAt: data.timerEndsAt } : {}),
+                ...(data.actionLabel ? { actionLabel: data.actionLabel } : {}),
+                ...(data.promoId ? { promoId: data.promoId } : {}),
+                ...(data.videoUrl ? { videoUrl: data.videoUrl } : {}),
+                ...(data.badge ? { badge: data.badge } : {}),
+            },
+        };
+
+        await sendPushToUser(user, payload);
+
+        void persistInboxForUser(
+            user._id,
+            inboxPayloadFromPush({
+                title,
+                body,
+                type: payload.type,
+                link,
+                route: data.route,
+                imageUrl: data.imageUrl,
+                senderId: data.senderId,
+                postId: data.postId,
+                data: payload.data,
+            }),
+        ).catch(() => {});
 
         if (!IS_PROD) console.log(`[Retention] ✅ Sent to user ${userId}: "${title}"`);
         return true;
@@ -86,7 +180,19 @@ export const sendAIPCNotification = async (userId, title, body, data = {}) => {
  */
 export const broadcastAIPCNotification = async (payload, excludeId = null) => {
     try {
-        const filter = { fcmToken: { $exists: true, $nin: [null, ""] } };
+        const filter = {
+            $or: [
+                { fcmToken: { $exists: true, $nin: [null, ""] } },
+                {
+                    $expr: {
+                        $gt: [
+                            { $size: { $ifNull: [{ $objectToArray: "$fcmTokens" }, []] } },
+                            0,
+                        ],
+                    },
+                },
+            ],
+        };
         if (excludeId && mongoose.isValidObjectId(String(excludeId))) {
             filter._id = { $ne: new mongoose.Types.ObjectId(String(excludeId)) };
         }
@@ -98,21 +204,53 @@ export const broadcastAIPCNotification = async (payload, excludeId = null) => {
 
         while (true) {
             const users = await User.find(filter)
-                .select("+fcmToken")
+                .select("+fcmToken +fcmTokens notificationPrefs")
                 .skip(skip)
                 .limit(BATCH)
                 .lean();
 
             if (users.length === 0) break;
 
-            const tokens = users.map(u => u.fcmToken).filter(Boolean);
+            const tokens = [];
+            const eligibleUserIds = [];
+            const broadcastTopicKey = isBroadcastNotificationType(payload.type || "system")
+                ? buildPushTopicKey(payload)
+                : null;
+            for (const u of users) {
+                if (!userAllowsNotificationPush(u.notificationPrefs, payload.type || "system")) {
+                    continue;
+                }
+                if (broadcastTopicKey) {
+                    const uid = u?._id ? String(u._id) : "";
+                    if (uid && !(await canSendPushTopicToday(uid, broadcastTopicKey))) continue;
+                }
+                eligibleUserIds.push(u._id);
+                tokens.push(...collectFcmTokensFromLeanUser(u));
+            }
             if (tokens.length > 0) {
                 await sendMulticastPush(tokens, {
                     title: payload.title,
                     body: payload.body,
                     link: payload.link || "/notifications",
                     type: payload.type || "system",
+                    route: payload.route,
+                    postId: payload.postId,
+                    senderId: payload.senderId,
+                    imageUrl: payload.imageUrl,
+                    senderAvatar: payload.senderAvatar,
+                    channelId: payload.channelId,
+                    categoryId: payload.categoryId,
+                    data: payload.data,
                 });
+                void persistInboxBatch(
+                    eligibleUserIds,
+                    inboxPayloadFromPush(payload),
+                ).catch(() => {});
+                if (broadcastTopicKey) {
+                    for (const uid of eligibleUserIds) {
+                        await markPushTopicToday(String(uid), broadcastTopicKey, "sent");
+                    }
+                }
                 totalSent += tokens.length;
             }
 
@@ -128,6 +266,102 @@ export const broadcastAIPCNotification = async (payload, excludeId = null) => {
     }
 };
 
+/** Collect tokens + user ids that pass prefs / activityScope. Broadcast types also respect daily dedupe. */
+async function collectEligibleFollowerTokens(users, payload, actorId, topicKey) {
+    const { expandExcludeUserIds, filterUsersExcludingActors } = await import(
+        "../utils/pushActorExclusion.js"
+    );
+    const actorExclude = actorId ? await expandExcludeUserIds([String(actorId)]) : new Set();
+
+    const isBroadcast = isBroadcastNotificationType(payload?.type);
+    let dedupedUsers =
+        isBroadcast && topicKey ? await filterUsersForPushTopicToday(users, topicKey) : users;
+    dedupedUsers = filterUsersExcludingActors(dedupedUsers, actorExclude);
+
+    const tokens = new Set();
+    const eligibleIds = [];
+    for (const u of dedupedUsers || []) {
+        if (!recipientAllowsActivity(u, payload, actorId)) continue;
+        const uid = u?._id ? String(u._id) : u?.userId ? String(u.userId) : "";
+        if (uid) eligibleIds.push(uid);
+        for (const t of collectFcmTokensFromLeanUser(u)) tokens.add(t);
+    }
+    return { tokens: [...tokens], eligibleIds };
+}
+
+/**
+ * FCM to users who follow `hostUserId` when a PK room is created (room name in title).
+ * @param {{ roomId: string, userId: string, userName?: string, roomName?: string }} p
+ */
+export const notifyPkRoomLiveFollowersPush = async ({ roomId, userId, userName, roomName }) => {
+    try {
+        console.log(
+            `[Retention] 🔴 notifyPkRoomLiveFollowersPush ▶️ | roomId=${roomId} | hostUserId=${userId} | roomName=${String(roomName || "").slice(0, 40)}`,
+        );
+        if (!roomId || !userId) {
+            console.log(`[Retention] 🔴 notifyPkRoomLiveFollowersPush ⛔ skipped — missing roomId or userId`);
+            return 0;
+        }
+
+        const followerIds = await collectFollowerUserIdsForHosts([String(userId)], {
+            excludeIds: [String(userId)],
+        });
+        if (!followerIds.length) return 0;
+
+        const followers = await loadFollowerUsersWithPushTokens(followerIds);
+        if (!followers.length) return 0;
+
+        const host = await (mongoose.isValidObjectId(String(userId))
+            ? User.findById(userId).select("name photoUrl").lean()
+            : User.findOne({ userId: String(userId) }).select("name photoUrl").lean());
+
+        const hostName = host?.name || userName || "Someone";
+        const hostAvatar = resolveUserPhotoUrl(host?.photoUrl) || "";
+        const fcmPayload = roomCreatedPayload({
+            hostName,
+            hostAvatar,
+            roomId,
+            kind: "pk",
+            hostUserId: String(userId),
+            roomName: roomName || "",
+        });
+        fcmPayload.type = "pk_room_live";
+
+        const { tokens, eligibleIds } = await collectEligibleFollowerTokens(
+            followers,
+            fcmPayload,
+            String(userId),
+            null,
+        );
+        if (!tokens.length) return 0;
+
+        const CHUNK = 500;
+        let sent = 0;
+        for (let i = 0; i < tokens.length; i += CHUNK) {
+            const batch = tokens.slice(i, i + CHUNK);
+            await sendMulticastPush(batch, fcmPayload);
+            sent += batch.length;
+        }
+
+        await persistInboxBatch(eligibleIds, {
+            type: fcmPayload.type,
+            title: fcmPayload.title,
+            body: fcmPayload.body,
+            route: fcmPayload.route,
+            link: fcmPayload.link,
+            imageUrl: fcmPayload.imageUrl,
+            senderId: String(userId),
+            meta: { roomId: String(roomId) },
+        });
+
+        if (!IS_PROD) console.log(`[Retention] 🔴 PK_ROOM_LIVE push → ${sent} device(s), room ${roomId}`);
+        return sent;
+    } catch (err) {
+        console.warn("[Retention] notifyPkRoomLiveFollowersPush:", err.message);
+        return 0;
+    }
+};
+
 /**
  * FCM to users who follow `hostUserId` in `yolo_follows` (YOLO Social Hub).
  * Data payload includes `url` and `link` set to `/yolo-room/:roomId` for Expo Router.
@@ -135,7 +369,7 @@ export const broadcastAIPCNotification = async (payload, excludeId = null) => {
  * @param {{ roomId: string, userId: string, title: string, body: string }} p
  * @returns {Promise<number>} number of messages submitted to FCM sendEach
  */
-export const notifyYoloLiveFollowersPush = async ({ roomId, userId, title, body }) => {
+export const notifyYoloLiveFollowersPush = async ({ roomId, userId, title, body, roomTitle }) => {
     try {
         console.log(
             `[Retention] 🎙️ notifyYoloLiveFollowersPush ▶️ | roomId=${roomId} | hostUserId=${userId} | title=${String(title || "").slice(0, 40)}…`,
@@ -145,47 +379,56 @@ export const notifyYoloLiveFollowersPush = async ({ roomId, userId, title, body 
             return 0;
         }
 
-        const url = `/yolo-room/${String(roomId)}`;
-        const followDocs = await YoloFollow.find({ following: String(userId) }, "follower").lean();
-        const followerIds = [
-            ...new Set(
-                followDocs
-                    .map((d) => d.follower)
-                    .filter((id) => id && String(id) !== String(userId)),
-            ),
-        ];
+        const followerIds = await collectFollowerUserIdsForHosts([userId], {
+            excludeIds: [String(userId)],
+        });
         if (!followerIds.length) return 0;
 
-        const objectIds = followerIds
-            .filter((id) => mongoose.isValidObjectId(String(id)))
-            .map((id) => new mongoose.Types.ObjectId(String(id)));
-        const customIds = followerIds.filter((id) => !mongoose.isValidObjectId(String(id)));
+        const followers = await loadFollowerUsersWithPushTokens(followerIds);
+        if (!followers.length) return 0;
 
-        const or = [];
-        if (objectIds.length) or.push({ _id: { $in: objectIds } });
-        if (customIds.length) or.push({ userId: { $in: customIds } });
-        if (!or.length) return 0;
+        const host = await (mongoose.isValidObjectId(String(userId))
+            ? User.findById(userId).select("name photoUrl").lean()
+            : User.findOne({ userId: String(userId) }).select("name photoUrl").lean());
 
-        const users = await User.find({
-            $or: or,
-            fcmToken: { $exists: true, $nin: [null, ""] },
-        })
-            .select("+fcmToken")
-            .lean();
+        const hostAvatar = resolveUserPhotoUrl(host?.photoUrl) || "";
+        const hostName = host?.name || "Someone";
+        const fcmPayload = yoloLiveTalkPayload({
+            hostName,
+            hostAvatar,
+            roomId,
+            hostUserId: userId,
+            roomTitle: roomTitle || "",
+        });
+        if (title) fcmPayload.title = title;
+        if (body) fcmPayload.body = body;
 
-        const tokens = users.map((u) => u.fcmToken).filter(Boolean);
+        const { tokens, eligibleIds } = await collectEligibleFollowerTokens(
+            followers,
+            fcmPayload,
+            String(userId),
+            null,
+        );
+        if (!tokens.length) return 0;
+
         let sent = 0;
         const CHUNK = 500;
         for (let i = 0; i < tokens.length; i += CHUNK) {
             const batch = tokens.slice(i, i + CHUNK);
-            await sendMulticastPush(batch, {
-                title,
-                body,
-                link: String(url),
-                type: "YOLO_LIVE",
-            });
+            await sendMulticastPush(batch, fcmPayload);
             sent += batch.length;
         }
+
+        await persistInboxBatch(eligibleIds, {
+            type: fcmPayload.type,
+            title: fcmPayload.title,
+            body: fcmPayload.body,
+            route: fcmPayload.route,
+            link: fcmPayload.link,
+            imageUrl: fcmPayload.imageUrl,
+            senderId: String(userId),
+            meta: { roomId: String(roomId) },
+        });
 
         if (!IS_PROD) console.log(`[Retention] 🎙️ YOLO_LIVE push → ${sent} device(s), room ${roomId}`);
         return sent;
@@ -204,24 +447,18 @@ export const notifyPKBattleFollowersPush = async (data = {}) => {
         console.log(
             `[Retention] ⚔️ notifyPKBattleFollowersPush ▶️ | roomId=${roomId} | hostA=${hostA} | hostB=${hostB}`,
         );
-        if (!roomId || !hostA || !hostB || String(hostA) === String(hostB)) {
-            console.log(`[Retention] ⚔️ notifyPKBattleFollowersPush ⛔ skipped — invalid roomId or hosts`);
+        if (!roomId || !hostA) {
+            console.log(`[Retention] ⚔️ notifyPKBattleFollowersPush ⛔ skipped — invalid roomId or hostA`);
             return 0;
         }
+        const effectiveHostB = hostB && String(hostB) !== String(hostA) ? String(hostB) : String(hostA);
 
-        const path = `/pk-battle/${String(roomId)}`;
+        const path = pkBattleRoute(roomId);
         const linkStr = String(path);
         const urlStr  = String(path);
 
-        const hosts = [...new Set([String(hostA), String(hostB)])];
-        const followDocs = await YoloFollow.find({ following: { $in: hosts } }, "follower").lean();
-        const followerIds = [
-            ...new Set(
-                followDocs
-                    .map((d) => d.follower)
-                    .filter((id) => id && !hosts.includes(String(id))),
-            ),
-        ];
+        const hosts = [...new Set([String(hostA), effectiveHostB])];
+        const followerIds = await collectFollowerUserIdsForHosts(hosts, { excludeIds: hosts });
         if (!followerIds.length) {
             console.log(`[Retention] ⚔️ notifyPKBattleFollowersPush 📭 no followers for either host`);
             return 0;
@@ -238,32 +475,62 @@ export const notifyPKBattleFollowersPush = async (data = {}) => {
         if (!or.length) return 0;
 
         const users = await User.find({
-            $or: or,
-            fcmToken: { $exists: true, $nin: [null, ""] },
+            $and: [
+                { $or: or },
+                {
+                    $or: [
+                        { fcmToken: { $exists: true, $nin: [null, ""] } },
+                        { fcmTokens: { $exists: true, $ne: {} } },
+                    ],
+                },
+            ],
         })
-            .select("+fcmToken")
+            .select("+fcmToken +fcmTokens notificationPrefs following")
             .lean();
 
-        const tokenSet = new Set(users.map((u) => u.fcmToken).filter(Boolean));
-        const uniqueTokens = [...tokenSet];
+        const vsLabel =
+            typeof title === "string" && title.includes(" vs ")
+                ? title.replace(/\s*—.*$/, "").trim()
+                : null;
+        const fcmPayload = pkBattleLivePayload({
+            hostName: "Host",
+            hostAvatar: "",
+            roomId,
+            hostUserId: hostA,
+            vsLabel,
+        });
+        fcmPayload.link = linkStr;
+        fcmPayload.route = urlStr;
+        if (title) fcmPayload.title = title;
+        if (body) fcmPayload.body = body;
+
+        const { expandExcludeUserIds, filterUsersExcludingActors } = await import(
+            "../utils/pushActorExclusion.js"
+        );
+        const hostExclude = await expandExcludeUserIds(hosts);
+        const eligibleUsers = filterUsersExcludingActors(users, hostExclude);
+
+        const uniqueTokens = [];
+        const tokenSet = new Set();
+        for (const u of eligibleUsers) {
+            if (!recipientAllowsActivity(u, fcmPayload, hostA)) continue;
+            for (const t of collectFcmTokensFromLeanUser(u)) {
+                if (!tokenSet.has(t)) {
+                    tokenSet.add(t);
+                    uniqueTokens.push(t);
+                }
+            }
+        }
         if (!uniqueTokens.length) {
             console.log(`[Retention] ⚔️ notifyPKBattleFollowersPush 📭 no FCM tokens`);
             return 0;
         }
 
-        const pushTitle = title || "PK Battle Live! ⚔️";
-        const pushBody  = body  || "Two creators are live — tap to watch.";
-
         const CHUNK = 500;
         let sent = 0;
         for (let i = 0; i < uniqueTokens.length; i += CHUNK) {
             const batch = uniqueTokens.slice(i, i + CHUNK);
-            await sendMulticastPush(batch, {
-                title: pushTitle,
-                body: pushBody,
-                link: linkStr,
-                type: "PK_BATTLE",
-            });
+            await sendMulticastPush(batch, fcmPayload);
             sent += batch.length;
         }
 
@@ -307,7 +574,7 @@ export const notifyClassroomStudentsPush = async (data = {}) => {
             return 0;
         }
 
-        const path = `/classroom/${String(roomId)}`;
+        const path = classroomRoute(roomId);
         const linkStr = String(path);
         const urlStr  = String(path);
 
@@ -322,10 +589,17 @@ export const notifyClassroomStudentsPush = async (data = {}) => {
         if (!or.length) return 0;
 
         const users = await User.find({
-            $or: or,
-            fcmToken: { $exists: true, $nin: [null, ""] },
+            $and: [
+                { $or: or },
+                {
+                    $or: [
+                        { fcmToken: { $exists: true, $nin: [null, ""] } },
+                        { fcmTokens: { $exists: true, $ne: {} } },
+                    ],
+                },
+            ],
         })
-            .select("+fcmToken")
+            .select("+fcmToken +fcmTokens notificationPrefs")
             .lean();
 
         const tokenSet = new Set(users.map((u) => u.fcmToken).filter(Boolean));
@@ -363,35 +637,64 @@ export const notifyClassroomStudentsPush = async (data = {}) => {
 
 const _runInactivityCheck = async () => {
     try {
+        if (!(await isAutomationEnabled("inactivity"))) return;
+
+        const autoCfg = await getNotificationAutomationConfig();
+        const inactivityCfg = autoCfg?.inactivity || {};
+
         const now       = Date.now();
         const h24       = 24 * 60 * 60 * 1000;
         const h26       = 26 * 60 * 60 * 1000;
         const from      = new Date(now - h26);
         const to        = new Date(now - h24);
 
-        // Find users who last updated their record between 24–26 hours ago
-        // (updatedAt is a reliable proxy for last activity — login, exam, profile update)
+        // Users inactive 24–26h by lastActive (heartbeat + exam + login touch this field)
         const users = await User.find({
-            updatedAt:  { $gte: from, $lte: to },
-            fcmToken:   { $exists: true, $nin: [null, ""] },
+            lastActive: { $gte: from, $lte: to },
+            $or: [
+                { fcmToken: { $exists: true, $nin: [null, ""] } },
+                { "fcmTokens.0": { $exists: true } },
+            ],
         })
-        .select("+fcmToken name")
+        .select("+fcmToken +fcmTokens name feedStreak")
         .limit(500)
         .lean();
 
         if (users.length === 0) return;
 
         await Promise.all(
-            users.map((u) =>
-                u.fcmToken
-                    ? sendPushNotification(u.fcmToken, {
-                          title: `${u.name?.split(" ")[0] || "Hey"} Bhay, we missed you! 🩺`,
-                          body: "New Radiotherapy mock tests are waiting for you. Level up now!",
-                          link: "/mocks",
-                          type: "inactivity",
-                      })
-                    : Promise.resolve(),
-            ),
+            users.map(async (u) => {
+                const tokens = collectFcmTokensFromLeanUser(u);
+                if (tokens.length === 0) return;
+                const streakLine =
+                    (u.feedStreak || 0) > 0
+                        ? `Your ${u.feedStreak}-day streak is waiting — come back!`
+                        : (inactivityCfg.body || "New exam practice and challenges are waiting — come back!");
+                const firstName = u.name?.split(" ")[0] || "Hey";
+                const title = renderAutomationText(
+                    inactivityCfg.title || "{name}, we missed you! 🩺",
+                    { name: firstName },
+                );
+                await Promise.all(
+                    tokens.map((token) =>
+                        sendPushNotification(token, {
+                            title,
+                            body: streakLine,
+                            link: ROUTES.mocks,
+                            route: ROUTES.mocks,
+                            type: "inactivity",
+                        }),
+                    ),
+                );
+                void persistInboxForUser(u._id, {
+                    type: "inactivity",
+                    title,
+                    body: streakLine,
+                    message: streakLine,
+                    link: ROUTES.mocks,
+                    route: ROUTES.mocks,
+                }).catch(() => {});
+            }),
         );
 
         if (!IS_PROD) console.log(`[Retention:Inactivity] ✅ Sent to ${users.length} inactive users`);
@@ -404,17 +707,36 @@ const _runInactivityCheck = async () => {
 
 const _runDailyRewardPush = async () => {
     try {
-        const payload = {
-            title:    "🎁 Your daily 10 AIPC Coins are ready!",
-            body:     "Don't let your streak break. Claim your reward now!",
-            link:     "/wallet",
-            type:     "daily_reward",
-        };
+        if (!(await isAutomationEnabled("dailyReward"))) return;
+
+        const autoCfg = await getNotificationAutomationConfig();
+        const cfg = autoCfg?.dailyReward || {};
+        const payload = dailySilverCoinPayload();
+        if (cfg.title) payload.title = cfg.title;
+        if (cfg.body) payload.body = cfg.body;
 
         const count = await broadcastAIPCNotification(payload);
         if (!IS_PROD) console.log(`[Retention:DailyReward] ✅ Sent to ${count} users`);
     } catch (err) {
         console.warn("[Retention:DailyReward] cron error:", err.message);
+    }
+};
+
+/** Evening gold loot / promo nudge — 6:30 PM IST */
+const _runGoldLootPromoPush = async () => {
+    try {
+        if (!(await isAutomationEnabled("goldLoot"))) return;
+
+        const autoCfg = await getNotificationAutomationConfig();
+        const cfg = autoCfg?.goldLoot || {};
+        const payload = goldLootPromoPayload();
+        if (cfg.title) payload.title = cfg.title;
+        if (cfg.body) payload.body = cfg.body;
+
+        const count = await broadcastAIPCNotification(payload);
+        if (!IS_PROD) console.log(`[Retention:GoldLoot] ✅ Sent to ${count} users`);
+    } catch (err) {
+        console.warn("[Retention:GoldLoot] cron error:", err.message);
     }
 };
 
@@ -427,10 +749,11 @@ const _runDailyRewardPush = async () => {
  * @param {{ title: string, location?: string, deadline?: string, link?: string }} jobData
  */
 export const notifyNewJobPosted = async (jobData = {}) => {
-    const { title: jobTitle = "Radiotherapy Technologist", location = "India", link = "/jobs" } = jobData;
+    const { title: jobTitle, location = "India", link = "/jobs" } = jobData;
+    if (!jobTitle || !String(jobTitle).trim()) return;
 
     await broadcastAIPCNotification({
-        title:    `🚨 New Vacancy! ${jobTitle}`,
+        title:    `🚨 New Vacancy! ${String(jobTitle).trim()}`,
         body:     `Post open in ${location}. Apply before the deadline!`,
         link,
         type:     "job_alert",
@@ -454,7 +777,8 @@ export const notifyBattleStarted = async ({ hostName, roomId, topic, excludeUser
         body:     topic
             ? `Topic: ${topic} — Join and win coins!`
             : "Join the battle now and compete for glory!",
-        link:     `/live-room/${roomId}`,
+        link:     pkBattleRoute(roomId),
+        route:    pkBattleRoute(roomId),
         type:     "battle_alert",
     }, excludeUserId || null);
 };
@@ -512,9 +836,65 @@ export const startRetentionEngine = () => {
         })
     );
 
+    // Gold loot promo — 6:30 PM IST (13:00 UTC)
+    _retentionCronTasks.push(
+        cron.schedule("0 13 * * *", _runGoldLootPromoPush, {
+            timezone: "Asia/Kolkata",
+            name: "retention:gold-loot",
+        })
+    );
+
+    // Study Journey — morning goal 6:30 AM IST
+    _retentionCronTasks.push(
+        cron.schedule("30 6 * * *", () => runMorningGoalPush().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "study-journey:morning",
+        })
+    );
+
+    // Study Journey — 11 PM rescue IST
+    _retentionCronTasks.push(
+        cron.schedule("0 23 * * *", () => runRescuePush().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "study-journey:rescue",
+        })
+    );
+
+    // Prep daily logs for active users — 5:45 AM IST
+    _retentionCronTasks.push(
+        cron.schedule("15 5 * * *", () => runDailyLogPrep().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "study-journey:prep",
+        })
+    );
+
+    // Study Journey — hourly engagement (staggered :15 to avoid stacking with other :00 crons)
+    _retentionCronTasks.push(
+        cron.schedule("15 * * * *", () => runHourlyEngagementPush().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "study-journey:hourly-engagement",
+        })
+    );
+
+    _retentionCronTasks.push(
+        cron.schedule("10 * * * *", () => runTimetableSlotPush().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "study-journey:timetable-slot",
+        })
+    );
+
+    _retentionCronTasks.push(
+        cron.schedule("0,30 * * * *", () => runFocusGuardMidSlotCheck().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "focus-guard:mid-slot",
+        })
+    );
+
     console.log("🧠 [RetentionEngine] ✅ Cron jobs scheduled:");
     console.log("   ├── Inactivity check  : every 2 hours");
-    console.log("   └── Daily reward push : 8:00 AM IST daily");
+    console.log("   ├── Silver daily push : 8:00 AM IST");
+    console.log("   ├── Gold loot promo   : 6:30 PM IST");
+    console.log("   ├── Study Journey     : morning 6:30 / rescue 11 PM / hourly engagement / prep 5:45 AM IST");
 };
 
 /** Stops cron tasks and releases references (graceful shutdown / avoid duplicate timers). */

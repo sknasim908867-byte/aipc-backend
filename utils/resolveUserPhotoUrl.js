@@ -29,4 +29,11 @@ export function resolveUserPhotoUrl(url) {
     return `${apiBase}/${path}`;
 }
 
+/** Mobile clients: absolute URL or empty (never send default placeholder as a real photo). */
+export function publicUserPhotoUrl(url) {
+    const resolved = resolveUserPhotoUrl(url);
+    if (!resolved || resolved.includes("default-avatar")) return "";
+    return resolved;
+}
+
 export { DEFAULT_AVATAR };

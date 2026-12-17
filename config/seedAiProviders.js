@@ -2,9 +2,9 @@ import AiProviderConfig from '../models/AiProviderConfig.js';
 
 const DEFAULT_PROVIDERS = [
     { providerName: 'Groq', order: 1, isActive: true, errorCount: 0, reportCount: 0 },
-    { providerName: 'Gemini', order: 2, isActive: true, errorCount: 0, reportCount: 0 },
-    { providerName: 'OpenRouter', order: 3, isActive: true, errorCount: 0, reportCount: 0 },
-    { providerName: 'SambaNova', order: 4, isActive: true, errorCount: 0, reportCount: 0 },
+    { providerName: 'OpenRouter', order: 2, isActive: true, errorCount: 0, reportCount: 0 },
+    { providerName: 'SambaNova', order: 3, isActive: true, errorCount: 0, reportCount: 0 },
+    { providerName: 'Gemini', order: 4, isActive: true, errorCount: 0, reportCount: 0 },
 ];
 
 /**
@@ -15,5 +15,5 @@ export async function seedAiProvidersIfEmpty() {
     if (count > 0) return;
 
     await AiProviderConfig.insertMany(DEFAULT_PROVIDERS);
-    console.log('🌱 [seedAiProviders] AiProviderConfig was empty — seeded Groq → Gemini → OpenRouter → SambaNova.');
+    console.log('🌱 [seedAiProviders] AiProviderConfig was empty — seeded Groq → OpenRouter → SambaNova → Gemini.');
 }

@@ -7,14 +7,18 @@ import axios from "axios";
 import crypto from "crypto";
 import redis, { REDIS_CONFIG } from "../config/redis.js";
 import { AUTO_KNOWLEDGE_REDIS_KEY } from "../config/guideAutoKnowledgeKey.js";
-import { collectEnvKeys } from "./ApiKeyRotator.js";
+import { collectTextGeminiKeys, getGeminiImageOnlyKeys } from "./ApiKeyRotator.js";
 import { isGuideWaterfallConfigured, runGuideWaterfall } from "./aipcGuideWaterfall.js";
 import { isSupportChatConfigured, runSupportChatWaterfall } from "./supportChatWaterfall.js";
 import { getAppSettingsLeanCached } from "./appSettingsCache.js";
 import { geminiDefaultModel } from "../config/aiConfig.js";
 
 function primaryGeminiKey() {
-    return collectEnvKeys("GEMINI_KEY")[0] || process.env.GEMINI_API_KEY || "";
+    const fromPool = collectTextGeminiKeys()[0];
+    if (fromPool) return fromPool;
+    const legacy = String(process.env.GEMINI_API_KEY || "").trim();
+    const imageKeys = new Set(getGeminiImageOnlyKeys());
+    return legacy && !imageKeys.has(legacy) ? legacy : "";
 }
 
 const GEMINI_API_KEY = primaryGeminiKey();

@@ -5,6 +5,9 @@ import StoryView from "../models/StoryView.js";
 import Post from "../models/Post.js";
 import UserBehavior from "../models/UserBehavior.js";
 import User from "../models/userModel.js";
+import DailyExamPushBatch from "../models/DailyExamPushBatch.js";
+import PushEngagementEvent from "../models/PushEngagementEvent.js";
+import { deleteFromR2 } from "../config/storage.js";
 import {
     purgeStoryMediaFromR2,
     deleteFileFromR2,
@@ -20,6 +23,49 @@ let r2OrphanCleanupTask = null;
 
 /** Log R2 ListBucket permission failure at most once per process (avoid daily noise). */
 let r2OrphanListDeniedLogged = false;
+
+/** @type {import("node-cron").ScheduledTask | null} */
+let pushBannerCleanupTask = null;
+/** @type {import("node-cron").ScheduledTask | null} */
+let feedDemoPurgeTask = null;
+/** @type {import("node-cron").ScheduledTask | null} */
+let oldFeedRetentionTask = null;
+/** @type {import("node-cron").ScheduledTask | null} */
+let expiredFeedHardDeleteTask = null;
+
+const PUSH_BANNER_RETENTION_DAYS = Math.max(30, Number(process.env.PUSH_BANNER_RETENTION_DAYS || 90));
+
+/** Delete push banner R2 files + Mongo batches/events older than 90 days. */
+async function runPushBanner90DayCleanup() {
+    const cutoff = new Date(Date.now() - PUSH_BANNER_RETENTION_DAYS * 86400000);
+    let r2Deleted = 0;
+    let batchDeleted = 0;
+
+    const cursor = DailyExamPushBatch.find({ createdAt: { $lt: cutoff } })
+        .select("imageUrl")
+        .lean()
+        .cursor();
+
+    for await (const batch of cursor) {
+        if (batch.imageUrl && String(batch.imageUrl).includes("push-banners/")) {
+            const ok = await deleteFromR2(batch.imageUrl);
+            if (ok) r2Deleted += 1;
+        }
+    }
+
+    const batchRes = await DailyExamPushBatch.deleteMany({ createdAt: { $lt: cutoff } });
+    batchDeleted = batchRes.deletedCount || 0;
+
+    const eventRes = await PushEngagementEvent.deleteMany({ createdAt: { $lt: cutoff } });
+
+    if (batchDeleted || r2Deleted || eventRes.deletedCount) {
+        console.log(
+            `[cron/push-banner] Purged ${batchDeleted} batch(es), ${r2Deleted} R2 file(s), ` +
+            `${eventRes.deletedCount || 0} engagement event(s) older than ${PUSH_BANNER_RETENTION_DAYS} days.`,
+        );
+    }
+    return { batchDeleted, r2Deleted, eventsDeleted: eventRes.deletedCount || 0 };
+}
 
 async function runExpiredStoryCleanup() {
     const now = new Date();
@@ -204,47 +250,56 @@ let studyJourneyPurgeTask = null;
 
 
 /**
- * Daily 02:00 UTC: delete FeedPost + Post records that belong to soft-deleted accounts,
- * and remove their StoryView records. Prevents ghost data from deleted users appearing
- * in feeds, story trays, or engagement stats.
+ * Daily 02:00 UTC: no-op — deleted users' posts/stories stay in DB.
+ * Feed hides them via accountDeletedAt checks on the author at read time.
  */
 async function runDeletedUserFeedCleanup() {
-    const deletedUsers = await User.find(
-        { accountDeletedAt: { $ne: null } },
-        { _id: 1 },
-    )
-        .limit(1000)
-        .lean();
-
-    if (!deletedUsers.length) return;
-
-    const deletedIds = deletedUsers.map((u) => u._id);
-
-    const [fpResult, postResult, viewResult] = await Promise.allSettled([
-        FeedPost.deleteMany({ userId: { $in: deletedIds } }),
-        Post.updateMany(
-            { author: { $in: deletedIds }, isDeleted: false },
-            { $set: { isDeleted: true, isHidden: true } },
-        ),
-        StoryView.deleteMany({ viewerId: { $in: deletedIds } }),
-    ]);
-
-    const fpDel = fpResult.value?.deletedCount ?? 0;
-    const postUpd = postResult.value?.modifiedCount ?? 0;
-    const viewDel = viewResult.value?.deletedCount ?? 0;
-
-    if (fpDel || postUpd || viewDel) {
-        console.log(
-            `[cron/deleted-cleanup] FeedPosts removed: ${fpDel}, Posts hidden: ${postUpd}, ` +
-            `StoryViews removed: ${viewDel} (${deletedIds.length} deleted accounts).`,
-        );
-    }
+    /* intentionally empty */
 }
 
 /**
  * Daily 03:00 UTC: remove UserBehavior records older than 60 days.
  * Keeps the behavior collection lean so feed-ranking queries stay fast.
  */
+async function runDemoFeedPurge() {
+    try {
+        const { runFeedDemoPurge } = await import("../services/purgeFeedDemoDataService.js");
+        const result = await runFeedDemoPurge({ mode: "demo" });
+        if (result.deleted?.posts || result.deleted?.feedPosts) {
+            console.log(
+                `[cron/demo-feed] Removed ${result.deleted.posts} post(s), ` +
+                `${result.deleted.feedPosts} FeedPost row(s).`,
+            );
+        }
+    } catch (e) {
+        console.error("[cron/demo-feed] Purge error:", e?.message || e);
+    }
+}
+
+async function runOldFeedRetentionCleanup() {
+    try {
+        const { runOldFeedRetentionPurge } = await import("../services/oldFeedRetentionService.js");
+        const result = await runOldFeedRetentionPurge();
+        if (result.deleted?.posts) {
+            console.log(
+                `[cron/feed-retention] Removed ${result.deleted.posts} post(s) older than ` +
+                `${result.retentionDays}d (kept youtube + note_share).`,
+            );
+        }
+    } catch (e) {
+        console.error("[cron/feed-retention] Purge error:", e?.message || e);
+    }
+}
+
+async function runExpiredFeedHardDeleteJob() {
+    try {
+        const { runExpiredFeedHardDelete } = await import("../services/expiredFeedHardDeleteService.js");
+        await runExpiredFeedHardDelete();
+    } catch (e) {
+        console.error("[cron/expired-hard-delete] Purge error:", e?.message || e);
+    }
+}
+
 async function runOldBehaviorCleanup() {
     const cutoff = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
     try {
@@ -350,10 +405,52 @@ export function startStoryCleanupCron() {
             { timezone: "UTC" }
         );
     }
+    if (!pushBannerCleanupTask) {
+        pushBannerCleanupTask = cron.schedule(
+            "30 4 * * *",
+            () => {
+                runPushBanner90DayCleanup().catch((e) => {
+                    console.error("[cron/push-banner] Job error:", e?.message || e);
+                });
+            },
+            { timezone: "UTC" }
+        );
+    }
+    if (!feedDemoPurgeTask) {
+        feedDemoPurgeTask = cron.schedule(
+            "15 2 * * *",
+            () => {
+                runDemoFeedPurge().catch(() => {});
+            },
+            { timezone: "UTC" }
+        );
+    }
+    if (!oldFeedRetentionTask) {
+        oldFeedRetentionTask = cron.schedule(
+            "45 3 * * *",
+            () => {
+                runOldFeedRetentionCleanup().catch(() => {});
+            },
+            { timezone: "UTC" }
+        );
+    }
+    if (!expiredFeedHardDeleteTask) {
+        expiredFeedHardDeleteTask = cron.schedule(
+            "15 1 * * *",
+            () => {
+                runExpiredFeedHardDeleteJob().catch((e) => {
+                    console.error("[cron/expired-hard-delete] Job error:", e?.message || e);
+                });
+            },
+            { timezone: "Asia/Kolkata" }
+        );
+    }
     console.log(
-        "⏰ [cron] Story cleanup (hourly) · Deleted-user feed cleanup (02:00 UTC) · " +
-        "Behavior cleanup (03:00 UTC) · Orphan FeedPost cleanup (03:30 UTC) · " +
-        "Study Journey purge (04:00 UTC) · R2 orphan scan (05:30 UTC) scheduled."
+        "⏰ [cron] Story cleanup (hourly) · Demo feed purge (02:15 UTC) · " +
+        "Expired feed hard-delete (01:15 IST) · " +
+        "Deleted-user feed cleanup (02:00 UTC) · Behavior cleanup (03:00 UTC) · " +
+        "Feed 120d retention (03:45 UTC) · Orphan FeedPost cleanup (03:30 UTC) · " +
+        "Study Journey purge (04:00 UTC) · Push banner 90d purge (04:30 UTC) · R2 orphan scan (05:30 UTC) scheduled."
     );
 }
 
@@ -368,6 +465,14 @@ export function stopStoryCleanupCron() {
     oldBehaviorCleanupTask = null;
     studyJourneyPurgeTask?.stop();
     studyJourneyPurgeTask = null;
+    pushBannerCleanupTask?.stop();
+    pushBannerCleanupTask = null;
+    feedDemoPurgeTask?.stop();
+    feedDemoPurgeTask = null;
+    oldFeedRetentionTask?.stop();
+    oldFeedRetentionTask = null;
+    expiredFeedHardDeleteTask?.stop();
+    expiredFeedHardDeleteTask = null;
 }
 
 /** Admin-triggered runs — same logic as cron jobs (safe to call manually). */
@@ -377,4 +482,8 @@ export {
     runOldBehaviorCleanup,
     runOrphanFeedPostCleanup,
     runOrphanR2StoriesCleanup,
+    runPushBanner90DayCleanup,
+    runDemoFeedPurge,
+    runOldFeedRetentionCleanup,
+    runExpiredFeedHardDeleteJob,
 };

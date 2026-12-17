@@ -31,6 +31,8 @@ const userBehaviorSchema = new mongoose.Schema(
                 "mcq_correct",
                 "mcq_wrong",
                 "watchTime",
+                "deep_learning",
+                "image_fullscreen",
             ],
             index: true,
         },
@@ -46,6 +48,8 @@ const userBehaviorSchema = new mongoose.Schema(
                 "mcq_correct",
                 "mcq_wrong",
                 "watchTime",
+                "deep_learning",
+                "image_fullscreen",
             ],
             index: true,
         },
@@ -61,6 +65,8 @@ const userBehaviorSchema = new mongoose.Schema(
 
 userBehaviorSchema.index({ userId: 1, createdAt: -1 });
 userBehaviorSchema.index({ userId: 1, categoryTag: 1, createdAt: -1 });
+userBehaviorSchema.index({ postId: 1, createdAt: -1 });
+userBehaviorSchema.index({ postId: 1, userId: 1, createdAt: -1 });
 
 const UserBehavior =
     feedDB.models.UserBehavior || feedDB.model("UserBehavior", userBehaviorSchema, "useractions");

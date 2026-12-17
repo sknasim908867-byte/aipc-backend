@@ -19,6 +19,7 @@ import {
     requestBattle,
     acceptBattle,
     declineBattle,
+    submitBattleResult,
 } from "../controllers/pkBattleController.js";
 
 const router = express.Router();
@@ -49,6 +50,9 @@ router.get("/history",  protect, readLimiter,  getBattleHistory);
 router.post("/request", protect, writeLimiter, requestBattle);
 
 // ── PROTECTED — dynamic sub-resource paths ────────────────────────────────────
+
+// POST /pk-battles/:id/submit   → record exam score (completes when both submitted)
+router.post("/:id/submit",  protect, writeLimiter, submitBattleResult);
 
 // POST /pk-battles/:id/accept   → opponent accepts
 router.post("/:id/accept",  protect, writeLimiter, acceptBattle);

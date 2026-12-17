@@ -14,7 +14,7 @@ import url from 'url';
 const gzipAsync = promisify(gzip);
 
 /** v2: includes engagementManualOverride + resolved auto vs manual caps */
-const ADS_SETTINGS_REDIS_KEY = `${REDIS_CONFIG.PREFIXES.CACHE}ads:settings:v2`;
+const ADS_SETTINGS_REDIS_KEY = `${REDIS_CONFIG.PREFIXES.CACHE}ads:settings:v3`;
 /** Long TTL — bust immediately on admin PUT; keeps DB cold under high fan-out. */
 const ADS_SETTINGS_REDIS_TTL_SEC = REDIS_CONFIG.TTL.DEFAULT;
 
@@ -24,6 +24,10 @@ const AD_SETTINGS_FIELDS = [
     "interstitialEnabled",
     "interstitialFrequency",
     "nativeEnabled",
+    "feedInterstitialEnabled",
+    "feedInterstitialStartAfterPosts",
+    "feedInterstitialEveryNPosts",
+    "feedInterstitialMinGapSeconds",
     "rewardLimitPerDay",
     "globalAdsActive",
     "engagementManualOverride",
@@ -79,6 +83,17 @@ function sanitizeInHousePromotions(raw) {
 const AUTO_INTERSTITIAL_MIN = 10;
 const AUTO_REWARD_PER_DAY = 10;
 
+/** Bump when public `settings` shape changes — stale Redis payloads are ignored. */
+const ADS_SETTINGS_CACHE_SCHEMA = 4;
+
+function isFreshAdsSettingsCache(settings) {
+    return (
+        settings &&
+        typeof settings === "object" &&
+        settings._cacheSchema === ADS_SETTINGS_CACHE_SCHEMA
+    );
+}
+
 function toPublicSettings(doc) {
     if (!doc) return null;
     const o = typeof doc.toObject === "function" ? doc.toObject() : doc;
@@ -105,17 +120,31 @@ function toPublicSettings(doc) {
         : AUTO_REWARD_PER_DAY;
 
     return {
-        appOpenEnabled: o.appOpenEnabled,
-        bannerEnabled: o.bannerEnabled,
+        appOpenEnabled: o.appOpenEnabled !== false,
+        bannerEnabled: o.bannerEnabled !== false,
         interstitialEnabled: o.interstitialEnabled !== false,
         interstitialFrequency,
-        nativeEnabled: o.nativeEnabled,
+        nativeEnabled: o.nativeEnabled !== false,
+        feedInterstitialEnabled: o.feedInterstitialEnabled !== false,
+        feedInterstitialStartAfterPosts: Math.max(
+            1,
+            Math.min(50, Number(o.feedInterstitialStartAfterPosts) || 3),
+        ),
+        feedInterstitialEveryNPosts: Math.max(
+            1,
+            Math.min(50, Number(o.feedInterstitialEveryNPosts) || 4),
+        ),
+        feedInterstitialMinGapSeconds: Math.max(
+            10,
+            Math.min(600, Number(o.feedInterstitialMinGapSeconds) || 45),
+        ),
         rewardLimitPerDay,
-        globalAdsActive: o.globalAdsActive,
+        globalAdsActive: o.globalAdsActive !== false,
         engagementManualOverride,
         engagementDraftInterstitial,
         engagementDraftReward,
         inHousePromotionsEnabled: o.inHousePromotionsEnabled !== false,
+        _cacheSchema: ADS_SETTINGS_CACHE_SCHEMA,
     };
 }
 
@@ -163,6 +192,7 @@ export const getInHousePromotion = async (req, res) => {
 
         const doc = await AdSettings.findOne({ key: "global" }).lean();
         if (!doc || doc.globalAdsActive === false || doc.inHousePromotionsEnabled === false) {
+            res.set("Cache-Control", "private, no-store");
             return res.json({ success: true, promotion: null });
         }
 
@@ -175,6 +205,7 @@ export const getInHousePromotion = async (req, res) => {
                 (p.placement === placement || p.placement === "global"),
         );
         if (candidates.length === 0) {
+            res.set("Cache-Control", "private, no-store");
             return res.json({ success: true, promotion: null });
         }
 
@@ -208,7 +239,10 @@ export const getInHousePromotion = async (req, res) => {
         });
 
         candidates.sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0));
-        if (candidates.length === 0) return res.json({ success: true, promotion: null, promotions: [] });
+        if (candidates.length === 0) {
+            res.set("Cache-Control", "private, no-store");
+            return res.json({ success: true, promotion: null, promotions: [] });
+        }
 
         const rawLimit = parseInt(req.query.limit, 10);
         const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 10) : 1;
@@ -226,6 +260,7 @@ export const getInHousePromotion = async (req, res) => {
             body: String(p.body || "").trim(),
         });
 
+        res.set("Cache-Control", "private, no-store");
         res.json({
             success: true,
             promotion: mapPromo(selected[0]),
@@ -267,12 +302,14 @@ export const getAdSettings = async (req, res) => {
                     } catch (_) {}
                 }
             }
-            if (settings && typeof settings === "object") {
+            if (isFreshAdsSettingsCache(settings)) {
                 if (process.env.NODE_ENV !== "production") {
                     console.log(
                         `[getAdSettings] s=cache ${Date.now() - t0}ms globalAdsActive=${settings?.globalAdsActive}`,
                     );
                 }
+                // Hybrid spike path: nginx SSD + superCache L1/L2; admin save busts Redis + superCache.
+                res.set("Cache-Control", "public, max-age=30, s-maxage=120, stale-while-revalidate=60");
                 return res.json({
                     success: true,
                     s: "cache",
@@ -306,6 +343,7 @@ export const getAdSettings = async (req, res) => {
                 `[getAdSettings] s=db ${Date.now() - t0}ms globalAdsActive=${settings?.globalAdsActive}`,
             );
         }
+        res.set("Cache-Control", "public, max-age=30, s-maxage=120, stale-while-revalidate=60");
         res.json({ success: true, s: "db", settings });
     } catch (e) {
         console.error(
@@ -353,6 +391,31 @@ export const updateAdSettings = async (req, res) => {
 
         if (patch.inHousePromotionsEnabled !== undefined) {
             patch.inHousePromotionsEnabled = Boolean(patch.inHousePromotionsEnabled);
+        }
+
+        if (patch.feedInterstitialEnabled !== undefined) {
+            patch.feedInterstitialEnabled = Boolean(patch.feedInterstitialEnabled);
+        }
+
+        if (patch.feedInterstitialStartAfterPosts !== undefined) {
+            patch.feedInterstitialStartAfterPosts = Math.max(
+                1,
+                Math.min(50, Number(patch.feedInterstitialStartAfterPosts) || 3),
+            );
+        }
+
+        if (patch.feedInterstitialEveryNPosts !== undefined) {
+            patch.feedInterstitialEveryNPosts = Math.max(
+                1,
+                Math.min(50, Number(patch.feedInterstitialEveryNPosts) || 4),
+            );
+        }
+
+        if (patch.feedInterstitialMinGapSeconds !== undefined) {
+            patch.feedInterstitialMinGapSeconds = Math.max(
+                10,
+                Math.min(600, Number(patch.feedInterstitialMinGapSeconds) || 45),
+            );
         }
 
         if (Array.isArray(req.body.inHousePromotions)) {

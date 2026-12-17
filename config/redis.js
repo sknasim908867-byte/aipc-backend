@@ -4,10 +4,12 @@
  * ============================================================
  * Author       : Nasim Bhay (System Architect)
  *
- * Failover Order (strict priority):
- *   1. REDIS_URL_1     — Upstash Cloud ID 1  (primary)
- *   2. REDIS_URL_2     — Upstash Cloud ID 2  (aipc2)
- *   3. REDIS_LOCAL_URL — Local Redis          (last resort)
+ * Failover Order (default — VPS production):
+ *   1. REDIS_LOCAL_URL — Local Redis on 127.0.0.1 (fast, no Upstash quota)
+ *   2. REDIS_URL_1/2/3 — Upstash cloud (fallback when local is down)
+ *
+ * Set REDIS_LOCAL_FIRST=0 to use cloud-first (legacy order).
+ * Set REDIS_LOCAL_ONLY=1 to skip cloud nodes entirely (local must be up).
  *
  * Race-Condition Guard:
  *   Errors matching "Stream isn't writeable" or
@@ -77,8 +79,12 @@ const clientToNodeIndex = new WeakMap();
  */
 function shouldTriggerOperationalFailover(err) {
     if (!err) return false;
-    if (err instanceof ReplyError) return true;
     const msg = String(err.message || "");
+    // Client-side command bugs — failing over every node makes things worse, not better.
+    if (/syntax error/i.test(msg)) return false;
+    if (/unknown command/i.test(msg)) return false;
+    if (/wrong type/i.test(msg)) return false;
+    if (err instanceof ReplyError) return true;
     if (/max requests limit exceeded/i.test(msg)) return true;
     if (/limit exceeded/i.test(msg)) return true;
     if (/OOM\b/i.test(msg) || /\bout of memory\b/i.test(msg)) return true;
@@ -225,12 +231,34 @@ export const REDIS_CONFIG = {
 // NODE PRIORITY LIST  (undefined URLs are skipped)
 // ============================================================
 
-const REDIS_NODES = [
-    { label: "Cloud ID 1 (Upstash aipc)",  url: process.env.REDIS_URL_1 },
-    { label: "Cloud ID 2 (Upstash aipc2)", url: process.env.REDIS_URL_2 },
-    { label: "Cloud ID 3 (Upstash aipc3)", url: process.env.REDIS_URL_3 },
-    { label: "Local Redis",                url: process.env.REDIS_LOCAL_URL },
-].filter(n => Boolean(n.url));
+function buildRedisNodeList() {
+    let localUrl = String(process.env.REDIS_LOCAL_URL || "").trim();
+    if (!localUrl && String(process.env.REDIS_HOST || "").trim()) {
+        const host = String(process.env.REDIS_HOST).trim();
+        const port = String(process.env.REDIS_PORT || "6379").trim();
+        const pw = String(process.env.REDIS_PASSWORD || "").trim();
+        localUrl = pw
+            ? `redis://:${encodeURIComponent(pw)}@${host}:${port}`
+            : `redis://${host}:${port}`;
+    }
+    const local = localUrl ? { label: "Local Redis", url: localUrl } : null;
+
+    const cloud = [
+        { label: "Cloud ID 1 (Upstash aipc)", url: process.env.REDIS_URL_1 },
+        { label: "Cloud ID 2 (Upstash aipc2)", url: process.env.REDIS_URL_2 },
+        { label: "Cloud ID 3 (Upstash aipc3)", url: process.env.REDIS_URL_3 },
+    ].filter((n) => Boolean(n.url));
+
+    const localFirst = process.env.REDIS_LOCAL_FIRST !== "0";
+    const localOnly = process.env.REDIS_LOCAL_ONLY === "1";
+
+    if (localOnly && local) return [local];
+    if (localFirst && local) return [local, ...cloud];
+    if (local) return [...cloud, local];
+    return cloud;
+}
+
+const REDIS_NODES = buildRedisNodeList();
 
 if (REDIS_NODES.length === 0) {
     console.warn(
@@ -383,6 +411,77 @@ export const getRedisClient = (_tier) =>
 export default redisInterfaceProxy;
 
 // ============================================================
+// TITAN CACHE HELPERS (session + rate limit — Upstash/local aware)
+// ============================================================
+
+export const TitanCache = {
+    async get(prefix, key) {
+        if (!isRedisReady()) return null;
+        try {
+            const val = await redisInterfaceProxy.get(`${prefix}${key}`);
+            return val ? JSON.parse(val) : null;
+        } catch {
+            return null;
+        }
+    },
+
+    async set(prefix, key, value, ttlSec = REDIS_CONFIG.TTL.DEFAULT) {
+        if (!isRedisReady()) return;
+        try {
+            await redisInterfaceProxy.setex(`${prefix}${key}`, ttlSec, JSON.stringify(value));
+        } catch {
+            /* silent */
+        }
+    },
+
+    async del(prefix, key) {
+        if (!isRedisReady()) return;
+        try {
+            await redisInterfaceProxy.del(`${prefix}${key}`);
+        } catch {
+            /* silent */
+        }
+    },
+
+    async setSession(userId, token, meta = {}) {
+        await TitanCache.set(
+            REDIS_CONFIG.PREFIXES.AUTH,
+            `session:${userId}`,
+            { token, ...meta, ts: Date.now() },
+            REDIS_CONFIG.TTL.LONG,
+        );
+    },
+
+    async checkRateLimit(key, max, windowSec) {
+        if (!isRedisReady()) return true;
+        const rlKey = `${REDIS_CONFIG.PREFIXES.RATE_LIMIT}${key}`;
+        try {
+            const count = await redisInterfaceProxy.incr(rlKey);
+            if (count === 1) {
+                await redisInterfaceProxy.expire(rlKey, windowSec);
+            }
+            return count <= max;
+        } catch {
+            return true;
+        }
+    },
+
+    async blacklistToken(token) {
+        if (!isRedisReady() || !token) return;
+        const hash = Buffer.from(String(token).slice(-32)).toString("base64url");
+        try {
+            await redisInterfaceProxy.setex(
+                `${REDIS_CONFIG.PREFIXES.AUTH}bl:${hash}`,
+                REDIS_CONFIG.TTL.MEDIUM,
+                "1",
+            );
+        } catch {
+            /* silent */
+        }
+    },
+};
+
+// ============================================================
 // PUBLIC HEALTH API
 // ============================================================
 
@@ -459,7 +558,9 @@ export const isLocalRedisReady = () => redisClient?.status === "ready";
  * node when no active connection exists yet.
  */
 export const createBullMQConnection = () => {
-    const url = _activeUrl || REDIS_NODES[0]?.url;
+    // BullMQ workers block on BZPOPMIN — commandTimeout breaks job pickup (constant "Command timed out").
+    const localUrl = String(process.env.REDIS_LOCAL_URL || "").trim();
+    const url = localUrl || _activeUrl || REDIS_NODES[0]?.url;
     if (!url) {
         console.warn("[REDIS] createBullMQConnection: no Redis configured (degraded mode)");
         return null;
@@ -471,7 +572,6 @@ export const createBullMQConnection = () => {
         enableReadyCheck:     false,
         maxRetriesPerRequest: null,
         connectTimeout:       CONNECT_TIMEOUT,
-        commandTimeout:       5000,
         family:               isTls ? 0 : 4,
         tls: isTls
             ? { rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" }

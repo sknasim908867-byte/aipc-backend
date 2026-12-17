@@ -13,6 +13,13 @@
  * ============================================================
  */
 
+const fs = require("fs");
+const NODE_CANDIDATES = [
+  "/home/ubuntu/.nvm/versions/node/v20.20.0/bin/node",
+  "/home/ubuntu/.nvm/versions/node/v20.19.5/bin/node",
+];
+const NVM_NODE_PATH = NODE_CANDIDATES.find((p) => fs.existsSync(p)) || "node";
+
 module.exports = {
   apps: [
     {
@@ -25,8 +32,8 @@ module.exports = {
       // ("injecting env (0)").
       cwd: __dirname,
 
-      // PM2 uses /usr/bin/node unless set; this VPS ships Node 18 system-wide while deps need 20+.
-      interpreter: "/home/ubuntu/.nvm/versions/node/v20.19.5/bin/node",
+      // PM2 uses /usr/bin/node unless set; prefer NVM Node 20 on deploy VPS.
+      interpreter: NVM_NODE_PATH,
 
       // ── Single instance (Socket.io requires sticky sessions for cluster) ──
       instances: 1,
@@ -37,9 +44,9 @@ module.exports = {
       //   --gc-global       → forces full GC on every major allocation (100%+ CPU with 0 users)
       //   --optimize-for-size → slower JIT code, measurably degrades throughput
       node_args: [
-        "--max-old-space-size=512",
-        "--expose-gc",
-        "--max-semi-space-size=64",
+        "--max-old-space-size=380",   // 1GB VPS: forces GC at 342MB (not 460MB). Native allocs are extra.
+        "--max-semi-space-size=32",   // Reduced young-gen: smaller GC pauses
+        "--expose-gc",                // Enables global.gc() for scheduled low-traffic GC
       ],
 
       // ── Environment ────────────────────────────────────────────────────────
@@ -51,11 +58,21 @@ module.exports = {
       env: {
         NODE_ENV: "production",
         PORT: 5000,
-        UV_THREADPOOL_SIZE: 8,         // libuv thread pool: crypto/fs/dns (default 4 is too low)
+        UV_THREADPOOL_SIZE: 8,         // 2-core VPS: 8 threads optimal (32 wastes ~200MB stack)
+        HEALTH_QUICK_DEFAULT: "1",     // /health returns instantly unless ?full=1
+        HEALTH_DEEP_CACHE_MS: "15000",
+        BEHIND_NGINX: "1",             // nginx gzips — skip Express compression (saves CPU)
+        COMPRESSION_ENABLED: "false",
+        SUPERCACHE_DISABLE_L1_FANOUT: "1",
+        AUTH_USER_CACHE_TTL_SEC: "60",
+        AUTH_USER_L1_MAX: "200",
+        CACHE_ENABLED: "true",
+        CPU_OVERLOAD_THRESHOLD: "88",
+        LAG_OVERLOAD_THRESHOLD: "800",
       },
 
       // ── Auto-restart on memory pressure ───────────────────────────────────
-      max_memory_restart: "512M",
+      max_memory_restart: "480M",    // Backend has heavy deps (geoip+firebase+sharp) — restart above 480MB
 
       // ── Restart policy ────────────────────────────────────────────────────
       restart_delay: 5000,              // Wait 5s before restarting (avoid rapid loops)
@@ -82,6 +99,34 @@ module.exports = {
 
       // ── Source maps ───────────────────────────────────────────────────────
       source_map_support: false,
+    },
+    {
+      name: "aipc-ai-worker",
+      script: "workers/aiJobWorker.js",
+      cwd: __dirname,
+      interpreter: NVM_NODE_PATH,
+      instances: 1,
+      exec_mode: "fork",
+      node_args: [
+        "--max-old-space-size=380",
+        "--max-semi-space-size=32",
+      ],
+      env_file: ".env",
+      env: {
+        NODE_ENV: "production",
+        AI_JOB_WORKER_CONCURRENCY: "2",
+      },
+      max_memory_restart: "420M",
+      restart_delay: 5000,
+      max_restarts: 50,
+      min_uptime: "30s",
+      autorestart: true,
+      out_file: "./logs/pm2-ai-worker-out.log",
+      error_file: "./logs/pm2-ai-worker-err.log",
+      log_date_format: "YYYY-MM-DD HH:mm:ss",
+      merge_logs: true,
+      kill_timeout: 30_000,
+      watch: false,
     },
   ],
 };

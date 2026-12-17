@@ -6,6 +6,15 @@ const UserSnapshotSchema = new mongoose.Schema(
     name: { type: String, required: true, trim: true, maxlength: 100 },
     photoUrl: { type: String, default: "" },
     userId: { type: String, default: "" },
+    mutedUntil: { type: Date, default: null },
+  },
+  { _id: false }
+);
+
+const GroupSettingsSchema = new mongoose.Schema(
+  {
+    adminOnly: { type: Boolean, default: false },
+    slowModeMs: { type: Number, default: 0, min: 0 },
   },
   { _id: false }
 );
@@ -29,7 +38,27 @@ const StudyGroupSchema = new mongoose.Schema(
       minlength: 3,
       maxlength: 60,
     },
+    description: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 500,
+    },
+    photoUrl: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 2048,
+    },
     createdBy: { type: UserSnapshotSchema, required: true },
+    adminIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
+    subAdminIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+    },
     memberIds: {
       type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
       default: [],
@@ -38,6 +67,11 @@ const StudyGroupSchema = new mongoose.Schema(
     memberSnapshots: {
       type: [UserSnapshotSchema],
       default: [],
+    },
+    /** Exposed as `members` in API — memberSnapshots with roles + mutedUntil */
+    settings: {
+      type: GroupSettingsSchema,
+      default: () => ({ adminOnly: false, slowModeMs: 0 }),
     },
     lastMessage: { type: GroupMessageSchema, default: null },
     pinnedMessage: { type: GroupMessageSchema, default: null },

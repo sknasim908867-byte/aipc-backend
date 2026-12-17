@@ -46,6 +46,7 @@ import { execSync } from 'child_process';
 
 // 1.3 Third-Party Frameworks
 import express from "express";
+import cookieParser from "cookie-parser";
 // EMERGENCY: global mongo-sanitize middleware disabled (see PHASE 9).
 // import * as mongoSanitizeModule from "express-mongo-sanitize";
 import cors from "cors";
@@ -54,6 +55,7 @@ import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { RedisStore } from "rate-limit-redis";
 import net from "net"; 
 import compression from "compression"; // 🔥 PERFORMANCE BOOSTER
+import { mountWaterfallCache } from "./middleware/waterfallCacheMount.js";
 import exploitDropMiddleware, { matchesExploitProbe, shouldSilence404Log } from "./middleware/exploitProbe.js";
 
 // ❌ REMOVED CRASHING LIBS: hpp, xss-clean are GONE.
@@ -286,6 +288,101 @@ const safeLog = (req, res, type = 'INFO', error = null) => {
     }
 };
 
+// ── Health probes — registered before load shed / helmet / rate limits ───────
+const HEALTH_PROBE_PATHS = new Set([
+    "/health",
+    "/api/health",
+    "/api/v1/system/health",
+    "/api/system/health",
+]);
+const isHealthProbe = (req) => {
+    const p = String(req.originalUrl || req.url || "").split("?")[0];
+    return HEALTH_PROBE_PATHS.has(p);
+};
+
+let healthDeepCache = null;
+let healthDeepCacheAt = 0;
+const HEALTH_DEEP_TTL_MS = Number(process.env.HEALTH_DEEP_CACHE_MS) || 5000;
+
+const healthHandler = async (req, res) => {
+    if (req.method === "HEAD") return res.status(200).end();
+
+    const wantFull = req.query?.full === "1" || req.query?.full === "true";
+    const q = req.query?.quick;
+    const wantQuick =
+        !wantFull &&
+        (q === "1" ||
+            q === "true" ||
+            process.env.HEALTH_QUICK_DEFAULT === "1");
+
+    if (wantQuick) {
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(200).json({
+            ok: true,
+            quick: true,
+            t: Date.now(),
+            status: global.SERVER_HEALTH?.status || "UNKNOWN",
+        });
+    }
+
+    const now = Date.now();
+    if (healthDeepCache && now - healthDeepCacheAt < HEALTH_DEEP_TTL_MS) {
+        res.setHeader("X-Health-Cache", "hit");
+        return res.status(200).json(healthDeepCache);
+    }
+
+    try {
+        const uptime = global.SERVER_HEALTH.uptimeStart
+            ? Math.floor((Date.now() - global.SERVER_HEALTH.uptimeStart) / 1000)
+            : 0;
+
+        let hybridStats = { version: "Unknown", mongo: "Checking...", oracleMode: "Checking..." };
+
+        try {
+            hybridStats = await Promise.race([
+                SystemDiagnostics.getHealth(),
+                new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error("Timeout")), 2000),
+                ),
+            ]);
+        } catch (e) {
+            if (!IS_PRODUCTION) {
+                console.warn("⚠️ DB Health Check Timeout/Error:", e.message);
+            }
+            hybridStats = { version: "Degraded", mongo: "Slow/Down", oracleMode: "Unknown" };
+        }
+
+        const cacheStats = HybridCache.stats ? HybridCache.stats() : { redis: { status: "unknown" } };
+
+        const payload = {
+            status: global.SERVER_HEALTH.status || "UNKNOWN",
+            db: {
+                engine: hybridStats.version || "v3000",
+                mongo: hybridStats.mongo,
+                oracle: hybridStats.oracleMode,
+            },
+            redis: cacheStats.redis && cacheStats.redis.status === "ready" ? "UP" : "DOWN",
+            load: {
+                lagP99: `${global.SERVER_HEALTH.cachedLag}ms`,
+                activeReq: global.SERVER_HEALTH.activeRequests || 0,
+            },
+            memory: {
+                heapUsed: `${global.SERVER_HEALTH.memoryUsage || 0} MB`,
+                limit: `${MEMORY_LIMIT_MB} MB`,
+            },
+            uptime: `${uptime}s`,
+        };
+
+        healthDeepCache = payload;
+        healthDeepCacheAt = now;
+        res.setHeader("X-Health-Cache", "miss");
+        res.json(payload);
+    } catch (error) {
+        console.error("🔥 HEALTH CHECK CRITICAL FAULT:", error);
+        res.status(200).json({ status: "ONLINE (Degraded)", error: "Health Logic Failed" });
+    }
+};
+
 const app = express();
 
 // Trust proxy must be set before any middleware that reads forwarded headers.
@@ -293,6 +390,12 @@ app.set("trust proxy", 2);
 
 // Honeypot: drop common exploit probes before CORS/static/SPA (no logging).
 app.use(exploitDropMiddleware);
+
+// Health before CORS/compression/load-shed — UptimeRobot / LB probes stay sub-ms when quick=1 or HEALTH_QUICK_DEFAULT.
+app.all(
+    ["/api/v1/system/health", "/api/system/health", "/health", "/api/health"],
+    healthHandler,
+);
 
 // CORS — early so preflight (OPTIONS) completes before heavier middleware.
 const DEFAULT_ORIGINS = "https://aipcportal.in,https://www.aipcportal.in,https://admin.aipcportal.in,https://aipc-admin.sknasim908867.workers.dev,http://localhost:5173,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:4173";
@@ -353,7 +456,7 @@ const corsOptions = {
         return callback(new Error(`CORS: Origin '${origin}' not allowed`), false);
     },
     methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Client-ID", "X-App-Version", "x-admin-key", "x-device-id", "x-no-cache", "idempotency-key", "x-swr-refresh"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Client-ID", "X-App-Version", "x-admin-key", "x-device-id", "x-no-cache", "idempotency-key", "x-swr-refresh", "x-aipc-client", "X-Client-Compressed", "X-Original-Mime", "X-Original-Name"],
     credentials: true,
     maxAge: 86400,
     preflightContinue: false,
@@ -361,18 +464,23 @@ const corsOptions = {
 };
 app.use(cors(corsOptions));
 
+// ⚡ WATERFALL L1+L2 — before compression/helmet/rate-limit so hot GETs exit in ~1ms
+mountWaterfallCache(app);
+
 // EMERGENCY DISABLED: scanner probe + [INCOMING REQUEST] middleware (was interacting badly with req lifecycle).
 
-// 🔥 GZIP COMPRESSION — Level 1 (fastest) to minimize CPU on 1GB VPS
-// Brotli disabled: too CPU-heavy for a resource-constrained server
-app.use(compression({
-    level: 1,
-    threshold: 1024,
-    filter: (req, res) => {
-        if (req.headers['x-no-compression']) return false;
-        return compression.filter(req, res);
-    }
-}));
+// 🔥 GZIP COMPRESSION — skip when nginx already gzips (BEHIND_NGINX=1 saves ~15–30% CPU)
+if (process.env.COMPRESSION_ENABLED === "true" || (process.env.BEHIND_NGINX !== "1" && process.env.NODE_ENV !== "production")) {
+    app.use(compression({
+        level: 1,
+        threshold: 1024,
+        filter: (req, res) => {
+            if (isHealthProbe(req)) return false;
+            if (req.headers['x-no-compression']) return false;
+            return compression.filter(req, res);
+        }
+    }));
+}
 
 app.use(hlsSegmentCacheHeaders);
 
@@ -429,8 +537,8 @@ const systemWatchdog = () => {
         lastOverloadTime = Date.now();
     }
 
-    // Log recovery progress so it is visible in PM2 logs
-    if (isOverloaded) {
+    // Recovery timer logs are expensive on a hot VPS — enable only when debugging overload flapping.
+    if (isOverloaded && process.env.OVERLOAD_DEBUG === "1") {
         const secondsPassed = ((Date.now() - lastOverloadTime) / 1000).toFixed(1);
         console.log(`⏳ Recovery Timer: ${secondsPassed}s passed (need ${STABILIZATION_TIME_MS / 1000}s calm) | CPU: ${global.SERVER_HEALTH.cpuUsage}% | Lag: ${lag}ms`);
     }
@@ -472,6 +580,14 @@ const getPriority = (url) => {
     // Lightweight static endpoints: zero DB cost, must never be shed
     if (/^\/api\/v1\/social\/notifications\/count/.test(pathOnly)) return 'CRITICAL';
     if (/^\/api\/v1\/(auth\/verify|auth\/refresh|system\/health|health)/.test(pathOnly)) return 'CRITICAL';
+    // App cold-start / home dashboard — shedding these looks like "offline mode" in the mobile client
+    if (/^\/api\/v1\/(ads\/|tutorials|exams\/upcoming|feed|system\/bootstrap)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/v1\/feed\/(log-action|engage\/|youtube-playback\/)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/(feed|system\/bootstrap)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/feed\/(log-action|engage\/|youtube-playback\/)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/(ads\/|tutorials|exams\/upcoming)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/v1\/profile(\/|$)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/profile(\/|$)/.test(pathOnly)) return 'HIGH';
     // Admin panel APIs — must not get 503 from load shedder (same class as HIGH traffic triage)
     if (/^\/api\/v1\/admin\//.test(pathOnly)) return 'HIGH';
     if (/^\/api\/admin\//.test(pathOnly)) return 'HIGH';
@@ -485,16 +601,14 @@ const getPriority = (url) => {
 };
 
 // CPU_OVERLOAD_THRESHOLD: shed requests only when process CPU exceeds this %
-const CPU_OVERLOAD_THRESHOLD  = 80;
+const CPU_OVERLOAD_THRESHOLD  = Number(process.env.CPU_OVERLOAD_THRESHOLD) || 88;
 // LAG_OVERLOAD_THRESHOLD: or when event-loop p99 lag exceeds this ms
-const LAG_OVERLOAD_THRESHOLD  = 500;
+const LAG_OVERLOAD_THRESHOLD  = Number(process.env.LAG_OVERLOAD_THRESHOLD) || 800;
 // Recovery: clear overload flag once both metrics fall below these calm thresholds
 const CPU_CALM_THRESHOLD      = 60;
-const LAG_CALM_THRESHOLD      = 300;
+const LAG_CALM_THRESHOLD      = 150;
 // Stabilization timer: server must stay calm for this long before exiting overload state
-// Prevents rapid "flapping" between normal and high-traffic responses
-// 20s is sufficient for a 1GB VPS startup recovery (was 60s — too long)
-const STABILIZATION_TIME_MS   = 20000;
+const STABILIZATION_TIME_MS   = 12000;
 
 let isOverloaded    = false;
 let lastOverloadTime = 0; // Timestamp of the last moment the server was in the danger zone
@@ -502,6 +616,8 @@ let lastOverloadTime = 0; // Timestamp of the last moment the server was in the 
 app.use((req, res, next) => {
     // Bypass preflight — CORS headers already handled
     if (req.method === 'OPTIONS') return next();
+    // Health already answered above — never shed or count toward overload metrics
+    if (isHealthProbe(req)) return next();
 
     global.SERVER_HEALTH.activeRequests++;
     global.SERVER_HEALTH.totalRequests++;
@@ -536,7 +652,6 @@ app.use((req, res, next) => {
     const isUnderStress = cpu > CPU_OVERLOAD_THRESHOLD || lag > LAG_OVERLOAD_THRESHOLD;
 
     if (isUnderStress && !isAuthTraffic) {
-        isOverloaded = true; // mirror state for shed decision (watchdog owns lastOverloadTime)
         // Let HIGH/CRITICAL through under stress (admin panel, health, core flows); shed LOW only.
         if (priority === 'CRITICAL' || priority === 'HIGH') {
             req.priority = priority;
@@ -551,9 +666,9 @@ app.use((req, res, next) => {
     }
 
     // Recovery with stabilization timer: only exit overloaded state when ALL three conditions hold:
-    //   1. CPU has dropped below calm threshold (< 60%)
-    //   2. Event-loop lag has dropped below calm threshold (< 50ms)
-    //   3. At least STABILIZATION_TIME_MS (20s) have passed since systemWatchdog last stamped danger
+    //   1. CPU < CPU_CALM_THRESHOLD
+    //   2. Event-loop lag < LAG_CALM_THRESHOLD
+    //   3. STABILIZATION_TIME_MS elapsed since watchdog last stamped danger
     if (isOverloaded) {
         const isFullyStabilized =
             cpu < CPU_CALM_THRESHOLD &&
@@ -588,8 +703,13 @@ app.disable("x-powered-by");
 
 // 9.2 WAF: Anti-Bot & Scanner Blocker (optional; probe middleware currently disabled)
 
-// 9.3 Header Security
-app.use(helmet({
+// 9.3 Header Security — skip CSP assembly on JSON API hot paths (saves CPU per request).
+const helmetApi = helmet({
+    crossOriginResourcePolicy: false,
+    contentSecurityPolicy: false,
+    crossOriginOpenerPolicy: false,
+});
+const helmetSpa = helmet({
     crossOriginResourcePolicy: false,
     contentSecurityPolicy: {
         directives: {
@@ -640,14 +760,27 @@ app.use(helmet({
             ]
         }
     },
-    crossOriginOpenerPolicy: false // Google Auth Friendly
-}));
+    crossOriginOpenerPolicy: false,
+});
+app.use((req, res, next) => {
+    const p = String(req.path || req.url || "").split("?")[0];
+    if (
+        p.startsWith("/api") ||
+        p.startsWith("/auth") ||
+        p === "/health" ||
+        p.startsWith("/uploads")
+    ) {
+        return helmetApi(req, res, next);
+    }
+    return helmetSpa(req, res, next);
+});
 
 // 🚨 CRITICAL ORDERING: PARSERS MUST BE BEFORE SANITIZERS
 // ✅ FIXED: Reduced from 50mb to 2mb to comply with memory budget (1GB VPS)
 // Multipart/File uploads use Multer which bypasses this limit correctly.
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ limit: '2mb', extended: true }));
+app.use(cookieParser());
 
 // One-line inbound log for mutating auth calls — Play Store debugging (disable: AUTH_INBOUND_LOG=0)
 app.use((req, res, next) => {
@@ -661,6 +794,8 @@ app.use((req, res, next) => {
         /^\/api\/v1\/auth\//.test(pathOnly) ||
         /^\/api\/auth\//.test(pathOnly);
     if (!isAuth) return next();
+    // Heartbeat fires every ~2 min per active user — skip to avoid PM2 log bloat on 1GB VPS.
+    if (/\/heartbeat$/i.test(pathOnly)) return next();
     const ip = getRealIp(req);
     console.log(`[AUTH-IN] ${m} ${pathOnly} ip=${ip}`);
     next();
@@ -739,6 +874,7 @@ const C_XRAY = {
 };
 
 function adminDebugLogger(req, res, next) {
+    if (process.env.ADMIN_XRAY !== "1") return next();
     if (!req.originalUrl || !req.originalUrl.includes('/admin')) {
         return next();
     }
@@ -767,6 +903,7 @@ app.use(adminDebugLogger);
 // ========================================================================================================
 
 app.use((req, res, next) => {
+    if (isHealthProbe(req)) return next();
     req.startTime = performance.now();
     req.id = crypto.randomUUID(); // Built-in, faster than uuid package
     res.setHeader('X-Request-ID', req.id);
@@ -813,14 +950,26 @@ app.use(versionCheck);
 // 🚦 PHASE 11: SECURE USER-AWARE RATE LIMITING
 // ========================================================================================================
 
+const RATE_LIMIT_KEY_CACHE = new Map();
+const RATE_LIMIT_KEY_CACHE_MAX = 2048;
+
 const getUserKey = (req, res) => {
     const ipKey = () => ipKeyGenerator(String(getRealIp(req)));
     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
         try {
             const token = req.headers.authorization.split(' ')[1];
             if (token.length > 2000) return ipKey();
+            const cacheKey = token.length > 96 ? token.slice(0, 96) : token;
+            const cached = RATE_LIMIT_KEY_CACHE.get(cacheKey);
+            if (cached) return cached;
             const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString());
-            return payload.id || ipKey();
+            const key = payload.id || ipKey();
+            RATE_LIMIT_KEY_CACHE.set(cacheKey, key);
+            if (RATE_LIMIT_KEY_CACHE.size > RATE_LIMIT_KEY_CACHE_MAX) {
+                const oldest = RATE_LIMIT_KEY_CACHE.keys().next().value;
+                RATE_LIMIT_KEY_CACHE.delete(oldest);
+            }
+            return key;
         } catch (e) {
             return ipKey();
         }
@@ -852,6 +1001,7 @@ const authLimiter = rateLimit({
     validate: { trustProxy: false },
     legacyHeaders: false,
     standardHeaders: true,
+    passOnStoreError: true,
     store: makeRedisStore('rl:auth:'),
     message: { success: false, error: "Too many login attempts." }
 });
@@ -860,10 +1010,11 @@ const apiLimiter = rateLimit({
     windowMs: 1 * 60 * 1000,
     max: 3000, 
     keyGenerator: getUserKey,
-    skip: (req) => req.method === 'OPTIONS',
+    skip: (req) => req.method === 'OPTIONS' || isHealthProbe(req),
     validate: { trustProxy: false },
     legacyHeaders: false,
     standardHeaders: true,
+    passOnStoreError: true,
     store: makeRedisStore('rl:api:'),
     message: { success: false, error: "System Busy. Slow down." }
 });
@@ -955,73 +1106,38 @@ import analyticsRoutes from "./routes/analyticsRoutes.js";
 import pollRoutes from "./routes/pollRoutes.js";
 import appGuideRoutes from "./routes/appGuideRoutes.js";
 import guideRoutes from "./routes/guideRoutes.js";
+import onboardingRoutes from "./routes/onboardingRoutes.js";
 import aiRoutes from "./routes/aiRoutes.js";
+import { aiLimiter } from "./middleware/aiRateLimit.js";
 import jinnRoutes from "./routes/jinnRoutes.js";
 import reportRoutes from "./routes/reportRoutes.js";
 import supportRoutes from "./routes/support.js";
 import placementRoutes from "./routes/placementRoutes.js";
 import kbcRoutes from "./routes/kbc.routes.js";
 import tutorialRoutes from "./routes/tutorialRoutes.js";
+import studyJourneyRoutes from "./routes/studyJourneyRoutes.js";
+import referralRoutes from "./routes/referralRoutes.js";
+import mediaRoutes from "./routes/mediaRoutes.js";
 import { startPlacementNudgeScheduler } from "./services/placementNudgeService.js";
 import { startStoryCleanupCron, stopStoryCleanupCron } from "./cron/cleanupCron.js";
 import { startEngagementSyncCron, stopEngagementSyncCron } from "./cron/syncEngagement.js";
 import { startMotivationCron, stopMotivationCron } from "./cron/generateMotivation.js";
+import { startMotivationCron as startMotivScriptCron, stopMotivationCron as stopMotivScriptCron } from "./cron/motivationScriptCron.js";
 import { startAutoLearnCron, stopAutoLearnCron } from "./cron/autoLearnEngine.js";
+import { startExamPyqWeightageCron, stopExamPyqWeightageCron } from "./cron/examPyqWeightageCron.js";
+import { startPyqEmbeddingCron, stopPyqEmbeddingCron } from "./cron/examPyqEmbeddingCron.js";
 import { startGroupMessageArchiveCron, stopGroupMessageArchiveCron } from "./cron/groupMessageArchiveCron.js";
+import { startDmMediaCleanupCron, stopDmMediaCleanupCron } from "./cron/dmMediaCleanupCron.js";
 import { startAutoPilotFomoCron, stopAutoPilotFomoCron } from "./cron/autoPilotFomoCron.js";
+import { startExamCountdownReminderCron, stopExamCountdownReminderCron } from "./cron/examCountdownReminderCron.js";
+import { startDailyExamPushCron, stopDailyExamPushCron } from "./cron/dailyExamPushCron.js";
+import { startScheduledPushCron, stopScheduledPushCron } from "./cron/scheduledPushCron.js";
+import { startWeeklyTopperResetCron, stopWeeklyTopperResetCron } from "./cron/weeklyTopperResetCron.js";
+import { startKbcDailyCaResetCron, stopKbcDailyCaResetCron } from "./cron/kbcDailyCaResetCron.js";
 
 // ========================================================================================================
-// ⚡ PHASE 14-A: SUPER CACHE — 3-tier read acceleration (L1 Map → L2 Redis → L3 DB/R2)
-// Injected BEFORE route handlers so hot requests never reach the controller.
-// Zero function changes required — pure middleware intercept.
+// ⚡ PHASE 14-A: ROUTES (superCache mounted early — see mountWaterfallCache after CORS)
 // ========================================================================================================
-import { cache as superCache } from "./middleware/superCache.js";
-
-const CACHED_PATHS = [
-    // ── Global routes (L1 + L2) ───────────────────────────────────────────────
-    // Bank data (questions + bank list) is the heaviest — R2 fetch = 700-800ms cold.
-    // 5-min L1 cache turns repeat hits into < 1ms.
-    { path: "/api/v1/banks",       ttl: 600,  scope: "global", cacheControl: "public, max-age=60, s-maxage=600, stale-while-revalidate=300", onlyRoot: true },
-    { path: "/api/banks",          ttl: 600,  scope: "global", cacheControl: "public, max-age=60, s-maxage=600, stale-while-revalidate=300", onlyRoot: true },
-
-    // Exam, feature, ad data changes rarely — extended cache to reduce DB load on 1GB VPS.
-    { path: "/api/v1/exams",       ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300", onlyRoot: true },
-    { path: "/api/exams",          ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300", onlyRoot: true },
-    { path: "/api/v1/features",    ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300" },
-    { path: "/api/features",       ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=300" },
-    { path: "/api/v1/ads",         ttl: 120,  scope: "global", cacheControl: "public, max-age=30, s-maxage=120, stale-while-revalidate=120" },
-    { path: "/api/ads",            ttl: 120,  scope: "global", cacheControl: "public, max-age=30, s-maxage=120, stale-while-revalidate=120" },
-    { path: "/api/v1/tutorials",  ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=180", onlyRoot: true },
-    { path: "/api/tutorials",     ttl: 300,  scope: "global", cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=180", onlyRoot: true },
-
-    // ── Per-user routes (L2 Redis only, keyed by JWT suffix) ─────────────────
-    // verify-session is polled every page render — 20-s cache = ~99% fewer DB hits.
-    { path: "/api/v1/auth/verify-session",            ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
-    { path: "/api/auth/verify-session",               ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
-    // Notification badge polled every 60 s — 20-s cache prevents most DB hits.
-    { path: "/api/v1/social/notifications/count",     ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
-    { path: "/api/social/notifications/count",        ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
-    // Wallet status requested on every page mount.
-    { path: "/api/v1/wallet/status",                  ttl: 30, scope: "user", cacheControl: "private, max-age=15, stale-while-revalidate=45" },
-    { path: "/api/wallet/status",                     ttl: 30, scope: "user", cacheControl: "private, max-age=15, stale-while-revalidate=45" },
-];
-
-CACHED_PATHS.forEach(({ path, ttl, scope, cacheControl, onlyRoot }) => {
-    const cacheMw = superCache(ttl, scope);
-    app.use(path, (req, res, next) => {
-        if (req.method !== "GET") return next();
-        if (onlyRoot && req.path !== "/" && req.path !== "") return next();
-        if (cacheControl) {
-            res.setHeader("Cache-Control", cacheControl);
-            // Ensure caches maintain separate variants for gzip/br/etc
-            res.setHeader("Vary", "Accept-Encoding");
-        }
-        return cacheMw(req, res, next);
-    });
-});
-
-console.log(`⚡ [SUPER CACHE] Injected on ${CACHED_PATHS.length} paths — L1 Map + L2 Redis`);
-
 // ── PUBLIC: AdMob SSV (Google server-to-server — no JWT). Registered on `app` BEFORE
 // the wallet router so requests never pass through router.use(protect) in wallet.routes.js.
 app.get(
@@ -1072,7 +1188,8 @@ const routes = [
     { path: '/polls', route: pollRoutes, limiter: apiLimiter },
     { path: '/app-guide', route: appGuideRoutes, limiter: apiLimiter },
     { path: '/guide', route: guideRoutes, limiter: apiLimiter },
-    { path: '/ai', route: aiRoutes, limiter: apiLimiter },
+    { path: '/ai', route: aiRoutes, limiter: aiLimiter },
+    { path: '/onboarding', route: onboardingRoutes, limiter: apiLimiter },
     { path: '/jinn', route: jinnRoutes, limiter: apiLimiter },
     { path: '/reports', route: reportRoutes, limiter: apiLimiter },
     // 🛡️ SUPPORT CHAT — Gzip-Mongo cache + env-leak security filter
@@ -1081,6 +1198,9 @@ const routes = [
     { path: '/placement', route: placementRoutes, limiter: apiLimiter },
     { path: '/kbc', route: kbcRoutes, limiter: apiLimiter },
     { path: '/tutorials', route: tutorialRoutes, limiter: apiLimiter },
+    { path: '/study-journey', route: studyJourneyRoutes, limiter: apiLimiter },
+    { path: '/referrals', route: referralRoutes, limiter: apiLimiter },
+    { path: '/media', route: mediaRoutes, limiter: apiLimiter },
 ];
 console.log("\n🛤️  [ROUTE MAP] Registering Endpoints:");
 routes.forEach(({ path, route, limiter }) => {
@@ -1089,74 +1209,15 @@ routes.forEach(({ path, route, limiter }) => {
     console.log(`   ✅ Mounted: /api/v1${path} & /api${path}`);
 });
 
+// Mobile / legacy clients sometimes POST to /ai/* (base URL without /api/v1 prefix).
+app.use("/ai", aiLimiter, aiRoutes);
+console.log("   ✅ Mounted: /ai/* (legacy mobile alias → aiRoutes)");
+
 // Some older clients call PUT /api/v1/profile — canonical route is PUT /api/v1/student/profile
 app.put(["/api/v1/profile", "/api/profile"], apiLimiter, protect, putStudentProfile);
 
 /* Misconfigured admin SPA uses base=https://api… (no /api/v1) + path /auth/admin-login → /auth/admin-login */
 app.use("/auth", authLimiter, authRoutes);
-
-// 🚑 System Health Check (FAIL-SAFE MODE)
-const healthHandler = async (req, res) => {
-    if (req.method === 'HEAD') return res.status(200).end();
-
-    // Optional: instant probe for UptimeRobot / LB (no Mongo/Redis — does not replace deep checks).
-    const q = req.query?.quick;
-    if (q === '1' || q === 'true') {
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(200).json({
-            ok: true,
-            quick: true,
-            t: Date.now(),
-            status: global.SERVER_HEALTH?.status || 'UNKNOWN',
-        });
-    }
-
-    try {
-        const uptime = global.SERVER_HEALTH.uptimeStart
-            ? Math.floor((Date.now() - global.SERVER_HEALTH.uptimeStart) / 1000)
-            : 0;
-        
-        // 🔥 Fail-Safe Diagnostic Check (With 2s Timeout)
-        let hybridStats = { version: 'Unknown', mongo: 'Checking...', oracleMode: 'Checking...' };
-        
-        try {
-            hybridStats = await Promise.race([
-                SystemDiagnostics.getHealth(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 2000))
-            ]);
-        } catch (e) {
-            console.warn("⚠️ DB Health Check Timeout/Error:", e.message);
-            hybridStats = { version: 'Degraded', mongo: 'Slow/Down', oracleMode: 'Unknown' };
-        }
-
-        const cacheStats = HybridCache.stats ? HybridCache.stats() : { redis: { status: 'unknown' } };
-
-        res.json({
-            status: global.SERVER_HEALTH.status || 'UNKNOWN',
-            db: {
-                engine: hybridStats.version || 'v3000',
-                mongo: hybridStats.mongo,
-                oracle: hybridStats.oracleMode
-            },
-            redis: cacheStats.redis && cacheStats.redis.status === 'ready' ? 'UP' : 'DOWN',
-            load: {
-                lagP99: `${global.SERVER_HEALTH.cachedLag}ms`,
-                activeReq: global.SERVER_HEALTH.activeRequests || 0
-            },
-            memory: {
-                heapUsed: `${global.SERVER_HEALTH.memoryUsage || 0} MB`,
-                limit: `${MEMORY_LIMIT_MB} MB`
-            },
-            uptime: `${uptime}s`
-        });
-    } catch (error) {
-        console.error("🔥 HEALTH CHECK CRITICAL FAULT:", error);
-        // Fallback response so load balancers don't kill the pod
-        res.status(200).json({ status: "ONLINE (Degraded)", error: "Health Logic Failed" });
-    }
-};
-
-app.all(["/api/v1/system/health", "/api/system/health", "/health", "/api/health"], healthHandler);
 
 // 🧪 MOCK ENDPOINT - Dev only; disabled in production to prevent info disclosure
 if (!IS_PRODUCTION) {
@@ -1207,7 +1268,7 @@ const INDEX_HTML_EXISTS = fs.existsSync(INDEX_HTML_PATH);
 
 // SPA fallback — serves index.html for all non-API GET requests
 app.use((req, res, next) => {
-    const apiPrefixes = ['/api', '/uploads', '/socket.io'];
+    const apiPrefixes = ['/api', '/uploads', '/socket.io', '/ai'];
     if (apiPrefixes.some(prefix => req.originalUrl.startsWith(prefix))) {
         return next(); 
     }
@@ -1421,6 +1482,12 @@ const startServer = async () => {
         throw new Error("No available port found");
     };
 
+    // ⚡ Listen FIRST — API + health accept traffic before Socket.io / crons finish booting
+    ACTIVE_PORT = await startListeningWithFallback();
+    global.SERVER_HEALTH.status = "ONLINE";
+    console.log(`⚡ [BOOT] HTTP listening on :${ACTIVE_PORT} — deferring sockets/workers`);
+
+    const startDeferredServices = async () => {
     // 🔥 RAPID FIRE: Initialize Socket.io (memory-safe config for 1GB VPS)
     const { Server: SocketIOServer } = await import("socket.io");
     const io = new SocketIOServer(httpServer, {
@@ -1471,15 +1538,15 @@ const startServer = async () => {
     const { initSocialMessagingSocket } = await import("./socket/socialMessagingSocket.js");
     initSocialMessagingSocket(io);
 
-    // 🌉 Start the live-server → backend event subscriber.
-    // Listens on Redis "aipc:live:events" for events published by aipc-live-server
-    // (e.g. quiz round ended → update question stats, room analytics, XP persistence).
-    try {
-        const { startLiveBridgeSubscriber } = await import("./services/liveBridgeSubscriber.js");
-        await startLiveBridgeSubscriber();
-    } catch (bridgeErr) {
-        console.warn("⚠️ [Server] liveBridgeSubscriber failed to start (non-fatal):", bridgeErr.message);
-    }
+    // 🌉 Start the live-server → backend event subscriber (deferred — avoids startup CPU storm).
+    setTimeout(async () => {
+        try {
+            const { startLiveBridgeSubscriber } = await import("./services/liveBridgeSubscriber.js");
+            await startLiveBridgeSubscriber();
+        } catch (bridgeErr) {
+            console.warn("⚠️ [Server] liveBridgeSubscriber failed to start (non-fatal):", bridgeErr.message);
+        }
+    }, 45000).unref();
 
     // ⚡ STEP 2: WhatsApp Architecture — Notification Buffer Worker
     // Flushes Redis-buffered SocialNotifications to MongoDB every 30s using insertMany().
@@ -1517,6 +1584,19 @@ const startServer = async () => {
         console.warn("⚠️ [Server] PlacementNudgeScheduler failed to start (non-fatal):", nudgeErr.message);
     }
 
+    try {
+        startScheduledPushCron();
+    } catch (schedPushErr) {
+        console.warn("⚠️ [Server] Scheduled push cron failed to start (non-fatal):", schedPushErr.message);
+    }
+
+    try {
+        const { startCompetitorSuggestPushCron } = await import("./services/competitorSuggestPushService.js");
+        startCompetitorSuggestPushCron();
+    } catch (compSuggestErr) {
+        console.warn("⚠️ [Server] CompetitorSuggestPush cron failed to start (non-fatal):", compSuggestErr.message);
+    }
+
     // Defer cron jobs 45s after boot to avoid CPU starvation during startup storm
     setTimeout(() => {
         console.log("⏰ [Server] Starting deferred cron jobs (45s post-boot)...");
@@ -1539,9 +1619,27 @@ const startServer = async () => {
         }
 
         try {
+            startMotivScriptCron();
+        } catch (motivScriptErr) {
+            console.warn("⚠️ [Server] Motivation script grow cron failed to start (non-fatal):", motivScriptErr.message);
+        }
+
+        try {
             startAutoLearnCron();
         } catch (autoLearnCronErr) {
             console.warn("⚠️ [Server] Auto-learn cron failed to start (non-fatal):", autoLearnCronErr.message);
+        }
+
+        try {
+            startExamPyqWeightageCron();
+        } catch (pyqWeightageErr) {
+            console.warn("⚠️ [Server] PYQ weightage cron failed to start (non-fatal):", pyqWeightageErr.message);
+        }
+
+        try {
+            startPyqEmbeddingCron();
+        } catch (pyqEmbedErr) {
+            console.warn("⚠️ [Server] PYQ embedding cron failed to start (non-fatal):", pyqEmbedErr.message);
         }
 
         try {
@@ -1549,10 +1647,52 @@ const startServer = async () => {
         } catch (groupArchiveCronErr) {
             console.warn("⚠️ [Server] Group archive cron failed to start (non-fatal):", groupArchiveCronErr.message);
         }
+
+        try {
+            startDmMediaCleanupCron();
+        } catch (dmMediaCronErr) {
+            console.warn("⚠️ [Server] DM media cleanup cron failed to start (non-fatal):", dmMediaCronErr.message);
+        }
+
+        try {
+            startExamCountdownReminderCron();
+        } catch (examCdCronErr) {
+            console.warn("⚠️ [Server] Exam countdown reminder cron failed (non-fatal):", examCdCronErr.message);
+        }
+
+        try {
+            startDailyExamPushCron();
+        } catch (dailyExamPushErr) {
+            console.warn("⚠️ [Server] Daily exam push cron failed (non-fatal):", dailyExamPushErr.message);
+        }
+
+        try {
+            startWeeklyTopperResetCron();
+        } catch (weeklyTopperErr) {
+            console.warn("⚠️ [Server] Weekly topper reset cron failed (non-fatal):", weeklyTopperErr.message);
+        }
+
+        try {
+            startKbcDailyCaResetCron();
+        } catch (kbcCaErr) {
+            console.warn("⚠️ [Server] KBC Daily CA cron failed (non-fatal):", kbcCaErr.message);
+        }
     }, 45_000);
 
-    ACTIVE_PORT = await startListeningWithFallback();
-    global.SERVER_HEALTH.status = 'ONLINE';
+    console.log("⚡ [BOOT] Deferred services online (sockets, workers, crons)");
+    };
+
+    void startDeferredServices().catch((deferErr) => {
+        console.warn("⚠️ [Server] Deferred services partial failure:", deferErr?.message || deferErr);
+    });
+
+    // Post-boot spike warm — L1+L2 hot paths (~1ms) within seconds of PM2 reload
+    setTimeout(() => {
+        import("./services/spikeCacheWarm.js")
+            .then((m) => m.warmSpikeCaches({ passes: 2 }))
+            .catch((e) => console.warn("⚠️ [SPIKE WARM] post-boot skipped:", e?.message));
+    }, 4000).unref();
+
     console.log(`
         =======================================================
         🚀 TITAN SERVER LIVE (v5000.STABLE_FINAL_PATCHED)
@@ -1568,6 +1708,22 @@ const startServer = async () => {
     // 🔥 FIX: Nginx 502 Bad Gateway Optimizations
     server.keepAliveTimeout = 65000;
     server.headersTimeout = 66000;
+
+    // 🧹 Periodic minor GC — runs every 10 min during low-traffic windows
+    // Only active when --expose-gc flag is set (production ecosystem.config.cjs).
+    // Uses minor (scavenge) GC to avoid blocking the event loop.
+    if (typeof global.gc === 'function') {
+        const _gcInterval = setInterval(() => {
+            try {
+                const rss = process.memoryUsage().rss / 1024 / 1024;
+                if (rss > 280) {
+                    global.gc(true); // true = minor/incremental GC (non-blocking scavenge)
+                    const after = process.memoryUsage().rss / 1024 / 1024;
+                    if (rss - after > 5) console.log(`🧹 [GC] Freed ${(rss - after).toFixed(0)}MB (${after.toFixed(0)}MB → ${rss.toFixed(0)}MB)`);
+                }
+            } catch (_) { /* ignore */ }
+        }, 10 * 60 * 1000).unref(); // .unref() so GC timer doesn't prevent process exit
+    }
 
     const shutdown = (signal) => {
         global.SERVER_HEALTH.status = 'SHUTTING_DOWN';
@@ -1587,7 +1743,14 @@ const startServer = async () => {
             stopEngagementSyncCron();
             stopMotivationCron();
             stopAutoLearnCron();
+            stopExamPyqWeightageCron();
+            stopPyqEmbeddingCron();
             stopGroupMessageArchiveCron();
+            stopDmMediaCleanupCron();
+            stopExamCountdownReminderCron();
+            stopWeeklyTopperResetCron();
+            stopKbcDailyCaResetCron();
+            stopScheduledPushCron();
             stopRetentionEngine();
             stopAutoPilotFomoCron();
             stopNotificationWorker().catch(() => {}); // Final drain of notif buffer

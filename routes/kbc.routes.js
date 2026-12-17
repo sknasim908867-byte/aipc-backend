@@ -23,6 +23,14 @@ import {
     markLadderQuestionsSeen,
     clearKbcProgress,
 } from '../services/kbcQuizService.js';
+import {
+    claimDailyRankSlot,
+    getDailyRankStatus,
+    getLiveLeaderboard,
+    getYesterdayWinners,
+    submitDailyRankScore,
+    msUntilIstMidnight,
+} from '../services/kbcDailyCaService.js';
 
 const router = express.Router();
 
@@ -218,18 +226,20 @@ router.post('/session-questions', protect, writeLimiter, async (req, res) => {
             examYear,
             customSyllabus,
             replayLastBundle,
+            mode,
         } = req.body || {};
-        if (!bankId) {
+        if (!bankId && String(mode || 'ladder').toLowerCase() === 'ladder') {
             return res.status(400).json({ success: false, message: 'bankId is required.' });
         }
         const result = await getOrBuildDailyLadderQuestions({
             userId,
-            bankId: String(bankId),
+            bankId: bankId ? String(bankId) : String(category || 'gk'),
             category: String(category || 'gk'),
             difficulty: String(difficulty || 'medium'),
             examYear: Number(examYear) || new Date().getFullYear(),
             customSyllabus: typeof customSyllabus === 'string' ? customSyllabus : '',
             replayLastBundle: !!replayLastBundle,
+            mode: String(mode || 'ladder'),
         });
         if (result.error === 'BANK_NOT_FOUND') {
             return res.status(404).json({ success: false, message: 'Bank not found.' });
@@ -240,9 +250,214 @@ router.post('/session-questions', protect, writeLimiter, async (req, res) => {
             istYmd: result.istYmd,
             bankTitle: result.bankTitle || '',
             source: result.source || 'fresh',
+            mode: result.mode || 'ladder',
         });
     } catch (err) {
         console.error('[kbc/session-questions]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * GET /kbc/daily-bank?mode=gk|ca&category=upsc&date=YYYY-MM-DD (default today IST)
+ */
+router.get('/daily-bank', optionalAuth, readLimiter, async (req, res) => {
+    try {
+        const mode = String(req.query.mode || 'gk');
+        const category = String(req.query.category || 'gk');
+        const date = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+            ? req.query.date
+            : null;
+        const { getArchivedSharedBank, getOrBuildSharedDailyBank } = await import('../services/kbcDailySharedBankService.js');
+        const { getIstYmd } = await import('../services/kbcDailyCaService.js');
+        const istYmd = date || getIstYmd();
+        const today = getIstYmd();
+        let data;
+        if (istYmd === today) {
+            data = await getOrBuildSharedDailyBank({ mode, category });
+        } else {
+            data = await getArchivedSharedBank({ mode, category, istYmd });
+            if (!data) {
+                return res.status(404).json({ success: false, message: 'No bank for that date.' });
+            }
+        }
+        return res.status(200).json({
+            success: true,
+            istYmd,
+            mode: data.mode,
+            category: data.category,
+            bankTitle: data.bankTitle,
+            questionCount: data.questions?.length || 0,
+            questions: data.questions,
+            finalized: !!data.finalized,
+        });
+    } catch (err) {
+        console.error('[kbc/daily-bank]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * POST /kbc/verify-answer
+ * Daily GK/CA practice — grade on server (answers are not sent in question packs).
+ * Body: { mode: 'gk'|'ca', category?, questionIndex, selectedOption: 'A'|'B'|'C'|'D' }
+ */
+router.post('/verify-answer', protect, writeLimiter, async (req, res) => {
+    try {
+        const mode = String(req.body?.mode || 'gk');
+        const category = String(req.body?.category || 'gk');
+        const questionIndex = Number(req.body?.questionIndex);
+        const selectedOption = String(req.body?.selectedOption || '').trim();
+        if (!['gk', 'ca'].includes(mode.toLowerCase())) {
+            return res.status(400).json({ success: false, message: 'verify-answer is for daily GK/CA only.' });
+        }
+        if (!Number.isFinite(questionIndex) || questionIndex < 0 || questionIndex > 14) {
+            return res.status(400).json({ success: false, message: 'Invalid questionIndex.' });
+        }
+        if (!selectedOption) {
+            return res.status(400).json({ success: false, message: 'selectedOption required.' });
+        }
+        const { verifySharedDailyAnswer } = await import('../services/kbcDailySharedBankService.js');
+        const result = await verifySharedDailyAnswer({ mode, category, questionIndex, selectedOption });
+        if (!result.ok) {
+            return res.status(404).json({ success: false, message: result.message || 'Question not found.' });
+        }
+        return res.status(200).json({
+            success: true,
+            isCorrect: result.isCorrect,
+            correctOption: result.correctOption,
+            questionIndex: result.questionIndex,
+        });
+    } catch (err) {
+        console.error('[kbc/verify-answer]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * GET /kbc/daily-rank/status?mode=ca|gk&category=upsc
+ */
+router.get('/daily-rank/status', protect, readLimiter, async (req, res) => {
+    try {
+        const mode = String(req.query.mode || 'ca');
+        const category = String(req.query.category || 'gk');
+        const status = await getDailyRankStatus(req.user.id, mode, category);
+        return res.status(200).json({ success: true, ...status });
+    } catch (err) {
+        console.error('[kbc/daily-rank/status]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * GET /kbc/daily-rank/leaderboard?mode=ca|gk&category=upsc&limit=30
+ */
+router.get('/daily-rank/leaderboard', optionalAuth, readLimiter, async (req, res) => {
+    try {
+        const mode = String(req.query.mode || 'ca');
+        const category = String(req.query.category || 'gk');
+        const limit = Number(req.query.limit) || 30;
+        const viewerId = req.user?._id || req.user?.id;
+        const board = await getLiveLeaderboard(mode, category, { limit, viewerId });
+        return res.status(200).json({ success: true, ...board });
+    } catch (err) {
+        console.error('[kbc/daily-rank/leaderboard]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * GET /kbc/daily-rank/yesterday-winners?mode=ca|gk&category=upsc
+ */
+router.get('/daily-rank/yesterday-winners', optionalAuth, readLimiter, async (req, res) => {
+    try {
+        const mode = String(req.query.mode || 'ca');
+        const category = String(req.query.category || 'gk');
+        const limit = Number(req.query.limit) || 20;
+        const data = await getYesterdayWinners(mode, category, { limit });
+        return res.status(200).json({ success: true, ...data });
+    } catch (err) {
+        console.error('[kbc/daily-rank/yesterday-winners]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * POST /kbc/daily-rank/claim-slot — one CA/GK run per IST day per mode+category.
+ */
+router.post('/daily-rank/claim-slot', protect, writeLimiter, async (req, res) => {
+    try {
+        const { sessionToken, mode, category } = req.body || {};
+        const result = await claimDailyRankSlot(
+            req.user.id,
+            String(mode || 'ca'),
+            String(category || 'gk'),
+            sessionToken
+        );
+        if (!result.ok) {
+            const code = result.reason === 'finished' ? 403 : 400;
+            return res.status(code).json({
+                success: false,
+                code: result.error || result.reason,
+                message: result.message || 'Could not claim slot.',
+            });
+        }
+        return res.status(200).json({
+            success: true,
+            claimed: result.claimed,
+            resume: result.resume,
+            istDate: result.istYmd,
+            resetsInMs: msUntilIstMidnight(),
+        });
+    } catch (err) {
+        console.error('[kbc/daily-rank/claim-slot]', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+/**
+ * POST /kbc/daily-rank/complete — submit score to 24h live leaderboard.
+ */
+router.post('/daily-rank/complete', protect, writeLimiter, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const rawPts = body.pointsWon != null ? body.pointsWon : body.coinsWon;
+        const points = Number(rawPts);
+        const { mode, category, questionReached, gameSessionId } = body;
+
+        if (!Number.isFinite(points) || points < 0 || points > POINTS_BY_Q[15]) {
+            return res.status(400).json({ success: false, message: 'Invalid pointsWon.' });
+        }
+
+        const expected = expectedPoints(!!body.won, questionReached);
+        if (expected === null || points !== expected) {
+            return res.status(400).json({ success: false, message: 'Points do not match game outcome.' });
+        }
+
+        const result = await submitDailyRankScore({
+            userId: req.user.id,
+            mode: String(mode || 'ca'),
+            category: String(category || 'gk'),
+            pointsWon: points,
+            questionReached: Number(questionReached),
+            gameSessionId: typeof gameSessionId === 'string' ? gameSessionId.trim() : '',
+        });
+
+        if (!result.ok) {
+            return res.status(result.error === 'SLOT_MISMATCH' ? 403 : 503).json({
+                success: false,
+                message: result.error || 'Could not submit rank.',
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            ...result,
+            resetsInMs: msUntilIstMidnight(),
+            rankFinalizesAtMidnightIst: true,
+        });
+    } catch (err) {
+        console.error('[kbc/daily-rank/complete]', err);
         return res.status(500).json({ success: false, message: 'Server error.' });
     }
 });

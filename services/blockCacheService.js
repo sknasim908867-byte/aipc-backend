@@ -41,6 +41,10 @@ export async function getCachedBlockedUsers(userId) {
     const uid = String(userId);
     const key = blockCacheKey(uid);
     const r = getRedisClient("high_frequency");
+    if (!r) {
+        const user = await User.findById(userId).select("blockedUsers").lean();
+        return (user?.blockedUsers || []).map(String);
+    }
 
     try {
         const cached = await r.get(key);

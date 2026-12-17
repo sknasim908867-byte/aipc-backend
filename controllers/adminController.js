@@ -689,7 +689,9 @@ export const postPushToNewUsersToday = async (req, res) => {
             ...(route ? { route } : {}),
             ...(imageUrl ? { imageUrl } : {}),
             ...(videoUrl ? { videoUrl } : {}),
-            type: 'welcome_broadcast',
+            type: 'admin_promo',
+            channelId: 'aipc-promo',
+            categoryId: 'aipc_promo',
         };
 
         const CHUNK = 500;
@@ -2282,6 +2284,66 @@ export const getServerHealth = async (req, res) => {
                 evictions:      tel.evictions  || 0,
                 redisErrors:    tel.redis_errors || 0,
             },
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+/**
+ * GET /admin/api-speed-bench?mode=low|high
+ * Quick in-process API latency sample (health?quick=1 loopback).
+ */
+export const getAdminApiSpeedBench = async (req, res) => {
+    try {
+        const mode = String(req.query.mode || 'low').trim().toLowerCase() === 'high' ? 'high' : 'low';
+        const samples = mode === 'high' ? 50 : 5;
+        const port = Number(process.env.PORT) || 5000;
+        const url = `http://127.0.0.1:${port}/health?quick=1`;
+        const latencies = [];
+
+        for (let i = 0; i < samples; i += 1) {
+            const t0 = performance.now();
+            try {
+                const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+                await r.text();
+                if (!r.ok) {
+                    latencies.push(-1);
+                } else {
+                    latencies.push(performance.now() - t0);
+                }
+            } catch (_) {
+                latencies.push(-1);
+            }
+        }
+
+        const valid = latencies.filter((ms) => ms >= 0);
+        const sum = valid.reduce((acc, ms) => acc + ms, 0);
+        const avgMs = valid.length ? Math.round((sum / valid.length) * 100) / 100 : null;
+        const minMs = valid.length ? Math.round(Math.min(...valid) * 100) / 100 : null;
+        const maxMs = valid.length ? Math.round(Math.max(...valid) * 100) / 100 : null;
+        const p95Ms = valid.length
+            ? Math.round(valid.sort((a, b) => a - b)[Math.min(valid.length - 1, Math.floor(valid.length * 0.95))] * 100) / 100
+            : null;
+
+        let label = 'Unknown';
+        if (avgMs != null) {
+            label = avgMs <= 12 ? 'High speed' : avgMs <= 80 ? 'Normal' : 'Low speed';
+        }
+
+        res.json({
+            success: true,
+            mode,
+            label,
+            samples,
+            okCount: valid.length,
+            failCount: samples - valid.length,
+            avgMs,
+            minMs,
+            maxMs,
+            p95Ms,
+            target: url,
+            ts: Date.now(),
         });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });

@@ -32,8 +32,8 @@ function sanitizeVideoId(id) {
 
 function hlsHeight() {
     const h = Number(process.env.VIDEO_HLS_HEIGHT);
-    if (h === 360) return 360;
-    return 480;
+    if (h === 480) return 480;
+    return 360;
 }
 
 /**

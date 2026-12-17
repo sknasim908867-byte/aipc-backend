@@ -36,7 +36,7 @@ const SHARED_MONGO_OPTS = {
     ...(process.env.NODE_ENV === "production" ? { autoIndex: false } : {}),
 };
 
-const mainMax = envInt("MONGO_MAX_POOL_SIZE", 10);
+const mainMax = envInt("MONGO_MAX_POOL_SIZE", 15);
 const mainMin = Math.min(envInt("MONGO_MIN_POOL_SIZE", 2), mainMax);
 
 /** Main cluster (`mongoose` default) — exams, users, Titan outbox. See .env.example for tuning. */
@@ -46,7 +46,7 @@ export const MAIN_POOL_OPTIONS = {
     minPoolSize: mainMin,
 };
 
-const feedMax = envInt("FEED_MAX_POOL_SIZE", 5);
+const feedMax = envInt("FEED_MAX_POOL_SIZE", 8);
 const feedMin = Math.min(envInt("FEED_MIN_POOL_SIZE", 1), feedMax);
 
 /** Feed / social cluster — lean second pool when FEED_DB_URI is separate; same URI = two pools by design. */

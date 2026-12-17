@@ -68,6 +68,13 @@ const postSchema = new mongoose.Schema({
 
     commentCount: { type: Number, default: 0 },
 
+    comments: [{
+        author: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+        text: { type: String, required: true, maxlength: 500, trim: true },
+        isDeleted: { type: Boolean, default: false },
+        createdAt: { type: Date, default: Date.now },
+    }],
+
     shareCount: { type: Number, default: 0 },
 
     // ------------------------------------------------
@@ -101,9 +108,16 @@ const postSchema = new mongoose.Schema({
     //       'challenge'    = user created / promoted a challenge on feed
     type: {
         type: String,
-        enum: ['post', 'bank_share', 'bank_repost', 'result_share', 'challenge', 'challenge_activity', 'mcq', 'video', 'reel'],
+        enum: ['post', 'bank_share', 'bank_repost', 'result_share', 'study_progress', 'challenge', 'challenge_activity', 'mcq', 'video', 'reel', 'exam_countdown', 'note_share', 'youtube'],
         default: 'post',
         index: true
+    },
+
+    /** YouTube class video / playlist shared to feed (type `youtube`). */
+    youtubeMeta: {
+        youtubeUrl: { type: String, default: null, maxlength: 500 },
+        videoId: { type: String, default: null, maxlength: 20 },
+        playlistId: { type: String, default: null, maxlength: 80 },
     },
 
     /** Optional inline MCQ for edu-feed posts (type `mcq`). */
@@ -129,7 +143,18 @@ const postSchema = new mongoose.Schema({
         title: { type: String, default: '' },
         questionCount: { type: Number, default: 0 },
         thumbnailUrl: { type: String, default: '' },
-        tags: { type: [String], default: [] }
+        tags: { type: [String], default: [] },
+        /** Subset share — selected MCQ ids from the bank */
+        selectedQuestionIds: { type: [String], default: [] },
+        selectedCount: { type: Number, default: 0 },
+        /** Feed preview snippets (question text only, no answers) */
+        previewQuestions: [{
+            question: { type: String, default: '' },
+            options: [{ type: String }],
+        }],
+        noteDocumentUrl: { type: String, default: null, maxlength: 900 },
+        pageCount: { type: Number, default: 0 },
+        attachmentKind: { type: String, enum: ['pdf', 'text', 'bank', 'none'], default: 'none' },
     },
 
     // How many users imported this bank from this post
@@ -156,6 +181,18 @@ const postSchema = new mongoose.Schema({
         timeTaken:   { type: Number, default: 0 }  // seconds
     },
 
+    // ── STUDY JOURNEY PROGRESS SHARE ─────────────────────────────────────
+    studyProgressMeta: {
+        shareToken:   { type: String, default: null, index: true },
+        dateKey:      { type: String, default: '' },
+        mcqDone:      { type: Number, default: 0 },
+        dailyGoal:    { type: Number, default: 0 },
+        examSlug:     { type: String, default: '' },
+        skillBand:    { type: String, default: 'starter' },
+        streak:       { type: Number, default: 0 },
+        marksNet:     { type: Number, default: 0 },
+    },
+
     // ── CHALLENGE FIELDS ──────────────────────────────────────────────────
     // For type='challenge': reference + denormalized meta
     challengeId: {
@@ -170,7 +207,33 @@ const postSchema = new mongoose.Schema({
         participantCount: { type: Number, default: 0 },
         expiresAt:        { type: Date,   default: null },
         prizePool:        { type: Number, default: 0 },
-        prizeUnit:        { type: String, default: 'silver' }
+        prizeUnit:        { type: String, default: 'silver' },
+        questionCount:    { type: Number, default: 0 },
+        bankTitle:        { type: String, default: '' },
+        creatorCorrect:   { type: Number, default: 0 },
+    },
+
+    /** User-created exam countdown / notification card (feed + push to targetExams cohort). */
+    examCountdownMeta: {
+        examName:       { type: String, default: '', maxlength: 200 },
+        examDate:       { type: Date, default: null },
+        prizeText:      { type: String, default: '', maxlength: 300 },
+        attachmentKind: { type: String, enum: ['jpeg', 'pdf', 'webp', 'png', 'none'], default: 'none' },
+        documentUrl:    { type: String, default: null, maxlength: 900 },
+        reviewStatus:   { type: String, enum: ['active', 'under_review', 'removed'], default: 'active' },
+        /** YYYY-MM-DD — last daily prep reminder push for this post (not the initial alert). */
+        lastDailyReminderYmd: { type: String, default: '', maxlength: 10 },
+    },
+
+    /** Countdown end (usually examDate) — used for feed badge + TTL-style UX. */
+    expiresAt: { type: Date, default: null, index: true },
+
+    /** PDF/text notes shared to feed (max 3MB for PDF). */
+    noteMeta: {
+        attachmentKind: { type: String, enum: ['pdf', 'text', 'none'], default: 'none' },
+        documentUrl: { type: String, default: null, maxlength: 900 },
+        pageCount: { type: Number, default: 0 },
+        previewText: { type: String, default: '', maxlength: 2000 },
     },
 
     // ------------------------------------------------
@@ -201,6 +264,11 @@ postSchema.index({ targetExams: 1, createdAt: -1 });
 
 // Global feed
 postSchema.index({ createdAt: -1, isDeleted: 1 });
+
+// For You / Trending list queries (isDeleted + isHidden + sort)
+postSchema.index({ isDeleted: 1, isHidden: 1, _id: -1 });
+postSchema.index({ isDeleted: 1, isHidden: 1, engagementScore: -1, createdAt: -1 });
+postSchema.index({ isDeleted: 1, isHidden: 1, createdAt: -1 });
 
 // Bank posts lookup (by bankId)
 postSchema.index({ bankId: 1, isDeleted: 1 });

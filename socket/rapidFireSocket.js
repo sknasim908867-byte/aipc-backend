@@ -9,6 +9,7 @@
 
 import jwt from "jsonwebtoken";
 import RapidFireGame, { BOT_POOL } from "../models/RapidFireGame.js";
+import User from "../models/userModel.js";
 import HybridCache from "../config/cacheConfig.js";
 
 // ─── Bot AI Config ────────────────────────────────────────────
@@ -109,7 +110,42 @@ const normalizePlayerPayload = (p) => ({
   isBot: p.isBot,
   isHost: p.isHost,
   isReady: p.isReady,
+  score: p.score || 0,
+  streak: p.streak || 0,
+  correctCount: (p.answers || []).filter((a) => a.isCorrect).length,
 });
+
+const buildHostPayload = async (hostId) => {
+  if (!hostId) return null;
+  try {
+    const u = await User.findById(hostId).select("name displayName photoUrl").lean();
+    if (!u) return null;
+    return {
+      userId: String(hostId),
+      displayName: u.name || u.displayName || "Host",
+      photoUrl: u.photoUrl || "",
+    };
+  } catch {
+    return null;
+  }
+};
+
+const emitGameState = async (socket, game, trustedUserId) => {
+  const host = await buildHostPayload(game.hostId);
+  const leaderboard = buildLeaderboard(game.players);
+  socket.emit("rf:game_state", {
+    gameCode: game.gameCode,
+    status: game.status,
+    bankTitle: game.bankTitle,
+    totalQuestions: game.totalQuestions,
+    timePerQuestion: game.timePerQuestion,
+    players: game.players.map(normalizePlayerPayload),
+    isHost: trustedUserId ? String(game.hostId) === String(trustedUserId) : false,
+    host,
+    leaderboard,
+    chatMessages: (game.chatMessages || []).slice(-30),
+  });
+};
 
 // ─── Main Game Flow Functions ─────────────────────────────────
 
@@ -407,17 +443,7 @@ export const initRapidFireSocket = (io) => {
           socket.gameCode = code;
           socket.playerId = trustedUserId;
 
-          // Send current game state so arena sets phase to "playing"
-          socket.emit("rf:game_state", {
-            gameCode: code,
-            status: game.status,
-            bankTitle: game.bankTitle,
-            totalQuestions: game.totalQuestions,
-            timePerQuestion: game.timePerQuestion,
-            players: game.players.map(normalizePlayerPayload),
-            isHost: String(game.hostId) === String(trustedUserId),
-            chatMessages: game.chatMessages.slice(-30),
-          });
+          await emitGameState(socket, game, trustedUserId);
 
           // Fetch and send the current question so the player doesn't miss it
           const gameWithQ = await fetchGameWithQuestions(code);
@@ -478,17 +504,7 @@ export const initRapidFireSocket = (io) => {
           .select("-questions")
           .lean();
 
-        // Send game state to the joining player
-        socket.emit("rf:game_state", {
-          gameCode: code,
-          status: updatedGame.status,
-          bankTitle: updatedGame.bankTitle,
-          totalQuestions: updatedGame.totalQuestions,
-          timePerQuestion: updatedGame.timePerQuestion,
-          players: updatedGame.players.map(normalizePlayerPayload),
-          isHost: String(updatedGame.hostId) === String(trustedUserId),
-          chatMessages: updatedGame.chatMessages.slice(-30),
-        });
+        await emitGameState(socket, updatedGame, trustedUserId);
 
         // Notify room
         rfNs.to(code).emit("rf:player_joined", {
@@ -525,17 +541,6 @@ export const initRapidFireSocket = (io) => {
           players: game.players.map(normalizePlayerPayload),
           allReady,
         });
-
-        // Host can start if ≥1 human is ready (bots fill in)
-        if (String(game.hostId) === String(trustedUserId) && humanPlayers.length >= 1) {
-          // Countdown 3 seconds
-          rfNs.to(code).emit("rf:countdown", { seconds: 3 });
-
-          const t = setTimeout(() => {
-            startGameWithBots(rfNs, code, 2);
-          }, 3000);
-          setGameTimer(code, "countdownTimer", t);
-        }
       } catch (err) {
         console.error("🔥 [RapidFire] ready error:", err.message);
       }
@@ -554,6 +559,18 @@ export const initRapidFireSocket = (io) => {
         if (!game || game.status !== "waiting") return;
         if (String(game.hostId) !== String(trustedUserId))
           return socket.emit("rf:error", { message: "Only host can start" });
+
+        const fullGame = await RapidFireGame.findOne({ gameCode: code })
+          .select("-questions")
+          .lean();
+        const humanPlayers = (fullGame?.players || []).filter((p) => !p.isBot);
+        const allReady =
+          humanPlayers.length > 0 && humanPlayers.every((p) => p.isReady);
+        if (!allReady) {
+          return socket.emit("rf:error", {
+            message: "Wait for every player to tap Ready",
+          });
+        }
 
         rfNs.to(code).emit("rf:countdown", { seconds: 3 });
 

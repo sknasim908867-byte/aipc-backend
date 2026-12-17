@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import AppErrorLog from "../models/appErrorLog.model.js";
+import { buildNoiseAppCrashMongoFilter } from "./appErrorLogController.js";
 
 const PAGE_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -144,6 +145,56 @@ export const listAppCrashUserSummary = async (req, res) => {
       hasNext: page * limit < total,
       users,
     });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * DELETE /admin/app-crashes/noise
+ * Removes Expo Go / RN Firebase / Facebook SDK / login-noise from Mongo.
+ */
+export const purgeNoiseAppCrashes = async (req, res) => {
+  try {
+    const result = await AppErrorLog.deleteMany(buildNoiseAppCrashMongoFilter());
+    res.json({ success: true, deleted: result.deletedCount ?? 0 });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /admin/app-crashes/bulk-delete
+ * Body: { ids: string[] }
+ */
+export const bulkDeleteAppCrashes = async (req, res) => {
+  try {
+    const raw = req.body?.ids;
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return res.status(400).json({ success: false, message: "ids array required" });
+    }
+    const ids = raw
+      .map((id) => String(id).trim())
+      .filter((id) => mongoose.isValidObjectId(id));
+    if (ids.length === 0) {
+      return res.status(400).json({ success: false, message: "No valid ids" });
+    }
+    const result = await AppErrorLog.deleteMany({ _id: { $in: ids } });
+    res.json({ success: true, deleted: result.deletedCount ?? 0 });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * DELETE /admin/app-crashes/all?userId=&q=&anonymous=1
+ * Deletes all records matching the same filters as listAppCrashes.
+ */
+export const deleteAllAppCrashes = async (req, res) => {
+  try {
+    const filter = buildListFilter(req.query || {});
+    const result = await AppErrorLog.deleteMany(filter);
+    res.json({ success: true, deleted: result.deletedCount ?? 0 });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

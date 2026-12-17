@@ -34,17 +34,41 @@ function requireR2Credentials() {
     return { accessKeyId, secretAccessKey };
 }
 
+/** Feed bucket lives on a separate Cloudflare account — use dedicated keys when set. */
+function getFeedR2Credentials() {
+    const accessKeyId = process.env.FEED_R2_ACCESS_KEY_ID || process.env.R2_ACCESS_KEY_ID;
+    const secretAccessKey = process.env.FEED_R2_SECRET_ACCESS_KEY || process.env.R2_SECRET_ACCESS_KEY;
+    if (!accessKeyId || !secretAccessKey) {
+        throw new Error("R2 is not configured. Set R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY.");
+    }
+    return { accessKeyId, secretAccessKey };
+}
+
+export function isFeedR2Configured() {
+    return Boolean(process.env.FEED_R2_ENDPOINT && process.env.FEED_R2_BUCKET);
+}
+
+export function isR2AccessDenied(err) {
+    const code = String(err?.name || err?.Code || "").trim();
+    const msg = String(err?.message || "").toLowerCase();
+    return code === "AccessDenied" || msg.includes("access denied") || msg.includes("not authorized");
+}
+
+function resolveFeedUploadContext() {
+    return isFeedR2Configured() ? R2_CONTEXT_FEED : R2_CONTEXT_DEFAULT;
+}
+
 /**
  * @param {typeof R2_CONTEXT_DEFAULT | typeof R2_CONTEXT_FEED} [context]
  */
 export function getClient(context = R2_CONTEXT_DEFAULT) {
     if (context === R2_CONTEXT_FEED) {
+        if (!isFeedR2Configured()) {
+            return getClient(R2_CONTEXT_DEFAULT);
+        }
         if (_clientFeed) return _clientFeed;
         const endpoint = process.env.FEED_R2_ENDPOINT;
-        const { accessKeyId, secretAccessKey } = requireR2Credentials();
-        if (!endpoint) {
-            throw new Error("FEED_R2_ENDPOINT is not set (required for feed / social R2).");
-        }
+        const { accessKeyId, secretAccessKey } = getFeedR2Credentials();
         _clientFeed = new S3Client({
             region: "auto",
             endpoint,
@@ -73,9 +97,10 @@ export function getClient(context = R2_CONTEXT_DEFAULT) {
  */
 export function getBucketName(context = R2_CONTEXT_DEFAULT) {
     if (context === R2_CONTEXT_FEED) {
-        const bucket = process.env.FEED_R2_BUCKET;
-        if (!bucket) throw new Error("FEED_R2_BUCKET is not set.");
-        return bucket;
+        if (!isFeedR2Configured()) {
+            return getBucketName(R2_CONTEXT_DEFAULT);
+        }
+        return process.env.FEED_R2_BUCKET;
     }
     const bucket = process.env.R2_BUCKET_NAME;
     if (!bucket) throw new Error("R2_BUCKET_NAME is not set.");
@@ -88,7 +113,11 @@ export function getBucketName(context = R2_CONTEXT_DEFAULT) {
  */
 export function getR2PublicBase(context = R2_CONTEXT_DEFAULT) {
     if (context === R2_CONTEXT_FEED) {
-        return (process.env.FEED_R2_PUBLIC_URL || "").replace(/\/+$/, "");
+        if (!isFeedR2Configured()) {
+            return getR2PublicBase(R2_CONTEXT_DEFAULT);
+        }
+        const feedBase = (process.env.FEED_R2_PUBLIC_URL || "").replace(/\/+$/, "");
+        return feedBase || getR2PublicBase(R2_CONTEXT_DEFAULT);
     }
     return (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
 }
@@ -133,12 +162,62 @@ export async function uploadFileToR2(filePath, mimetype, extension) {
  * @param {string} extension
  * @returns {Promise<string>} stories/… key (e.g. stories/1709123456789_abcd.mp4)
  */
+/**
+ * @returns {Promise<{ key: string, context: typeof R2_CONTEXT_DEFAULT | typeof R2_CONTEXT_FEED }>}
+ */
 export async function uploadRawFileStreamToFeedR2(filePath, mimetype, extension) {
     if (!filePath) {
         throw new Error("Missing file path");
     }
-    const readStream = createReadStream(filePath);
-    return uploadStreamToR2(readStream, mimetype, extension, { context: R2_CONTEXT_FEED });
+
+    async function attempt(context) {
+        const readStream = createReadStream(filePath);
+        const key = await uploadStreamToR2(readStream, mimetype, extension, { context });
+        return { key, context };
+    }
+
+    const primary = resolveFeedUploadContext();
+    try {
+        return await attempt(primary);
+    } catch (err) {
+        if (primary === R2_CONTEXT_FEED && isR2AccessDenied(err)) {
+            console.warn("[R2] Feed bucket access denied — retrying upload on default bucket");
+            return await attempt(R2_CONTEXT_DEFAULT);
+        }
+        throw err;
+    }
+}
+
+/**
+ * Upload a file to an explicit key (e.g. notes/{userId}/file.pdf) with feed→default fallback.
+ * @returns {Promise<{ key: string, context: typeof R2_CONTEXT_DEFAULT | typeof R2_CONTEXT_FEED, publicUrl: string }>}
+ */
+export async function uploadRawFileAtKeyToFeedR2(filePath, key, mimetype) {
+    if (!filePath || !key) {
+        throw new Error("Missing file path or object key");
+    }
+
+    async function attempt(context) {
+        const readStream = createReadStream(filePath);
+        const publicUrl = await putR2Object({
+            key,
+            body: readStream,
+            contentType: mimetype || "application/octet-stream",
+            context,
+        });
+        return { key, context, publicUrl };
+    }
+
+    const primary = resolveFeedUploadContext();
+    try {
+        return await attempt(primary);
+    } catch (err) {
+        if (primary === R2_CONTEXT_FEED && isR2AccessDenied(err)) {
+            console.warn("[R2] Feed bucket access denied — retrying keyed upload on default bucket");
+            return await attempt(R2_CONTEXT_DEFAULT);
+        }
+        throw err;
+    }
 }
 
 /**
@@ -432,9 +511,26 @@ export async function purgeTitanPostMediaFromR2(post, opts = {}) {
             await deleteFolderFromR2(prefix, opts);
         }
     }
-    for (const url of [post?.r2MediaUrl, post?.imageUrl]) {
+    for (const url of [post?.r2MediaUrl, post?.imageUrl, post?.videoUrl]) {
         const key = feedObjectKeyFromPublicUrl(url);
         if (key && !key.startsWith(`${STORIES_PREFIX}hls/`)) {
+            try {
+                await deleteFileFromR2(key, opts);
+            } catch {
+                /* best-effort */
+            }
+        }
+    }
+}
+
+/** PDF / exam attachment keys on feed R2 (not used for kept youtube / note_share retention). */
+export async function purgePostAttachmentsFromR2(post, opts = {}) {
+    for (const url of [
+        post?.noteMeta?.documentUrl,
+        post?.examCountdownMeta?.documentUrl,
+    ]) {
+        const key = feedObjectKeyFromPublicUrl(url);
+        if (key) {
             try {
                 await deleteFileFromR2(key, opts);
             } catch {

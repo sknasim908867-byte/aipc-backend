@@ -14,9 +14,9 @@
  */
 
 import jwt from "jsonwebtoken";
-import v8 from "v8"; // Native V8 engine access for memory stats
 import User from "../models/userModel.js";
 import { serror } from "../utils/structuredLog.js";
+import { loadAuthUser, invalidateAuthUserCache } from "../utils/authUserCache.js";
 
 /** Normalize x-device-id the same way as social/token routes (max 128 alnum, underscore, hyphen). */
 function sanitizeDeviceIdHeader(raw) {
@@ -28,14 +28,7 @@ function sanitizeDeviceIdHeader(raw) {
 // 1. ⚙️ CORE CONFIGURATION & TUNING
 // ========================================================================================================
 
-const _authMaxRss = Number(process.env.AUTH_MAX_RSS_MB);
 const CONFIG = {
-    // 🧠 Memory Safety Limits (1GB VPS Optimization); raise AUTH_MAX_RSS_MB on larger VPS if legit spikes reject admins with 503
-    MEMORY: {
-        MAX_RSS_MB: Number.isFinite(_authMaxRss) && _authMaxRss > 0 ? _authMaxRss : 900,
-        WARNING_MB: 800, // Warning limit (Log warning)
-    },
-    
     // 🛡️ Active Defense Settings
     DEFENSE: {
         MAX_FAILED_ATTEMPTS: 10,
@@ -88,7 +81,7 @@ const Logger = {
         if (CONFIG.DEBUG) console.log(`ℹ️ [AUTH] ${msg}`, meta || "");
     },
     warn: (msg, meta) => console.warn(`⚠️ [AUTH WARNING] ${msg}`, meta || ""),
-    error: (msg, err) => console.error(`🔥 [AUTH ERROR] ${msg}`, err.message || err),
+    error: (msg, err) => console.error(`🔥 [AUTH ERROR] ${msg}`, err?.message || err || ""),
     
     // Audit Log for Security Events
     audit: (action, userId, ip, status) => {
@@ -99,28 +92,7 @@ const Logger = {
 };
 
 // ========================================================================================================
-// 4. 🏥 MEMORY GUARD (The Watchdog)
-// ========================================================================================================
-
-const checkMemoryHealth = () => {
-    const memoryUsage = process.memoryUsage();
-    const rssMB = Math.round(memoryUsage.rss / 1024 / 1024);
-
-    if (rssMB > CONFIG.MEMORY.MAX_RSS_MB) {
-        Logger.error(`CRITICAL MEMORY USAGE: ${rssMB}MB. Rejecting Auth Request.`);
-        if (global.gc) global.gc();
-        return false; // Server is unhealthy
-    }
-
-    if (rssMB > CONFIG.MEMORY.WARNING_MB) {
-        Logger.warn(`High Memory Usage: ${rssMB}MB`);
-    }
-
-    return true; // Server is healthy
-};
-
-// ========================================================================================================
-// 5. 🛡️ PROTECT MIDDLEWARE (THE CORE)
+// 4. 🛡️ PROTECT MIDDLEWARE (THE CORE)
 // ========================================================================================================
 
 const protect = async (req, res, next) => {
@@ -133,10 +105,6 @@ const protect = async (req, res, next) => {
         // --------------------------------------------------------
         if (SecurityStore.panicMode) {
             return res.status(503).json({ message: "🔒 System in lockdown. Try again later." });
-        }
-
-        if (!checkMemoryHealth()) {
-            return res.status(503).json({ message: "Server busy. Please wait a moment." });
         }
 
         // --------------------------------------------------------
@@ -171,45 +139,45 @@ const protect = async (req, res, next) => {
         // 4.1 Check Ban List (O(1) Lookup)
         if (SecurityStore.bannedUsers.has(decoded.id)) {
             Logger.audit("LOGIN_ATTEMPT", decoded.id, req.ip, "DENIED (BANNED)");
-            return res.status(403).json({ message: "Account suspended." });
+            return res.status(403).json({
+                success: false,
+                code: "ACCOUNT_SUSPENDED",
+                message: "Your account has been suspended. Contact support if you believe this is a mistake.",
+            });
         }
 
         // 4.2 Check Token Version (Instant Revocation)
         const minVersion = SecurityStore.tokenVersions.get(decoded.id) || 0;
-        if (decoded.v && decoded.v < minVersion) {
+        const tokenVersion = Number(decoded.v) || 0;
+        if (minVersion > 0 && tokenVersion < minVersion) {
             Logger.audit("TOKEN_USE", decoded.id, req.ip, "DENIED (REVOKED)");
             return res.status(401).json({ message: "Session expired. Please login again." });
         }
 
         // --------------------------------------------------------
-        // STEP 5: DATABASE LOOKUP (Optimized)
+        // STEP 5: USER LOOKUP (L1 cache → Redis → Mongo fallback)
         // --------------------------------------------------------
-        
-        // Use .lean() to return Plain JS Object. Saves memory.
-        const user = await User.findById(decoded.id)
-            .select("-password -__v") 
-            .lean();
+        const user = await loadAuthUser(decoded.id);
 
         if (!user) {
             console.error(`❌ [AUTH] User not found for ID: ${decoded.id}`); // Explicit Log
             return res.status(401).json({ message: "User no longer exists" });
         }
 
-        // --------------------------------------------------------
-        // STEP 6: DATA NORMALIZATION (Fixing the .lean() issue)
-        // --------------------------------------------------------
-        
-        // 🔥 CRITICAL FIX: .lean() removes virtuals. Manually restore 'id'.
-        user.id = user._id.toString();
-        // user._id remains Object(id), user.id becomes String(id)
+        // user.id already set by loadAuthUser
 
         // --------------------------------------------------------
-        // STEP 7: FINAL VALIDATION
+        // STEP 6: DATA NORMALIZATION (Fixing the .lean() issue)
         // --------------------------------------------------------
 
         if (user.isBanned) {
             SecurityStore.bannedUsers.add(user.id); // Sync to memory
-            return res.status(403).json({ message: "Account is banned" });
+            invalidateAuthUserCache(user.id);
+            return res.status(403).json({
+                success: false,
+                code: "ACCOUNT_SUSPENDED",
+                message: "Your account has been suspended. Contact support if you believe this is a mistake.",
+            });
         }
 
         if (user.accountDeletedAt) {
@@ -223,7 +191,11 @@ const protect = async (req, res, next) => {
             user.blockedDeviceIds.includes(reqDevice)
         ) {
             Logger.audit("DEVICE_BLOCKED", decoded.id, req.ip, "DENIED");
-            return res.status(403).json({ message: "This device is not allowed to access this account." });
+            return res.status(403).json({
+                success: false,
+                code: "DEVICE_BLOCKED",
+                message: "Your account has been suspended on this device. Use another device or contact support.",
+            });
         }
 
         req.user = user;
@@ -366,9 +338,26 @@ const restrictTo = (...roles) => {
 // ========================================================================================================
 
 const SecurityController = {
-    banUser: (id) => SecurityStore.bannedUsers.add(id.toString()),
-    unbanUser: (id) => SecurityStore.bannedUsers.delete(id.toString()),
-    revokeUserTokens: (id, version) => SecurityStore.tokenVersions.set(id.toString(), version),
+    banUser: (id) => {
+        SecurityStore.bannedUsers.add(id.toString());
+        invalidateAuthUserCache(id);
+    },
+    /** Remove ban flag + token revocation floor so the user can sign in again after admin unban. */
+    unbanUser: (id) => {
+        const sid = id.toString();
+        SecurityStore.bannedUsers.delete(sid);
+        SecurityStore.tokenVersions.delete(sid);
+        invalidateAuthUserCache(id);
+    },
+    /** Drop in-memory revocation floor (e.g. after device unblock). */
+    clearTokenRevocation: (id) => {
+        SecurityStore.tokenVersions.delete(id.toString());
+        invalidateAuthUserCache(id);
+    },
+    revokeUserTokens: (id, version) => {
+        SecurityStore.tokenVersions.set(id.toString(), version);
+        invalidateAuthUserCache(id);
+    },
     getMetrics: () => ({
         bannedCount: SecurityStore.bannedUsers.size,
         activeRevocations: SecurityStore.tokenVersions.size,
@@ -397,9 +386,8 @@ const optionalAuth = async (req, res, next) => {
         if (!token || !process.env.JWT_SECRET) return next();
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        const user = await User.findById(decoded.id).select("-password -__v").lean();
+        const user = await loadAuthUser(decoded.id);
         if (user && !user.accountDeletedAt) {
-            user.id = user._id.toString();
             req.user = user;
         }
     } catch (_) {
@@ -419,4 +407,5 @@ export {
     optionalAuth,
     SecurityController, 
     SecurityStore,
+    invalidateAuthUserCache,
 };

@@ -157,7 +157,11 @@ const QuestionBankSchema = new mongoose.Schema({
     
     isPremium: { type: Boolean, default: false, index: true },
     isPublished: { type: Boolean, default: true, index: true },
-    isActive: { type: Boolean, default: true }, // Soft Delete
+    isActive: { type: Boolean, default: true }, // Legacy disable flag (not Recycle Bin)
+
+    // 24-hour Recycle Bin — soft delete; TTL index purges after deletedAt + 24h
+    isDeleted: { type: Boolean, default: false, index: true },
+    deletedAt: { type: Date, default: null },
 
     // 💰 PAID ACCESS CONFIG
     paidConfig: {
@@ -272,6 +276,9 @@ QuestionBankSchema.methods.toPublicJSON = function() {
 };
 
 // Prevent Model Overwrite during Hot Reloads
+QuestionBankSchema.index({ deletedAt: 1 }, { expireAfterSeconds: 86400, sparse: true });
+QuestionBankSchema.index({ createdBy: 1, isDeleted: 1, deletedAt: -1 });
+
 const QuestionBank = mongoose.models.QuestionBank || mongoose.model("QuestionBank", QuestionBankSchema);
 
 // Virtual Model for specific Question Operations (if needed by other controllers)

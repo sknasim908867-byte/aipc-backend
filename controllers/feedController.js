@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { randomBytes } from "crypto";
 import mongoose from "mongoose";
 import sharp from "sharp";
 import Post from "../models/Post.js";
@@ -9,21 +10,51 @@ import FeedPost from "../models/FeedPost.js";
 import { feedDB } from "../config/db.js";
 import { postCategoryTag } from "../services/RecommendationEngine.js";
 import { getPersonalizedFeed } from "../services/feedService.js";
+import { getTrendingFeed } from "../services/trendingFeedService.js";
 import { syncMatrixFromInteraction } from "../services/userProfileMatrixService.js";
 import { recordDeepLearningEngagement } from "../services/AILearningEngine.js";
-import { getCachedFeed, setCachedFeed } from "../services/cacheService.js";
+import { getCachedFeed, setCachedFeed, clearSmartFeedLruCache } from "../services/cacheService.js";
 import { awardFeedXp } from "../services/feedEngagementService.js";
 import { compressData, decompressData } from "../utils/compressor.js";
 import {
     uploadRawFileStreamToFeedR2,
+    uploadRawFileAtKeyToFeedR2,
+    isR2AccessDenied,
     R2_CONTEXT_FEED,
+    R2_CONTEXT_DEFAULT,
     publicUrlForKey,
     getR2PublicBase,
 } from "../services/r2Storage.js";
 import { populateMainUser } from "../utils/crossDbPopulate.js";
-import { mergeEngagementIntoFeedPostDocs } from "../services/engagementService.js";
-import { resolveUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
+import {
+    mergeEngagementIntoFeedPostDocs,
+    mergeViewBufferIntoPostDocs,
+} from "../services/engagementService.js";
+import { expandPostMcqForClient } from "../services/feedPostExpansion.js";
+import { resolvePostR2Urls } from "../services/feedService.js";
+import { createMirrorPostFromFeedPost } from "../services/profilePostMirror.js";
+import { pushExamCountdownToTargetUsers } from "../services/examCountdownPushService.js";
+import {
+    getAuthorExamCountdownBlock,
+    supersedeAuthorExamCountdowns,
+    isExamCountdownActive,
+    filterActiveExamCountdownRows,
+} from "../services/examCountdownService.js";
+import User from "../models/userModel.js";
+import { publicUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
 import { getCachedBlockedUsers } from "../services/blockCacheService.js";
+import { filterPostsFromDeletedAuthors, isDeletedAccount } from "../utils/activeUser.js";
+import {
+    verifyMagicBytes,
+    materializeGzipPdfSafe,
+} from "../utils/verifyMagicBytes.js";
+import {
+    assertUploadSizeByDetectedMime,
+    cleanupTempFile,
+} from "../services/uploadService.js";
+import {
+    FEED_DOC_MAX_BYTES,
+} from "../constants/feedUploadLimits.js";
 
 const toObjectId = (id) => {
     try {
@@ -50,9 +81,84 @@ function isValidSmartFeedRow(row) {
         return true;
     }
 
+    if (type === "youtube") {
+        const ym = row.youtubeMeta;
+        return Boolean(ym?.videoId || ym?.playlistId);
+    }
+
     const key = String(row.r2Url || row.r2MediaKey || "").trim();
-    const mediaUrl = String(row.mediaUrl || row.r2MediaUrl || "").trim();
+    const mediaUrl = String(
+        row.mediaUrl || row.r2MediaUrl || row.imageUrl || row.videoUrl || row.hlsMasterUrl || ""
+    ).trim();
+    const text = String(row.text || "").trim();
+    const socialCardTypes = new Set([
+        "post",
+        "bank_share",
+        "bank_repost",
+        "result_share",
+        "challenge",
+        "challenge_activity",
+        "video",
+        "reel",
+        "exam_countdown",
+        "note_share",
+        "youtube",
+    ]);
+    if (socialCardTypes.has(type) && (text || row.bankId || row.bankMeta || row.examCountdownMeta || row.noteMeta)) {
+        if (type === "exam_countdown" && !isExamCountdownActive(row)) return false;
+        return true;
+    }
+    if (["image", "post", "video", "reel"].includes(type) && (mediaUrl || key)) return true;
     return Boolean(key || mediaUrl);
+}
+
+/**
+ * When FeedPost (smart pipeline) is empty, serve visible social Post docs so Trending still works.
+ */
+async function loadSocialPostsAsSmartFeed({ limit, cursorRaw, categoryRaw, blockedUserObjIds }) {
+    const postFilter = { isDeleted: false, isHidden: false };
+    if (blockedUserObjIds.length > 0) {
+        postFilter.author = { $nin: blockedUserObjIds };
+    }
+    if (categoryRaw) {
+        postFilter.categoryTag = categoryRaw;
+    }
+    if (cursorRaw) {
+        const lastId = toObjectId(cursorRaw);
+        if (!lastId) return [];
+        postFilter._id = { $lt: lastId };
+    }
+
+    const rows = await Post.find(postFilter)
+        .sort({ _id: -1 })
+        .limit(limit)
+        .populate(populateMainUser("author", "name photoUrl userId role bio targetExams accountDeletedAt"))
+        .lean();
+
+    const enriched = rows.map((post) => {
+        const resolved = resolvePostR2Urls(post);
+        const auth = resolved.author;
+        if (auth && typeof auth === "object" && auth._id) {
+            resolved.author = {
+                ...auth,
+                photoUrl: publicUserPhotoUrl(auth.photoUrl),
+            };
+        }
+        const mediaUrl =
+            resolved.r2MediaUrl || resolved.videoUrl || resolved.imageUrl || resolved.hlsMasterUrl || "";
+        return expandPostMcqForClient({
+            ...resolved,
+            socialPostId: String(resolved._id),
+            mediaUrl: mediaUrl || undefined,
+            likeCount: resolved.likeCount || 0,
+            commentCount: resolved.commentCount || 0,
+            viewCount: resolved.viewCount ?? 0,
+            _feedSource: "social_fallback",
+        });
+    });
+
+    await mergeViewBufferIntoPostDocs(enriched);
+    return filterActiveExamCountdownRows(filterForYouPosts(enriched));
 }
 
 function filterValidFeedPostPayloads(rows) {
@@ -68,32 +174,61 @@ function isValidForYouPost(p) {
 
 function filterForYouPosts(posts) {
     if (!Array.isArray(posts)) return [];
-    return posts.filter(isValidForYouPost);
+    return filterPostsFromDeletedAuthors(posts.filter(isValidForYouPost));
 }
 
 /**
  * GET /api/v1/feed/foryou (and /api/feed/foryou)
- * Supports cursor-based pagination via `?cursor=<lastPostId>` (preferred) or legacy `?page=`.
+ * Cursor pagination only: `?cursorId=<lastPostId>` (alias: `?cursor=`).
  */
 export const getForYouFeed = async (req, res) => {
     try {
         const userId = req.user._id || req.user.id;
-        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-        const cursorId = req.query.cursor ? String(req.query.cursor).trim() : null;
+        const cursorRaw = req.query.cursorId ?? req.query.cursor;
+        const cursorId = cursorRaw ? String(cursorRaw).trim() : null;
 
-        const result = await getPersonalizedFeed(userId, page, cursorId);
+        const result = await getPersonalizedFeed(userId, cursorId);
 
         res.json({
             success: true,
             data: filterForYouPosts(result.data),
             hasMore: result.hasMore,
-            page: result.page,
             nextCursor: result.nextCursor || undefined,
             profileSummary: result.profileSummary,
         });
     } catch (err) {
         console.error("[feed/foryou]", err?.message || err);
         res.status(500).json({ success: false, message: "Could not load personalized feed." });
+    }
+};
+
+/**
+ * GET /api/v1/feed/trending
+ * Engagement-ranked feed with follower / 2-hop network boost.
+ */
+export const getTrendingFeedHandler = async (req, res) => {
+    try {
+        const userId = req.user._id || req.user.id;
+        const cursorId = req.query.cursor ? String(req.query.cursor).trim() : null;
+        const tag =
+            (req.query.tag != null ? String(req.query.tag).trim() : "") ||
+            (req.query.category != null ? String(req.query.category).trim() : "") ||
+            null;
+        const limitRaw = parseInt(String(req.query.limit ?? "15"), 10);
+        const limit = Math.min(50, Math.max(1, Number.isFinite(limitRaw) ? limitRaw : 15));
+
+        const result = await getTrendingFeed(userId, { cursorId, limit, tag });
+
+        res.json({
+            success: true,
+            data: filterForYouPosts(result.data),
+            hasMore: result.hasMore,
+            nextCursor: result.nextCursor || undefined,
+            source: "trending",
+        });
+    } catch (err) {
+        console.error("[feed/trending]", err?.message || err);
+        res.status(500).json({ success: false, message: "Could not load trending feed." });
     }
 };
 
@@ -113,14 +248,23 @@ function expandLeanFeedPost(doc, envelope) {
 /** Map populated `userId` + R2 key into the same author / media fields the mobile feed expects. */
 function shapeSmartFeedRowForClient(doc) {
     const out = { ...doc };
+    if (out._id) out.feedPostId = String(out._id);
+    if (out.postId) {
+        out.socialPostId = String(out.postId);
+        out.profilePostId = String(out.postId);
+    }
     const u = out.userId;
+    if (isDeletedAccount(u)) {
+        return null;
+    }
     if (u && typeof u === "object" && u._id) {
         out.author = {
             _id: u._id,
             name: u.name || "Student",
-            photoUrl: resolveUserPhotoUrl(u.photoUrl),
+            photoUrl: publicUserPhotoUrl(u.photoUrl),
             role: u.role || "student",
             bio: u.bio || "",
+            targetExams: Array.isArray(u.targetExams) ? u.targetExams : [],
         };
     } else if (u) {
         out.author = { _id: u, name: "Student", role: "student" };
@@ -128,19 +272,93 @@ function shapeSmartFeedRowForClient(doc) {
         out.author = { _id: null, name: "Student", role: "student" };
     }
     const key = (out.r2Url || "").trim() || (out.r2MediaKey || "").trim();
-    const basePublic = getR2PublicBase(R2_CONTEXT_FEED);
-    if (key && basePublic) {
-        const url = `${basePublic}/${key}`;
-        out.mediaUrl = url;
-        out.r2MediaUrl = url;
+    const meta = out.metadata && typeof out.metadata === "object" ? out.metadata : {};
+    const content = out.content && typeof out.content === "object" ? out.content : {};
+    const metaKey = String(meta.r2Key || content.r2Key || "").trim();
+    const r2Ctx = meta.r2Context || content.r2Context || out.metadata?.r2Context || out.content?.r2Context;
+    const basePublic = getR2PublicBase(r2Ctx === "default" ? R2_CONTEXT_DEFAULT : R2_CONTEXT_FEED);
+    const mediaKey = key || metaKey;
+    if (mediaKey) {
+        const url = basePublic
+            ? `${basePublic}/${mediaKey.replace(/^\//, "")}`
+            : publicUrlForKey(mediaKey, r2Ctx === "default" ? R2_CONTEXT_DEFAULT : R2_CONTEXT_FEED);
+        if (url) {
+            out.mediaUrl = url;
+            out.r2MediaUrl = url;
+            out.imageUrl = out.imageUrl || url;
+            if (!out.r2Url) out.r2Url = mediaKey;
+        }
+    }
+    if (typeof meta.hlsMasterUrl === "string" && meta.hlsMasterUrl.trim()) {
+        out.hlsMasterUrl = meta.hlsMasterUrl.trim();
+    }
+    if (typeof meta.videoUrl === "string" && meta.videoUrl.trim()) {
+        out.videoUrl = meta.videoUrl.trim();
     }
     if (out.type === "mcq" && out.content?.payload && !out.mcq) {
         out.mcq = out.content.payload;
+        out.type = "mcq";
     }
     if (typeof out.content?.caption === "string" && !out.text) {
         out.text = out.content.caption;
     }
+    if (!out.text) {
+        const cap = String(meta.caption || content.caption || content.text || "").trim();
+        if (cap) out.text = cap;
+    }
+    const cardKind = String(
+        out.feedCardType || meta.kind || (content.kind === "exam_countdown" ? "exam_countdown" : "") || "",
+    ).toLowerCase();
+    if (cardKind === "exam_countdown") {
+        out.type = "exam_countdown";
+        const examName = String(meta.examName || content.examName || "").trim();
+        const examDate = meta.examDate || content.examDate || null;
+        out.examCountdownMeta = {
+            examName,
+            examDate,
+            prizeText: String(meta.prizeText || content.prizeText || "").trim(),
+            attachmentKind: String(meta.attachmentKind || content.attachmentKind || "none").toLowerCase(),
+            documentUrl: meta.documentUrl || null,
+        };
+        if (examName) out.targetExams = [examName];
+        if (examDate) out.expiresAt = examDate;
+        if (!out.text) out.text = meta.caption || (examName ? `${examName} exam alert` : "Exam alert");
+        if (!isExamCountdownActive(out)) return null;
+    }
+    if (out.type === "exam_countdown" && !isExamCountdownActive(out)) return null;
     return out;
+}
+
+const SMART_FEED_SOCIAL_TYPES = new Set([
+    "note_share",
+    "exam_countdown",
+    "bank_share",
+    "bank_repost",
+    "mcq",
+    "image",
+    "video",
+    "reel",
+    "post",
+    "youtube",
+]);
+
+/** Blend main-DB social cards (notes, exam alerts, MCQs) into Trending head page. */
+async function mergeSocialPostsIntoSmartFeed(data, { limit, blockedUserObjIds, categoryRaw }) {
+    if (!Array.isArray(data)) return data;
+    const social = await loadSocialPostsAsSmartFeed({
+        limit: Math.max(limit, 15),
+        cursorRaw: "",
+        categoryRaw,
+        blockedUserObjIds,
+    });
+    const seen = new Set(data.map((r) => String(r._id)));
+    const extras = social.filter(
+        (p) => SMART_FEED_SOCIAL_TYPES.has(p.type) && p._id && !seen.has(String(p._id)) && isExamCountdownActive(p),
+    );
+    if (!extras.length) return data;
+    const merged = [...data, ...extras];
+    merged.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    return merged.slice(0, limit);
 }
 
 /**
@@ -177,34 +395,77 @@ export const getSmartFeed = async (req, res) => {
         const cacheKey = cursorRaw ? null : `feed_${categoryKey}_head_${limit}`;
         if (cacheKey) {
             const cached = getCachedFeed(cacheKey);
-            if (cached !== undefined) {
-                const data = filterValidFeedPostPayloads(cached.map((row) => ({ ...row })));
-                await mergeEngagementIntoFeedPostDocs(data);
-                const hasMore = cached.length === limit;
-                let nextCursor;
-                if (data.length) {
-                    nextCursor = hasMore ? String(data[data.length - 1]._id) : undefined;
-                } else if (hasMore && cached.length) {
-                    nextCursor = String(cached[cached.length - 1]._id);
-                }
-                return res.json({
-                    success: true,
-                    data,
-                    hasMore,
-                    limit,
-                    nextCursor,
-                    source: "cache",
+            if (cached !== undefined && cached.length > 0) {
+                // Deduplicate by _id (prevents repeat rows on back-to-back refreshes)
+                const seenIds = new Set();
+                const dedupedCached = cached.filter((row) => {
+                    const id = row?._id ? String(row._id) : null;
+                    if (!id || seenIds.has(id)) return false;
+                    seenIds.add(id);
+                    return true;
                 });
+                let data = filterPostsFromDeletedAuthors(
+                    filterValidFeedPostPayloads(dedupedCached.map((row) => ({ ...row })))
+                );
+                if (data.length > 0) {
+                    await mergeEngagementIntoFeedPostDocs(data);
+                    if (!cursorRaw) {
+                        data = await mergeSocialPostsIntoSmartFeed(data, {
+                            limit,
+                            blockedUserObjIds,
+                            categoryRaw,
+                        });
+                    }
+                    const hasMore = data.length === limit;
+                    let nextCursor;
+                    if (data.length) {
+                        nextCursor = hasMore ? String(data[data.length - 1]._id) : undefined;
+                    } else if (hasMore && cached.length) {
+                        nextCursor = String(cached[cached.length - 1]._id);
+                    }
+                    return res.json({
+                        success: true,
+                        data,
+                        hasMore,
+                        limit,
+                        nextCursor,
+                        source: "cache",
+                    });
+                }
+                clearSmartFeedLruCache();
             }
+        }
+
+        const feedPostCount = await FeedPost.estimatedDocumentCount();
+        if (feedPostCount === 0) {
+            const data = await loadSocialPostsAsSmartFeed({
+                limit,
+                cursorRaw,
+                categoryRaw,
+                blockedUserObjIds,
+            });
+            const hasMore = data.length === limit;
+            const nextCursor = hasMore && data.length ? String(data[data.length - 1]._id) : undefined;
+            if (cacheKey && data.length > 0) {
+                setCachedFeed(cacheKey, data);
+            }
+            return res.json({
+                success: true,
+                data,
+                hasMore,
+                limit,
+                nextCursor,
+                source: "social_fallback",
+            });
         }
 
         const rows = await FeedPost.find(filter)
             .sort({ _id: -1 })
             .limit(limit)
             .select(
-                "userId storyId postId category type r2Url r2MediaKey compressedMetadata compressedData viewCount likeCount commentCount createdAt updatedAt"
+                "userId storyId postId category type feedCardType r2Url r2MediaKey compressedMetadata compressedData viewCount likeCount commentCount createdAt updatedAt expiresAt"
             )
-            .populate(populateMainUser("userId", "name photoUrl userId role bio"))
+            .populate(populateMainUser("userId", "name photoUrl userId role bio targetExams"))
             .lean();
 
         const envelopes = await Promise.all(
@@ -222,13 +483,39 @@ export const getSmartFeed = async (req, res) => {
 
         const base = rows
             .map((doc, i) => expandLeanFeedPost(doc, envelopes[i]))
-            .map((row) => shapeSmartFeedRowForClient(row));
-        if (cacheKey) {
-            setCachedFeed(cacheKey, base);
+            .map((row) => shapeSmartFeedRowForClient(row))
+            .filter(Boolean);
+        let data = filterPostsFromDeletedAuthors(
+            filterValidFeedPostPayloads(base).map((row) => ({ ...row }))
+        );
+        let source = "db";
+
+        if (data.length === 0) {
+            data = await loadSocialPostsAsSmartFeed({
+                limit,
+                cursorRaw,
+                categoryRaw,
+                blockedUserObjIds,
+            });
+            source = "social_fallback";
+        } else {
+            await mergeEngagementIntoFeedPostDocs(data);
+            if (!cursorRaw) {
+                data = await mergeSocialPostsIntoSmartFeed(data, {
+                    limit,
+                    blockedUserObjIds,
+                    categoryRaw,
+                });
+            }
         }
-        const data = filterValidFeedPostPayloads(base).map((row) => ({ ...row }));
-        await mergeEngagementIntoFeedPostDocs(data);
-        const hasMore = rows.length === limit;
+
+        // Always cache the already-filtered payload — never raw rows that may contain
+        // deleted-user entries (they would be served from cache until TTL expires).
+        if (cacheKey && data.length > 0) {
+            setCachedFeed(cacheKey, data);
+        }
+
+        const hasMore = data.length === limit;
         let nextCursor;
         if (data.length) {
             nextCursor = hasMore ? String(data[data.length - 1]._id) : undefined;
@@ -241,7 +528,7 @@ export const getSmartFeed = async (req, res) => {
             hasMore,
             limit,
             nextCursor,
-            source: "db",
+            source,
         });
     } catch (err) {
         console.error("[feed/smart]", err?.message || err);
@@ -268,8 +555,42 @@ function extensionFromUpload(file) {
     return map[mime] || "bin";
 }
 
+function uploadErrorMessage(err, fallback = "Upload failed.") {
+    if (isR2AccessDenied(err)) {
+        return "Media storage is temporarily unavailable. Please try again in a few minutes.";
+    }
+    return err?.message || fallback;
+}
+
+function isClientPreCompressed(req) {
+    return String(req.headers["x-client-compressed"] || "").trim() === "1";
+}
+
+/** App sends gzip PDF — gunzip once and store raw PDF (no sharp / re-compress). */
+async function materializeClientPdfUpload(tmpPath, req) {
+    const uploadMime = String(req.file?.mimetype || "").toLowerCase();
+    const isGzipPdf =
+        isClientPreCompressed(req) &&
+        (uploadMime === "application/gzip" || /\.pdf\.gz$/i.test(req.file?.originalname || ""));
+    if (!isGzipPdf) {
+        return {
+            uploadPath: tmpPath,
+            uploadMime: uploadMime || "application/octet-stream",
+            ext: "pdf",
+            cleanupPath: null,
+        };
+    }
+
+    const gzipOk = await verifyMagicBytes(tmpPath, "application/gzip");
+    if (!gzipOk) {
+        throw new Error("Invalid gzip PDF upload.");
+    }
+
+    const originalMime = String(req.headers["x-original-mime"] || "application/pdf").toLowerCase();
+    return materializeGzipPdfSafe(tmpPath, originalMime);
+}
+
 /**
- * POST /api/v1/feed/upload — multipart → temp disk → **stream** to feed R2 (multipart upload, low peak RAM).
  * Binary media is stored raw on R2; only the JSON envelope in Mongo is gzip-compressed (`compressedMetadata`).
  */
 export const uploadPost = async (req, res) => {
@@ -292,6 +613,7 @@ export const uploadPost = async (req, res) => {
         }
 
         let r2Key = "";
+        let r2Context = R2_CONTEXT_FEED;
         let content;
 
         if (typeRaw === "mcq") {
@@ -305,12 +627,19 @@ export const uploadPost = async (req, res) => {
             }
             const st = await fs.promises.stat(tmpPath);
             let uploadPath = tmpPath;
-            let uploadMime = req.file.mimetype || "application/octet-stream";
+            let uploadMime =
+                req.file.detectedMime || req.file.mimetype || "application/octet-stream";
             let ext = extensionFromUpload(req.file);
 
-            // SCALE-FIX 2.2: Compress images to WebP (1080px wide, q82) before R2 upload — saves ~80% storage
+            const sizeCheck = assertUploadSizeByDetectedMime(uploadMime, st.size);
+            if (!sizeCheck.ok) {
+                cleanupTempFile(tmpPath);
+                return res.status(sizeCheck.status).json({ success: false, message: sizeCheck.message });
+            }
+            uploadMime = sizeCheck.detectedMime || uploadMime;
+
             const isImageUpload = uploadMime.startsWith("image/");
-            if (isImageUpload) {
+            if (isImageUpload && !isClientPreCompressed(req)) {
                 try {
                     webpTmpPath = path.join(os.tmpdir(), `aipc_webp_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
                     await sharp(tmpPath)
@@ -327,7 +656,16 @@ export const uploadPost = async (req, res) => {
             }
 
             const stUpload = await fs.promises.stat(uploadPath);
-            r2Key = await uploadRawFileStreamToFeedR2(uploadPath, uploadMime, ext);
+            const postSizeCheck = assertUploadSizeByDetectedMime(uploadMime, stUpload.size);
+            if (!postSizeCheck.ok) {
+                cleanupTempFile(uploadPath);
+                if (tmpPath !== uploadPath) cleanupTempFile(tmpPath);
+                return res.status(postSizeCheck.status).json({ success: false, message: postSizeCheck.message });
+            }
+
+            const uploaded = await uploadRawFileStreamToFeedR2(uploadPath, uploadMime, ext);
+            r2Key = uploaded.key;
+            r2Context = uploaded.context;
             if (webpTmpPath) {
                 await fs.promises.unlink(webpTmpPath).catch(() => {});
                 webpTmpPath = null;
@@ -346,6 +684,7 @@ export const uploadPost = async (req, res) => {
         const envelopeMeta = {
             ...metadata,
             r2Key,
+            r2Context,
             uploadedAt: new Date().toISOString(),
             storageEncoding: "identity",
         };
@@ -361,6 +700,25 @@ export const uploadPost = async (req, res) => {
             compressedMetadata,
         });
 
+        const caption =
+            (typeof metadata?.caption === "string" && metadata.caption.trim()) || "";
+
+        let profilePostId = doc._id;
+        try {
+            const mirror = await createMirrorPostFromFeedPost(
+                {
+                    ...doc.toObject(),
+                    metadata: { ...metadata, caption, r2Key },
+                    content,
+                },
+                { incrementCount: true }
+            );
+            profilePostId = mirror._id;
+        } catch (mirrorErr) {
+            console.warn("[feed/upload] profile mirror failed:", mirrorErr?.message || mirrorErr);
+            await User.findByIdAndUpdate(userId, { $inc: { postCount: 1 } }).catch(() => {});
+        }
+
         if (tmpPath) {
             await fs.promises.unlink(tmpPath).catch(() => {});
         }
@@ -368,11 +726,13 @@ export const uploadPost = async (req, res) => {
             await fs.promises.unlink(webpTmpPath).catch(() => {});
         }
 
-        const publicMediaUrl = r2Key ? publicUrlForKey(r2Key, R2_CONTEXT_FEED) : "";
+        const publicMediaUrl = r2Key ? publicUrlForKey(r2Key, r2Context) : "";
 
+        clearSmartFeedLruCache();
         return res.status(201).json({
             success: true,
-            postId: doc._id,
+            postId: profilePostId,
+            feedPostId: doc._id,
             r2Url: r2Key,
             mediaUrl: publicMediaUrl || undefined,
         });
@@ -380,7 +740,355 @@ export const uploadPost = async (req, res) => {
         console.error("[feed/upload]", err?.message || err);
         if (tmpPath) fs.unlink(tmpPath, () => {});
         if (webpTmpPath) fs.unlink(webpTmpPath, () => {});
-        res.status(500).json({ success: false, message: err?.message || "Upload failed." });
+        res.status(500).json({ success: false, message: uploadErrorMessage(err) });
+    }
+};
+
+const EXAM_COUNTDOWN_MAX_BYTES = FEED_DOC_MAX_BYTES;
+
+function attachmentKindFromMime(mime) {
+    const m = String(mime || "").toLowerCase();
+    if (m === "application/pdf") return "pdf";
+    if (m.includes("jpeg") || m.includes("jpg")) return "jpeg";
+    if (m.includes("png")) return "png";
+    if (m.includes("webp")) return "webp";
+    return "none";
+}
+
+/**
+ * POST /api/v1/feed/exam-countdown — JPEG/PDF up to 3MB → feed R2 + lean FeedPost + push targetExams cohort.
+ */
+export const uploadExamCountdown = async (req, res) => {
+    const tmpPath = req.file?.path;
+    let webpTmpPath = null;
+    let pdfTmpPath = null;
+    try {
+        const userId = req.user._id || req.user.id;
+        let body = {};
+        if (typeof req.body?.metadata === "string" && req.body.metadata.trim()) {
+            try {
+                body = JSON.parse(req.body.metadata);
+            } catch {
+                return res.status(400).json({ success: false, message: "Invalid metadata JSON." });
+            }
+        } else if (req.body && typeof req.body === "object") {
+            body = req.body;
+        }
+
+        const examName = String(body.examName || "").trim();
+        const examDateRaw = body.examDate;
+        const prizeText = String(body.prizeText || body.prize || "").trim().slice(0, 300);
+        const caption = String(body.caption || body.text || "").trim().slice(0, 1000);
+
+        if (!examName) {
+            return res.status(400).json({ success: false, message: "examName is required." });
+        }
+
+        const block = await getAuthorExamCountdownBlock(userId);
+        if (block) {
+            return res.status(403).json({
+                success: false,
+                code: "EXAM_COUNTDOWN_UNDER_REVIEW",
+                message:
+                    "Your previous exam alert is under review for fake reports. You cannot post another until it is resolved.",
+                blockedPostId: block.postId,
+            });
+        }
+
+        const examDate = examDateRaw ? new Date(examDateRaw) : null;
+        if (!examDate || Number.isNaN(examDate.getTime()) || examDate.getTime() <= Date.now()) {
+            return res.status(400).json({ success: false, message: "examDate must be a future date/time." });
+        }
+        if (!req.file) {
+            return res.status(400).json({
+                success: false,
+                message: 'Attach a JPEG or PDF (max 5 MB) in field "media".',
+            });
+        }
+
+        const st = await fs.promises.stat(tmpPath);
+        if (st.size > EXAM_COUNTDOWN_MAX_BYTES) {
+            return res.status(413).json({ success: false, message: "File must be 5 MB or smaller." });
+        }
+
+        let uploadPath = tmpPath;
+        let uploadMime =
+            req.file.detectedMime || req.file.mimetype || "application/octet-stream";
+        let ext = extensionFromUpload(req.file);
+        let attachmentKind = attachmentKindFromMime(uploadMime);
+
+        const isImageUpload = uploadMime.startsWith("image/");
+        let isPdf = uploadMime === "application/pdf" || ext === "pdf";
+
+        if (isClientPreCompressed(req) && (uploadMime === "application/gzip" || /\.pdf\.gz$/i.test(req.file.originalname || ""))) {
+            try {
+                const pdfMat = await materializeClientPdfUpload(tmpPath, req);
+                uploadPath = pdfMat.uploadPath;
+                uploadMime = pdfMat.uploadMime;
+                ext = pdfMat.ext;
+                attachmentKind = "pdf";
+                isPdf = true;
+                pdfTmpPath = pdfMat.cleanupPath;
+            } catch (pdfErr) {
+                cleanupTempFile(tmpPath);
+                return res.status(400).json({
+                    success: false,
+                    message: pdfErr?.message || "Invalid PDF upload.",
+                });
+            }
+        }
+
+        if (!isImageUpload && !isPdf) {
+            return res.status(400).json({ success: false, message: "Only JPEG, PNG, WebP, or PDF allowed." });
+        }
+
+        if (isImageUpload && !isClientPreCompressed(req)) {
+            try {
+                webpTmpPath = path.join(os.tmpdir(), `aipc_ec_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
+                await sharp(tmpPath)
+                    .resize({ width: 1080, withoutEnlargement: true })
+                    .webp({ quality: 80 })
+                    .toFile(webpTmpPath);
+                const stWebp = await fs.promises.stat(webpTmpPath);
+                if (stWebp.size <= EXAM_COUNTDOWN_MAX_BYTES) {
+                    uploadPath = webpTmpPath;
+                    uploadMime = "image/webp";
+                    ext = "webp";
+                    attachmentKind = "webp";
+                }
+            } catch (sharpErr) {
+                console.warn("[feed/exam-countdown] sharp failed:", sharpErr?.message || sharpErr);
+            }
+        }
+
+        const uploaded = await uploadRawFileStreamToFeedR2(uploadPath, uploadMime, ext);
+        const r2Key = uploaded.key;
+        const r2Context = uploaded.context;
+        if (webpTmpPath) {
+            await fs.promises.unlink(webpTmpPath).catch(() => {});
+            webpTmpPath = null;
+        }
+
+        const publicMediaUrl = r2Key ? publicUrlForKey(r2Key, r2Context) : "";
+        const metadata = {
+            kind: "exam_countdown",
+            examName,
+            examDate: examDate.toISOString(),
+            prizeText,
+            caption,
+            attachmentKind,
+            documentUrl: isPdf ? publicMediaUrl : null,
+            r2Key,
+            r2Context,
+            uploadedAt: new Date().toISOString(),
+        };
+
+        const content = {
+            kind: "exam_countdown",
+            examName,
+            examDate: examDate.toISOString(),
+            prizeText,
+            attachmentKind,
+        };
+
+        const compressedMetadata = await compressData({ content, metadata });
+
+        const doc = await FeedPost.create({
+            userId,
+            r2Url: r2Key,
+            r2MediaKey: r2Key,
+            category: examName.slice(0, 120),
+            type: isPdf ? "image" : "image",
+            feedCardType: "exam_countdown",
+            expiresAt: examDate,
+            compressedMetadata,
+        });
+
+        let profilePostId = doc._id;
+        let mirrorPost = null;
+        try {
+            mirrorPost = await createMirrorPostFromFeedPost(
+                {
+                    ...doc.toObject(),
+                    feedCardType: "exam_countdown",
+                    metadata: { ...metadata, caption, r2Key },
+                    content,
+                },
+                { incrementCount: true },
+            );
+            profilePostId = mirrorPost._id;
+        } catch (mirrorErr) {
+            console.warn("[feed/exam-countdown] mirror failed:", mirrorErr?.message || mirrorErr);
+            await User.findByIdAndUpdate(userId, { $inc: { postCount: 1 } }).catch(() => {});
+        }
+
+        await supersedeAuthorExamCountdowns(userId, profilePostId);
+
+        if (tmpPath) await fs.promises.unlink(tmpPath).catch(() => {});
+        if (pdfTmpPath) await fs.promises.unlink(pdfTmpPath).catch(() => {});
+
+        const author = await User.findById(userId).select("name photoUrl").lean();
+        const previewImageUrl = isPdf ? "" : publicMediaUrl;
+        if (mirrorPost && author) {
+            void pushExamCountdownToTargetUsers(author, mirrorPost, {
+                examName,
+                prizeText,
+                previewImageUrl,
+            }).catch((err) => {
+                console.warn("[feed/exam-countdown] push:", err?.message || err);
+            });
+        }
+
+        clearSmartFeedLruCache();
+        return res.status(201).json({
+            success: true,
+            postId: profilePostId,
+            feedPostId: doc._id,
+            r2Url: r2Key,
+            mediaUrl: publicMediaUrl || undefined,
+            examName,
+            examDate: examDate.toISOString(),
+        });
+    } catch (err) {
+        console.error("[feed/exam-countdown]", err?.message || err);
+        if (tmpPath) fs.unlink(tmpPath, () => {});
+        if (webpTmpPath) fs.unlink(webpTmpPath, () => {});
+        if (pdfTmpPath) fs.unlink(pdfTmpPath, () => {});
+        res.status(500).json({ success: false, message: uploadErrorMessage(err) });
+    }
+};
+
+/** GET /api/v1/feed/exam-countdown/status — can this user post a new alert? */
+export const getExamCountdownAuthorStatus = async (req, res) => {
+    try {
+        const userId = req.user._id || req.user.id;
+        const block = await getAuthorExamCountdownBlock(userId);
+        if (block) {
+            return res.json({
+                success: true,
+                canPost: false,
+                code: "EXAM_COUNTDOWN_UNDER_REVIEW",
+                message:
+                    "Your exam alert is under review. Resolve fake reports before posting again.",
+                blockedPostId: block.postId,
+                examName: block.examName,
+            });
+        }
+        return res.json({ success: true, canPost: true });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err?.message || "Could not check status." });
+    }
+};
+
+const SHARE_NOTES_MAX_BYTES = FEED_DOC_MAX_BYTES;
+
+/**
+ * POST /api/v1/feed/share-notes — PDF (≤3MB) or text note → feed post.
+ */
+export const uploadShareNotes = async (req, res) => {
+    const tmpPath = req.file?.path;
+    let pdfTmpPath = null;
+    try {
+        const userId = req.user._id || req.user.id;
+        let body = {};
+        if (typeof req.body?.metadata === "string" && req.body.metadata.trim()) {
+            try {
+                body = JSON.parse(req.body.metadata);
+            } catch {
+                return res.status(400).json({ success: false, message: "Invalid metadata JSON." });
+            }
+        } else if (req.body && typeof req.body === "object") {
+            body = req.body;
+        }
+
+        const caption = String(body.caption || body.text || "").trim().slice(0, 1000);
+        const textNote = String(body.textNote || body.noteText || "").trim().slice(0, 8000);
+        const visibility = ["public", "followers", "private"].includes(body.visibility)
+            ? body.visibility
+            : "public";
+
+        let attachmentKind = "text";
+        let documentUrl = null;
+        let previewText = textNote.slice(0, 500);
+
+        if (req.file) {
+            const st = await fs.promises.stat(tmpPath);
+            if (st.size > SHARE_NOTES_MAX_BYTES) {
+                return res.status(413).json({ success: false, message: "PDF must be 5 MB or smaller." });
+            }
+            let uploadMime = req.file.detectedMime || req.file.mimetype || "";
+            const isClientGzipPdf =
+                isClientPreCompressed(req) &&
+                (uploadMime === "application/gzip" || /\.pdf\.gz$/i.test(req.file.originalname || ""));
+
+            if (!isClientGzipPdf && uploadMime !== "application/pdf") {
+                return res.status(400).json({ success: false, message: "Only PDF uploads are supported for notes." });
+            }
+
+            let pdfUploadPath = tmpPath;
+            if (isClientGzipPdf) {
+                try {
+                    const pdfMat = await materializeClientPdfUpload(tmpPath, req);
+                    pdfUploadPath = pdfMat.uploadPath;
+                    uploadMime = pdfMat.uploadMime;
+                    pdfTmpPath = pdfMat.cleanupPath;
+                } catch (pdfErr) {
+                    return res.status(400).json({
+                        success: false,
+                        message: pdfErr?.message || "Invalid PDF upload.",
+                    });
+                }
+            } else {
+                uploadMime = req.file.detectedMime || "application/pdf";
+            }
+
+            const ext = path.extname(req.file.originalname || "") || ".pdf";
+            const noteKey = `notes/${userId}/${Date.now()}_${randomBytes(6).toString("hex")}${ext.replace(/\.gz$/i, "")}`;
+            const uploaded = await uploadRawFileAtKeyToFeedR2(pdfUploadPath, noteKey, "application/pdf");
+            documentUrl = uploaded.publicUrl;
+            attachmentKind = "pdf";
+            previewText = caption || "Study notes PDF";
+        } else if (!textNote) {
+            return res.status(400).json({
+                success: false,
+                message: "Add a text note or attach a PDF (max 5 MB).",
+            });
+        }
+
+        const post = await Post.create({
+            author: userId,
+            type: "note_share",
+            text: caption || previewText.slice(0, 500),
+            visibility,
+            noteMeta: {
+                attachmentKind,
+                documentUrl,
+                pageCount: 0,
+                previewText,
+            },
+        });
+
+        await User.findByIdAndUpdate(userId, { $inc: { postCount: 1 } }).catch(() => {});
+
+        if (tmpPath) await fs.promises.unlink(tmpPath).catch(() => {});
+        if (pdfTmpPath) await fs.promises.unlink(pdfTmpPath).catch(() => {});
+
+        const populated = await Post.findById(post._id)
+            .populate(populateMainUser("author", "name photoUrl userId role"))
+            .lean();
+
+        clearSmartFeedLruCache();
+        return res.status(201).json({
+            success: true,
+            postId: post._id,
+            mediaUrl: documentUrl || undefined,
+            data: { ...populated, isLiked: false },
+        });
+    } catch (err) {
+        console.error("[feed/share-notes]", err?.message || err);
+        if (tmpPath) fs.unlink(tmpPath, () => {});
+        if (pdfTmpPath) fs.unlink(pdfTmpPath, () => {});
+        res.status(500).json({ success: false, message: uploadErrorMessage(err) });
     }
 };
 
@@ -394,6 +1102,7 @@ const ALLOWED_ACTIONS = new Set([
     "mcq_wrong",
     "watchTime",
     "deep_learning",
+    "image_fullscreen",
 ]);
 
 /**

@@ -40,6 +40,7 @@ export const ACT = {
     UNBAN:            'UNBAN',
     WALLET_EDIT:      'WALLET_EDIT',
     GOOGLE_PLAY_PURCHASE: 'GOOGLE_PLAY_PURCHASE',
+    CASHFREE_PURCHASE: 'CASHFREE_PURCHASE',
     GOLD_TO_SILVER_SWAP: 'GOLD_TO_SILVER_SWAP',
 };
 
@@ -195,6 +196,13 @@ export async function cacheUserMeta(userId, user) {
  */
 export async function getCachedMeta(userId) {
     return await safeRedis(() => redis.hgetall(`user:${userId}:meta`));
+}
+
+/**
+ * Remove cached user meta (after permanent admin delete).
+ */
+export async function invalidateUserMeta(userId) {
+    return await safeRedis(() => redis.del(`user:${userId}:meta`));
 }
 
 // ======================================================================================

@@ -26,6 +26,13 @@ const explanationSchema = new mongoose.Schema(
             type: String,
             trim: true,
         },
+        /** Payload fingerprint for Redis semantic cache invalidation on report. */
+        contentFingerprint: {
+            type: String,
+            trim: true,
+            sparse: true,
+            index: true,
+        },
     },
     {
         timestamps: true,

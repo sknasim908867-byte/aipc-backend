@@ -9,14 +9,20 @@
  */
 
 import 'dotenv/config';
+import mongoose from "mongoose";
 import { Worker } from "bullmq";
+import { MAIN_POOL_OPTIONS } from "../config/db.js";
 // Use the dedicated BullMQ connection factory (enableOfflineQueue:true, maxRetriesPerRequest:null)
 import { createBullMQConnection } from "../config/redis.js";
 import { expireChallengeJob } from "../controllers/challengeController.js";
-import TitanDB from "../services/hybridDb.js";
 
-// Connect DB before processing jobs
-await TitanDB.connect();
+const mongoUri = process.env.MONGO_URI;
+if (!mongoUri) {
+    console.warn("⚠️ [CHALLENGE WORKER] MONGO_URI missing — exiting.");
+    process.exit(1);
+}
+
+await mongoose.connect(mongoUri, MAIN_POOL_OPTIONS);
 
 const bullConn = createBullMQConnection();
 if (!bullConn) {

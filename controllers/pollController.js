@@ -6,10 +6,13 @@ import Post from "../models/Post.js";
 import { getRedisClient } from "../config/redis.js";
 import { recordPollOutcome } from "../services/AILearningEngine.js";
 import { emitPollUpdate } from "../socket/pollSocket.js";
+import { publicUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
 
 const POLL_VOTES_PREFIX = "aipc:poll:votes:";
 const POLL_VOTED_PREFIX = "aipc:poll:voted:";
+const POLL_VOTER_LOG_PREFIX = "aipc:poll:voterlog:";
 const POLL_TTL_SEC = 60 * 60 * 24 * 30;
+const POLL_VOTER_LOG_MAX = 40;
 
 function parseCounts(hash) {
     const counts = [0, 0, 0, 0];
@@ -26,6 +29,36 @@ function parseCounts(hash) {
 function toPercentages(counts, total) {
     if (total <= 0) return counts.map(() => 0);
     return counts.map((c) => Math.round((c / total) * 1000) / 10);
+}
+
+async function loadPollVoters(redis, postId, limit = 30) {
+    const key = `${POLL_VOTER_LOG_PREFIX}${postId}`;
+    try {
+        const raw = await redis.lrange(key, 0, limit - 1);
+        const out = [];
+        for (const line of raw) {
+            try {
+                const row = JSON.parse(line);
+                if (row && row.userId) out.push(row);
+            } catch {
+                /* skip */
+            }
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
+async function appendPollVoterLog(redis, postId, voter) {
+    const key = `${POLL_VOTER_LOG_PREFIX}${postId}`;
+    try {
+        await redis.lpush(key, JSON.stringify(voter));
+        await redis.ltrim(key, 0, POLL_VOTER_LOG_MAX - 1);
+        await redis.expire(key, POLL_TTL_SEC);
+    } catch (err) {
+        console.warn("[poll] voter log:", err?.message || err);
+    }
 }
 
 async function seedRedisFromMongo(redis, postId) {
@@ -76,12 +109,33 @@ export const getPollStats = async (req, res) => {
                 ? post.mcq.correctIndex
                 : 0;
 
+        const voters = await loadPollVoters(redis, postId, 30);
+
+        let myVoteIndex = null;
+        let alreadyVoted = false;
+        const userId = req.user?._id?.toString?.() || req.user?.id?.toString?.();
+        if (userId) {
+            try {
+                const picked = await redis.get(`${POLL_VOTED_PREFIX}${postId}:${userId}`);
+                if (picked != null && picked !== "") {
+                    alreadyVoted = true;
+                    const idx = parseInt(picked, 10);
+                    if (!Number.isNaN(idx) && idx >= 0 && idx <= 3) myVoteIndex = idx;
+                }
+            } catch {
+                /* ignore */
+            }
+        }
+
         return res.json({
             success: true,
             counts,
             totalVotes: total,
             percentages,
             correctIndex,
+            voters,
+            myVoteIndex,
+            alreadyVoted,
         });
     } catch (e) {
         console.error("[poll] getPollStats", e);
@@ -129,7 +183,7 @@ export const votePoll = async (req, res) => {
 
         let nx;
         try {
-            nx = await redis.set(votedKey, "1", "EX", POLL_TTL_SEC, "NX");
+            nx = await redis.set(votedKey, String(idx), "EX", POLL_TTL_SEC, "NX");
         } catch (err) {
             console.warn("[poll] redis voted SET failed:", err.message);
             return res.status(503).json({ success: false, message: "Vote service unavailable" });
@@ -190,7 +244,17 @@ export const votePoll = async (req, res) => {
         const { counts, total } = parseCounts(hash);
         const percentages = toPercentages(counts, total);
 
-        const payload = { postId, counts, totalVotes: total, percentages, correctIndex };
+        await appendPollVoterLog(redis, postId, {
+            userId,
+            optionIndex: idx,
+            name: String(req.user?.name || "Student").trim().slice(0, 80) || "Student",
+            photoUrl: publicUserPhotoUrl(req.user?.photoUrl) || "",
+            at: Date.now(),
+        });
+
+        const voters = await loadPollVoters(redis, postId, 30);
+
+        const payload = { postId, counts, totalVotes: total, percentages, correctIndex, voters };
         emitPollUpdate(postId, payload);
 
         return res.json({
@@ -200,6 +264,8 @@ export const votePoll = async (req, res) => {
             counts,
             totalVotes: total,
             percentages,
+            voters,
+            myVoteIndex: idx,
         });
     } catch (e) {
         console.error("[poll] votePoll", e);

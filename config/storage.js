@@ -86,6 +86,25 @@ export const uploadGzippedToR2 = async (fileName, rawBuffer, mimeType) => {
 };
 
 /**
+ * Upload client-pre-gzipped bytes (DM attachments — no server re-compress).
+ */
+export const uploadPreGzippedToR2 = async (fileName, gzipBuffer, mimeType) => {
+  const r2 = getR2();
+  if (!r2 || !process.env.R2_BUCKET_NAME) {
+    throw new Error("R2 is not configured. Set R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME in .env");
+  }
+  await r2.send(
+    new PutObjectCommand({
+      Bucket: process.env.R2_BUCKET_NAME,
+      Key: fileName,
+      Body: gzipBuffer,
+      ContentType: mimeType || "application/octet-stream",
+    })
+  );
+  return `${process.env.R2_PUBLIC_URL}/${fileName}`;
+};
+
+/**
  * 🗑️ Delete a file from R2 by its full public URL.
  * Silently skips if URL is not an R2 URL or R2 is not configured.
  * @param {string} fileUrl - Full public URL

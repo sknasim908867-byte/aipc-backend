@@ -15,11 +15,75 @@ import {
 } from "./RecommendationEngine.js";
 import { expandPostMcqForClient } from "./feedPostExpansion.js";
 import { mergeViewBufferIntoPostDocs, videoLikesSetKey } from "./engagementService.js";
-import { resolveUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
+import { publicUserPhotoUrl } from "../utils/resolveUserPhotoUrl.js";
+import { filterPostsFromDeletedAuthors } from "../utils/activeUser.js";
 import { getRedisClient } from "../config/redis.js";
+import { filterActiveExamCountdownRows } from "./examCountdownService.js";
 
 const PAGE_SIZE = 15;
-const CANDIDATE_POOL = 50;
+const CANDIDATE_POOL = 35;
+const FORYOU_HEAD_CACHE_TTL_SEC = 90;
+const FORYOU_HEAD_CACHE_PREFIX = "feed:foryou:head:";
+
+async function readForYouHeadCache(userId) {
+    if (!userId) return null;
+    try {
+        const r = getRedisClient("high_frequency");
+        const raw = await r.get(`${FORYOU_HEAD_CACHE_PREFIX}${userId}`);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && Array.isArray(parsed.data) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+async function writeForYouHeadCache(userId, payload) {
+    if (!userId || !payload) return;
+    try {
+        const r = getRedisClient("high_frequency");
+        await r.setex(
+            `${FORYOU_HEAD_CACHE_PREFIX}${userId}`,
+            FORYOU_HEAD_CACHE_TTL_SEC,
+            JSON.stringify(payload),
+        );
+    } catch {
+        /* non-fatal */
+    }
+}
+
+/** For You: following → admin → user's target exam / matched category → rest. */
+function prioritizeForYouFeedOrder(posts, following, userTargetExams) {
+    if (!Array.isArray(posts) || posts.length === 0) return posts;
+    const followingSet = new Set((following || []).map((id) => String(id)));
+    const examsLower = (userTargetExams || []).map((e) => String(e).toLowerCase().trim()).filter(Boolean);
+
+    const tier = (p) => {
+        const aid = p.author?._id ? String(p.author._id) : "";
+        if (aid && followingSet.has(aid)) return 4;
+        if (String(p.author?.role || "").toLowerCase() === "admin") return 3;
+        if (p._matchedCategory) return 2;
+        if (examsLower.length) {
+            const tags = [...(p.targetExams || []), p.categoryTag].filter(Boolean);
+            if (
+                tags.some((te) => {
+                    const t = String(te).toLowerCase();
+                    return examsLower.some((ue) => t.includes(ue) || ue.includes(t));
+                })
+            ) {
+                return 2;
+            }
+        }
+        if (p.isFollowingAuthor) return 4;
+        return 0;
+    };
+
+    return [...posts].sort((a, b) => {
+        const diff = tier(b) - tier(a);
+        if (diff !== 0) return diff;
+        return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+    });
+}
 
 const toObjectId = (id) => {
     try {
@@ -92,9 +156,21 @@ export function resolvePostR2Urls(post) {
             const u = toFullFeedMedia(out.r2MediaUrl);
             if (u) out.r2MediaUrl = u;
         }
+        if (out.mediaUrl) {
+            const u = toFullFeedMedia(out.mediaUrl);
+            if (u) out.mediaUrl = u;
+        }
         if (out.imageUrl) {
             const u = toFullFeedMedia(out.imageUrl);
             if (u) out.imageUrl = u;
+        }
+        if (out.noteMeta?.documentUrl) {
+            const u = toFullFeedMedia(out.noteMeta.documentUrl);
+            if (u) out.noteMeta = { ...out.noteMeta, documentUrl: u };
+        }
+        if (out.examCountdownMeta?.documentUrl) {
+            const u = toFullFeedMedia(out.examCountdownMeta.documentUrl);
+            if (u) out.examCountdownMeta = { ...out.examCountdownMeta, documentUrl: u };
         }
         if (out.bankMeta?.thumbnailUrl) {
             const u = toFullMainCdn(out.bankMeta.thumbnailUrl);
@@ -111,14 +187,22 @@ export function resolvePostR2Urls(post) {
  * for subsequent pages; omit / null for the first page.
  *
  * @param {string|import("mongoose").Types.ObjectId} userId
- * @param {number} page  — kept for backward-compat; ignored when cursorId is set
  * @param {string|null} cursorId — ObjectId string of the last post on the previous page
- * @returns {Promise<{ data: object[], hasMore: boolean, page: number, nextCursor: string|null, profileSummary: object }>}
+ * @returns {Promise<{ data: object[], hasMore: boolean, nextCursor: string|null, profileSummary: object }>}
  */
-export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
-    const currentUser = await User.findById(userId)
-        .select("following blockedUsers targetExams")
-        .lean();
+export async function getPersonalizedFeed(userId, cursorId = null) {
+    const userIdStr = String(userId);
+    if (!cursorId) {
+        const cachedHead = await readForYouHeadCache(userIdStr);
+        if (cachedHead) return cachedHead;
+    }
+
+    const [currentUser, profile] = await Promise.all([
+        User.findById(userId)
+            .select("following blockedUsers targetExams")
+            .lean(),
+        buildUserProfile(userId),
+    ]);
 
     const blockedUsers = currentUser?.blockedUsers || [];
     const following = currentUser?.following || [];
@@ -132,9 +216,11 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
         isDeleted: false,
         isHidden: false,
         author: { $nin: excludeObjIds },
+        // Hard-exclude any post whose author has a deleted-at timestamp
+        // (the field is on the User doc, but Posts mirror the ref; filter is applied
+        //  after populate via filterPostsFromDeletedAuthors — this DB-level gate only
+        //  works if you backfill isDeleted=true on posts for deleted users via the cron).
     };
-
-    const profile = await buildUserProfile(userId);
     const examHint = (currentUser?.targetExams || []).find((e) => streamBucket(e) !== "General");
     if (profile.dominantStream === "General" && examHint) {
         const hinted = streamBucket(examHint);
@@ -149,22 +235,24 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
     const populateAuthor = {
         path: "author",
         model: User, // Post lives on feedDB; explicit model routes populate to the main-DB User
-        select: "name photoUrl userId role targetExams bio",
+        select: "name photoUrl userId role targetExams bio accountDeletedAt",
     };
 
     let rawPosts = [];
 
     if (profile.isColdStart) {
-        const trending = await Post.find(baseFilter)
-            .sort({ engagementScore: -1, createdAt: -1 })
-            .limit(28)
-            .populate(populateAuthor)
-            .lean();
-        const fresh = await Post.find(baseFilter)
-            .sort({ createdAt: -1 })
-            .limit(28)
-            .populate(populateAuthor)
-            .lean();
+        const [trending, fresh] = await Promise.all([
+            Post.find({ ...baseFilter, ...cursorFilter })
+                .sort({ engagementScore: -1, createdAt: -1 })
+                .limit(22)
+                .populate(populateAuthor)
+                .lean(),
+            Post.find({ ...baseFilter, ...cursorFilter })
+                .sort({ createdAt: -1 })
+                .limit(22)
+                .populate(populateAuthor)
+                .lean(),
+        ]);
         const byId = new Map();
         for (const p of [...fresh, ...trending]) {
             byId.set(String(p._id), p);
@@ -179,25 +267,38 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
             .lean();
     } else {
         // SCALE-FIX: cursor-based pagination replaces skip/limit (OOM-safe on 1 GB)
-        rawPosts = await Post.find({
-            ...baseFilter,
-            ...cursorFilter,
-            $or: [
-                { categoryTag: { $in: topTags } },
-                { targetExams: { $in: topTags } },
-                { "bankMeta.tags": { $in: topTags } },
-            ],
-        })
-            .sort({ _id: -1 })
-            .limit(CANDIDATE_POOL)
-            .populate(populateAuthor)
-            .lean();
+        const [tagFiltered, recentGlobal] = await Promise.all([
+            Post.find({
+                ...baseFilter,
+                ...cursorFilter,
+                $or: [
+                    { categoryTag: { $in: topTags } },
+                    { targetExams: { $in: topTags } },
+                    { "bankMeta.tags": { $in: topTags } },
+                ],
+            })
+                .sort({ _id: -1 })
+                .limit(CANDIDATE_POOL)
+                .populate(populateAuthor)
+                .lean(),
+            Post.find({ ...baseFilter, ...cursorFilter })
+                .sort({ _id: -1 })
+                .limit(Math.min(20, CANDIDATE_POOL))
+                .populate(populateAuthor)
+                .lean(),
+        ]);
+
+        const byId = new Map();
+        for (const p of [...recentGlobal, ...tagFiltered]) {
+            byId.set(String(p._id), p);
+        }
+        rawPosts = [...byId.values()].slice(0, CANDIDATE_POOL);
     }
 
     if (rawPosts.length < CANDIDATE_POOL) {
         const have = new Set(rawPosts.map((p) => String(p._id)));
         const need = CANDIDATE_POOL - rawPosts.length;
-        const filler = await Post.find(baseFilter)
+        const filler = await Post.find({ ...baseFilter, ...cursorFilter })
             .sort({ engagementScore: -1, createdAt: -1 })
             .limit(need + 35)
             .populate(populateAuthor)
@@ -211,6 +312,18 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
             }
         }
     }
+
+    // Deduplicate candidate pool by _id before ranking (prevents same post appearing twice)
+    const seenPostIds = new Set();
+    rawPosts = rawPosts.filter((p) => {
+        const id = p?._id ? String(p._id) : null;
+        if (!id || seenPostIds.has(id)) return false;
+        seenPostIds.add(id);
+        return true;
+    });
+
+    rawPosts = filterPostsFromDeletedAuthors(rawPosts);
+    rawPosts = filterActiveExamCountdownRows(rawPosts, Date.now());
 
     const now = Date.now();
 
@@ -230,12 +343,32 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
     const vMax = Math.max(...viralRaw, 1e-6);
     const vSpan = vMax - vMin || 1;
 
+    const followingSet = new Set(following.map((id) => String(id)));
+    const userExamsLower = (currentUser?.targetExams || []).map((e) => String(e).toLowerCase().trim()).filter(Boolean);
+
     const scored = rawPosts.map((post, i) => {
         const popRaw = Math.log1p(Number(post.engagementScore) || Number(post.likeCount) || 0);
         const popNorm = (popRaw - pMin) / pSpan;
         const viralNorm = (viralRaw[i] - vMin) / vSpan;
         const recNorm = recencyNorm(post.createdAt, now);
-        const s = dopamineRankScore(post, profile, popNorm, recNorm, viralNorm);
+        let s = dopamineRankScore(post, profile, popNorm, recNorm, viralNorm);
+        const authorId = post.author?._id ? String(post.author._id) : "";
+        if (authorId && followingSet.has(authorId)) s += 0.45;
+        if (String(post.type || "").toLowerCase() === "youtube" && authorId && followingSet.has(authorId)) {
+            s += 0.15;
+        }
+        if (String(post.author?.role || "").toLowerCase() === "admin") s += 0.38;
+        if (userExamsLower.length) {
+            const tags = [...(post.targetExams || []), post.categoryTag].filter(Boolean);
+            if (
+                tags.some((te) => {
+                    const t = String(te).toLowerCase();
+                    return userExamsLower.some((ue) => t.includes(ue) || ue.includes(t));
+                })
+            ) {
+                s += 0.3;
+            }
+        }
         return { post, score: s };
     });
 
@@ -243,7 +376,6 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
 
     // SCALE-FIX 2.1: Redis pipeline SISMEMBER replaces post.likes?.some()
     // post.likes is hidden by select:false — the pipeline reads the live Redis set instead.
-    const userIdStr = String(userId);
     let likedFlags;
     try {
         const r = getRedisClient("high_frequency");
@@ -263,7 +395,7 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
         if (auth && typeof auth === "object" && auth._id) {
             resolved.author = {
                 ...auth,
-                photoUrl: resolveUserPhotoUrl(auth.photoUrl),
+                photoUrl: publicUserPhotoUrl(auth.photoUrl),
             };
         }
         const interestCategories = [...(currentUser?.targetExams || []), ...profile.topCategories];
@@ -292,6 +424,12 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
 
     await mergeViewBufferIntoPostDocs(enriched);
 
+    const ordered = prioritizeForYouFeedOrder(
+        enriched,
+        following,
+        currentUser?.targetExams || []
+    );
+
     const profileSummary = {
         topCategories: profile.topCategories.slice(0, 3),
         optimalDifficulty: profile.optimalDifficulty,
@@ -301,16 +439,20 @@ export async function getPersonalizedFeed(userId, page = 1, cursorId = null) {
         isColdStart: profile.isColdStart,
     };
 
-    const hasMore = rawPosts.length >= CANDIDATE_POOL;
-    const nextCursor = hasMore && rawPosts.length > 0
-        ? String(rawPosts[rawPosts.length - 1]._id)
-        : null;
+    const hasMore = ordered.length >= PAGE_SIZE && rawPosts.length >= CANDIDATE_POOL;
+    const nextCursor =
+        hasMore && ordered.length > 0 ? String(ordered[ordered.length - 1]._id) : null;
 
-    return {
-        data: enriched,
+    const payload = {
+        data: ordered,
         hasMore,
-        page: Math.max(1, page),
         nextCursor,
         profileSummary,
     };
+
+    if (!cursorId) {
+        await writeForYouHeadCache(userIdStr, payload);
+    }
+
+    return payload;
 }

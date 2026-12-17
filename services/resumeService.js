@@ -89,3 +89,40 @@ export async function uploadGzippedResume(userId, fileBuffer, ext, mimeType) {
 
     return `${process.env.R2_PUBLIC_URL}/${key}`;
 }
+
+/**
+ * Upload a resume buffer already gzip-compressed on the client (no server re-compress).
+ *
+ * @param {string} userId
+ * @param {Buffer} gzipBuffer
+ * @param {string} ext
+ * @param {string} mimeType
+ * @returns {Promise<string>}
+ */
+export async function uploadPreGzippedResume(userId, gzipBuffer, ext, mimeType) {
+    const r2 = getR2();
+    if (!r2 || !process.env.R2_BUCKET_NAME) {
+        throw new Error(
+            'R2 not configured. Set R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME in .env'
+        );
+    }
+
+    const key = getResumeR2Key(userId, ext);
+
+    await r2.send(
+        new PutObjectCommand({
+            Bucket:          process.env.R2_BUCKET_NAME,
+            Key:             key,
+            Body:            gzipBuffer,
+            ContentType:     mimeType || 'application/octet-stream',
+            ContentEncoding: 'gzip',
+            Metadata: {
+                originalExt: ext,
+                uploadedAt:  new Date().toISOString(),
+                clientGzip:  '1',
+            },
+        })
+    );
+
+    return `${process.env.R2_PUBLIC_URL}/${key}`;
+}
