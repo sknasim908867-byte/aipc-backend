@@ -1,0 +1,1303 @@
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import Creator, { CreatorMembership } from '../models/Creator.js';
+import CreatorExam from '../models/CreatorExam.js';
+import CreatorExamResult from '../models/CreatorExamResult.js';
+import { parseQuestionsFromSpreadsheet } from '../utils/creatorSpreadsheetParser.js';
+
+function signCreatorToken(creatorId) {
+    if (!process.env.JWT_SECRET) {
+        throw new Error('JWT_SECRET is not configured on the server.');
+    }
+    return jwt.sign(
+        { id: String(creatorId), role: 'creator' },
+        process.env.JWT_SECRET,
+        { expiresIn: '30d' }
+    );
+}
+
+function sanitizeCreatorResponse(creator) {
+    if (!creator) return null;
+    const obj = typeof creator.toObject === 'function' ? creator.toObject() : { ...creator };
+    delete obj.password;
+    return obj;
+}
+
+function normalizeQuestionInput(raw) {
+    const questionText = String(raw?.questionText ?? raw?.question ?? '').trim();
+    const rawOptions = Array.isArray(raw?.options) ? raw.options : [];
+    const options = rawOptions.map((o) => String(o ?? '').trim()).filter(Boolean);
+    const correctIndex = Number(raw?.correctIndex);
+
+    if (!questionText) {
+        return { error: 'Question text is required.' };
+    }
+    if (options.length < 2 || options.length > 6) {
+        return { error: 'Each question must have between 2 and 6 non-empty options.' };
+    }
+    if (!Number.isInteger(correctIndex) || correctIndex < 0 || correctIndex >= options.length) {
+        return { error: 'correctIndex must point to a valid option.' };
+    }
+
+    const q = {
+        questionText,
+        options,
+        correctIndex,
+        explanation: String(raw?.explanation ?? '').trim(),
+        subject: String(raw?.subject || 'General').trim(),
+        difficulty: ['Easy', 'Medium', 'Hard'].includes(raw?.difficulty) ? raw.difficulty : 'Medium',
+    };
+
+    if (raw?.marks !== undefined && raw?.marks !== '' && !Number.isNaN(Number(raw.marks))) {
+        q.marks = Math.max(0, Number(raw.marks));
+    }
+    if (
+        raw?.negativeMarks !== undefined &&
+        raw?.negativeMarks !== '' &&
+        !Number.isNaN(Number(raw.negativeMarks))
+    ) {
+        q.negativeMarks = Math.max(0, Number(raw.negativeMarks));
+    }
+
+    return { question: q };
+}
+
+async function computeAndPersistExamRanks(examId) {
+    const ordered = await CreatorExamResult.find({ examId })
+        .sort({ score: -1, timeTakenSeconds: 1, submittedAt: 1 })
+        .select('_id score timeTakenSeconds')
+        .lean();
+
+    const total = ordered.length || 1;
+    if (ordered.length === 0) return { totalParticipants: 0 };
+
+    const bulkOps = ordered.map((doc, idx) => {
+        const rank = idx + 1;
+        const percentile =
+            total === 1 ? 100 : Math.round(((total - rank) / (total - 1)) * 1000) / 10;
+        return {
+            updateOne: {
+                filter: { _id: doc._id },
+                update: { $set: { rank, totalParticipants: total, percentile } },
+            },
+        };
+    });
+
+    await CreatorExamResult.bulkWrite(bulkOps);
+    return { totalParticipants: total };
+}
+
+// ======================================================================================
+// 🔐 CREATOR AUTH CONTROLLERS
+// ======================================================================================
+
+export async function registerCreator(req, res) {
+    try {
+        const {
+            name,
+            email,
+            password,
+            channelName,
+            category,
+            bio,
+            youtubeUrl,
+            telegramUrl,
+            phone,
+            creatorCode,
+        } = req.body || {};
+
+        if (!name || !email || !password || !channelName) {
+            return res.status(400).json({
+                success: false,
+                message: 'Name, email, password, and channel/coaching name are required.',
+            });
+        }
+
+        if (String(password).length < 6) {
+            return res.status(400).json({
+                success: false,
+                message: 'Password must be at least 6 characters long.',
+            });
+        }
+
+        const normalizedEmail = String(email).toLowerCase().trim();
+        const existingEmail = await Creator.findOne({ email: normalizedEmail }).lean();
+        if (existingEmail) {
+            return res.status(409).json({
+                success: false,
+                message: 'A creator account with this email already exists.',
+            });
+        }
+
+        let normalizedCode;
+        if (creatorCode && String(creatorCode).trim()) {
+            normalizedCode = String(creatorCode)
+                .toUpperCase()
+                .replace(/[^A-Z0-9_-]/g, '');
+            if (normalizedCode.length < 4 || normalizedCode.length > 16) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Creator Code must be 4–16 alphanumeric characters.',
+                });
+            }
+            const codeTaken = await Creator.exists({ creatorCode: normalizedCode });
+            if (codeTaken) {
+                return res.status(409).json({
+                    success: false,
+                    message: `Creator Code "${normalizedCode}" is already taken.`,
+                });
+            }
+        }
+
+        const creator = await Creator.create({
+            name: String(name).trim(),
+            email: normalizedEmail,
+            password: String(password),
+            channelName: String(channelName).trim(),
+            category: String(category || 'General').trim(),
+            bio: String(bio || '').trim(),
+            youtubeUrl: String(youtubeUrl || '').trim(),
+            telegramUrl: String(telegramUrl || '').trim(),
+            phone: String(phone || '').trim(),
+            ...(normalizedCode ? { creatorCode: normalizedCode } : {}),
+        });
+
+        const token = signCreatorToken(creator._id);
+        return res.status(201).json({
+            success: true,
+            message: 'Creator account registered successfully.',
+            token,
+            creator: sanitizeCreatorResponse(creator),
+        });
+    } catch (err) {
+        console.error('❌ [CREATOR AUTH] register error:', err);
+        return res.status(500).json({
+            success: false,
+            message: err?.message || 'Registration failed.',
+        });
+    }
+}
+
+export async function loginCreator(req, res) {
+    try {
+        const { email, password } = req.body || {};
+        if (!email || !password) {
+            return res.status(400).json({
+                success: false,
+                message: 'Email and password are required.',
+            });
+        }
+
+        const normalizedEmail = String(email).toLowerCase().trim();
+        const creator = await Creator.findOne({ email: normalizedEmail }).select('+password');
+        if (!creator) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid email or password.',
+            });
+        }
+
+        if (creator.isActive === false) {
+            return res.status(403).json({
+                success: false,
+                message: 'Creator account is suspended. Contact support.',
+            });
+        }
+
+        const isMatch = await creator.matchPassword(String(password));
+        if (!isMatch) {
+            return res.status(401).json({
+                success: false,
+                message: 'Invalid email or password.',
+            });
+        }
+
+        const token = signCreatorToken(creator._id);
+        return res.json({
+            success: true,
+            token,
+            creator: sanitizeCreatorResponse(creator),
+        });
+    } catch (err) {
+        console.error('❌ [CREATOR AUTH] login error:', err);
+        return res.status(500).json({
+            success: false,
+            message: 'Login failed due to server error.',
+        });
+    }
+}
+
+export async function getCreatorMe(req, res) {
+    return res.json({
+        success: true,
+        creator: sanitizeCreatorResponse(req.creator),
+    });
+}
+
+export async function updateCreatorProfile(req, res) {
+    try {
+        const allowed = ['name', 'channelName', 'bio', 'category', 'youtubeUrl', 'telegramUrl', 'avatarUrl', 'phone'];
+        const updates = {};
+        for (const field of allowed) {
+            if (req.body?.[field] !== undefined) {
+                updates[field] = String(req.body[field]).trim();
+            }
+        }
+
+        const updated = await Creator.findByIdAndUpdate(
+            req.creator._id,
+            { $set: updates },
+            { new: true, runValidators: true }
+        ).lean();
+
+        return res.json({
+            success: true,
+            creator: sanitizeCreatorResponse(updated),
+        });
+    } catch (err) {
+        return res.status(400).json({
+            success: false,
+            message: err?.message || 'Failed to update profile.',
+        });
+    }
+}
+
+// ======================================================================================
+// 📊 CREATOR PORTAL — DASHBOARD & EXAM MANAGEMENT
+// ======================================================================================
+
+export async function getCreatorDashboard(req, res) {
+    try {
+        const creatorId = req.creator._id;
+
+        const [exams, totalMembers, recentResults, aggStats] = await Promise.all([
+            CreatorExam.find({ creatorId })
+                .select('-questions')
+                .sort({ createdAt: -1 })
+                .limit(20)
+                .lean(),
+            CreatorMembership.countDocuments({ creatorId }),
+            CreatorExamResult.find({ creatorId })
+                .select('examId examTitle studentName score totalMarks percentage accuracy rank timeTakenSeconds submittedAt')
+                .sort({ submittedAt: -1 })
+                .limit(15)
+                .lean(),
+            CreatorExamResult.aggregate([
+                { $match: { creatorId: new mongoose.Types.ObjectId(creatorId) } },
+                {
+                    $group: {
+                        _id: null,
+                        totalAttempts: { $sum: 1 },
+                        avgPercentage: { $avg: '$percentage' },
+                        avgAccuracy: { $avg: '$accuracy' },
+                    },
+                },
+            ]),
+        ]);
+
+        const summaryAgg = aggStats[0] || {
+            totalAttempts: 0,
+            avgPercentage: 0,
+            avgAccuracy: 0,
+        };
+
+        const liveExams = exams.filter((e) => e.status === 'LIVE').length;
+
+        return res.json({
+            success: true,
+            creator: sanitizeCreatorResponse(req.creator),
+            kpis: {
+                totalExams: exams.length,
+                liveExams,
+                totalStudents: totalMembers,
+                totalAttempts: summaryAgg.totalAttempts,
+                avgPercentage: Math.round((summaryAgg.avgPercentage || 0) * 10) / 10,
+                avgAccuracy: Math.round((summaryAgg.avgAccuracy || 0) * 10) / 10,
+            },
+            exams,
+            recentResults,
+        });
+    } catch (err) {
+        console.error('❌ [CREATOR DASHBOARD] error:', err);
+        return res.status(500).json({ success: false, message: 'Failed to load dashboard.' });
+    }
+}
+
+export async function listCreatorExams(req, res) {
+    try {
+        const exams = await CreatorExam.find({ creatorId: req.creator._id })
+            .select('-questions')
+            .sort({ createdAt: -1 })
+            .lean();
+        return res.json({ success: true, exams });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: 'Failed to load exams.' });
+    }
+}
+
+export async function createCreatorExam(req, res) {
+    try {
+        const {
+            title,
+            description,
+            subject,
+            category,
+            durationMinutes,
+            positiveMarks,
+            negativeMarks,
+            passPercentage,
+            status,
+            scheduledAt,
+            endsAt,
+            shuffleQuestions,
+            showSolutions,
+            allowRetake,
+            questions,
+        } = req.body || {};
+
+        if (!title || String(title).trim().length < 3) {
+            return res.status(400).json({
+                success: false,
+                message: 'Exam title must be at least 3 characters.',
+            });
+        }
+
+        const cleanQuestions = [];
+        if (Array.isArray(questions)) {
+            for (let i = 0; i < questions.length; i++) {
+                const { question, error } = normalizeQuestionInput(questions[i]);
+                if (error) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Question ${i + 1}: ${error}`,
+                    });
+                }
+                cleanQuestions.push(question);
+            }
+        }
+
+        const validStatus = ['DRAFT', 'LIVE', 'ENDED'].includes(status) ? status : 'DRAFT';
+        if (validStatus === 'LIVE' && cleanQuestions.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Add at least 1 question before publishing an exam LIVE.',
+            });
+        }
+
+        const exam = await CreatorExam.create({
+            creatorId: req.creator._id,
+            creatorCode: req.creator.creatorCode,
+            title: String(title).trim(),
+            description: String(description || '').trim(),
+            subject: String(subject || 'General').trim(),
+            category: String(category || req.creator.category || 'General').trim(),
+            durationMinutes: Math.max(1, Math.min(360, Number(durationMinutes) || 30)),
+            positiveMarks: Math.max(0.25, Number(positiveMarks) || 4),
+            negativeMarks: Math.max(0, Number(negativeMarks ?? 1)),
+            passPercentage: Math.max(0, Math.min(100, Number(passPercentage ?? 33))),
+            status: validStatus,
+            scheduledAt: scheduledAt ? new Date(scheduledAt) : null,
+            endsAt: endsAt ? new Date(endsAt) : null,
+            shuffleQuestions: Boolean(shuffleQuestions),
+            showSolutions: showSolutions !== false,
+            allowRetake: allowRetake !== false,
+            questions: cleanQuestions,
+        });
+
+        await Creator.updateOne(
+            { _id: req.creator._id },
+            { $inc: { 'stats.totalExams': 1 } }
+        );
+
+        return res.status(201).json({
+            success: true,
+            message: 'Exam created successfully.',
+            exam,
+        });
+    } catch (err) {
+        console.error('❌ [CREATE EXAM] error:', err);
+        return res.status(400).json({
+            success: false,
+            message: err?.message || 'Failed to create exam.',
+        });
+    }
+}
+
+export async function getCreatorExamDetail(req, res) {
+    try {
+        const exam = await CreatorExam.findOne({
+            _id: req.params.examId,
+            creatorId: req.creator._id,
+        }).lean();
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        return res.json({ success: true, exam });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: 'Invalid exam ID.' });
+    }
+}
+
+export async function updateCreatorExam(req, res) {
+    try {
+        const exam = await CreatorExam.findOne({
+            _id: req.params.examId,
+            creatorId: req.creator._id,
+        });
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        const editableFields = [
+            'title',
+            'description',
+            'subject',
+            'category',
+            'durationMinutes',
+            'positiveMarks',
+            'negativeMarks',
+            'passPercentage',
+            'scheduledAt',
+            'endsAt',
+            'shuffleQuestions',
+            'showSolutions',
+            'allowRetake',
+        ];
+
+        for (const field of editableFields) {
+            if (req.body?.[field] !== undefined) {
+                exam[field] = req.body[field];
+            }
+        }
+
+        if (Array.isArray(req.body?.questions)) {
+            const cleanQuestions = [];
+            for (let i = 0; i < req.body.questions.length; i++) {
+                const { question, error } = normalizeQuestionInput(req.body.questions[i]);
+                if (error) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Question ${i + 1}: ${error}`,
+                    });
+                }
+                cleanQuestions.push(question);
+            }
+            exam.questions = cleanQuestions;
+        }
+
+        if (req.body?.status !== undefined) {
+            if (!['DRAFT', 'LIVE', 'ENDED'].includes(req.body.status)) {
+                return res.status(400).json({ success: false, message: 'Invalid exam status.' });
+            }
+            if (req.body.status === 'LIVE' && (!exam.questions || exam.questions.length === 0)) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Cannot set exam LIVE with 0 questions. Add questions first.',
+                });
+            }
+            exam.status = req.body.status;
+        }
+
+        await exam.save();
+        return res.json({ success: true, message: 'Exam updated.', exam });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: err?.message || 'Update failed.' });
+    }
+}
+
+export async function deleteCreatorExam(req, res) {
+    try {
+        const exam = await CreatorExam.findOneAndDelete({
+            _id: req.params.examId,
+            creatorId: req.creator._id,
+        });
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        await Promise.all([
+            CreatorExamResult.deleteMany({ examId: exam._id }),
+            Creator.updateOne(
+                { _id: req.creator._id, 'stats.totalExams': { $gt: 0 } },
+                { $inc: { 'stats.totalExams': -1 } }
+            ),
+        ]);
+
+        return res.json({ success: true, message: 'Exam deleted successfully.' });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: 'Failed to delete exam.' });
+    }
+}
+
+export async function addManualQuestions(req, res) {
+    try {
+        const exam = await CreatorExam.findOne({
+            _id: req.params.examId,
+            creatorId: req.creator._id,
+        });
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        const incoming = Array.isArray(req.body?.questions)
+            ? req.body.questions
+            : req.body?.questionText || req.body?.question
+            ? [req.body]
+            : [];
+
+        if (incoming.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Provide at least one question to add.',
+            });
+        }
+
+        const added = [];
+        for (let i = 0; i < incoming.length; i++) {
+            const { question, error } = normalizeQuestionInput(incoming[i]);
+            if (error) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Item ${i + 1}: ${error}`,
+                });
+            }
+            added.push(question);
+        }
+
+        exam.questions.push(...added);
+        await exam.save();
+
+        return res.status(201).json({
+            success: true,
+            message: `${added.length} question(s) added.`,
+            addedCount: added.length,
+            totalQuestions: exam.totalQuestions,
+            exam,
+        });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: err?.message || 'Failed to add questions.' });
+    }
+}
+
+export async function uploadSpreadsheetQuestions(req, res) {
+    try {
+        const exam = await CreatorExam.findOne({
+            _id: req.params.examId,
+            creatorId: req.creator._id,
+        });
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        if (!req.file?.buffer) {
+            return res.status(400).json({
+                success: false,
+                message: 'Upload a .xlsx or .csv file in the "file" field.',
+            });
+        }
+
+        const { questions, errors } = parseQuestionsFromSpreadsheet(
+            req.file.buffer,
+            req.file.originalname
+        );
+
+        if (questions.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: errors[0] || 'No valid questions found in the uploaded file.',
+                errors,
+            });
+        }
+
+        const mode = String(req.body?.mode || req.query?.mode || 'append').toLowerCase();
+        if (mode === 'replace') {
+            exam.questions = questions;
+        } else {
+            exam.questions.push(...questions);
+        }
+
+        await exam.save();
+
+        return res.json({
+            success: true,
+            message: `Imported ${questions.length} question(s)${errors.length ? ` (${errors.length} skipped)` : ''}.`,
+            addedCount: questions.length,
+            totalQuestions: exam.totalQuestions,
+            errors,
+            exam,
+        });
+    } catch (err) {
+        console.error('❌ [SPREADSHEET UPLOAD] error:', err);
+        return res.status(400).json({
+            success: false,
+            message: err?.message || 'Failed to parse uploaded spreadsheet.',
+        });
+    }
+}
+
+export function downloadQuestionTemplate(req, res) {
+    const csv = [
+        'question,optionA,optionB,optionC,optionD,correct,explanation,subject,difficulty',
+        '"Which constitutional amendment is known as the Mini Constitution?","42nd Amendment","44th Amendment","73rd Amendment","86th Amendment","A","The 42nd Amendment (1976) made widespread changes to the Constitution.","Polity","Medium"',
+        '"What is the SI unit of electrical resistance?","Volt","Ampere","Ohm","Watt","C","Ohm (Ω) is the SI unit of electrical resistance.","Physics","Easy"',
+    ].join('\r\n');
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="aipc-creator-questions-template.csv"');
+    return res.send(csv);
+}
+
+export async function getCreatorExamLeaderboard(req, res) {
+    try {
+        const exam = await CreatorExam.findOne({
+            _id: req.params.examId,
+            creatorId: req.creator._id,
+        })
+            .select('title subject totalMarks totalQuestions durationMinutes passPercentage status stats')
+            .lean();
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        const results = await CreatorExamResult.find({ examId: exam._id })
+            .select(
+                'studentId studentName studentEmail studentPhotoUrl score totalMarks positiveMarks negativeMarks percentage accuracy passed correctCount wrongCount skippedCount timeTakenSeconds rank percentile attemptNumber submittedAt'
+            )
+            .sort({ score: -1, timeTakenSeconds: 1, submittedAt: 1 })
+            .limit(500)
+            .lean();
+
+        const leaderboard = results.map((r, idx) => ({
+            ...r,
+            rank: idx + 1,
+        }));
+
+        const passCount = leaderboard.filter((r) => r.passed).length;
+        const avgScore =
+            leaderboard.length > 0
+                ? Math.round(
+                      (leaderboard.reduce((s, r) => s + (r.score || 0), 0) / leaderboard.length) * 100
+                  ) / 100
+                : 0;
+        const highestScore = leaderboard.length > 0 ? leaderboard[0].score : 0;
+
+        return res.json({
+            success: true,
+            exam,
+            summary: {
+                totalAttempts: leaderboard.length,
+                passCount,
+                passRate:
+                    leaderboard.length > 0
+                        ? Math.round((passCount / leaderboard.length) * 1000) / 10
+                        : 0,
+                avgScore,
+                highestScore,
+            },
+            leaderboard,
+        });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: 'Failed to load leaderboard.' });
+    }
+}
+
+export async function getCreatorStudents(req, res) {
+    try {
+        const creatorId = req.creator._id;
+        const memberships = await CreatorMembership.find({ creatorId })
+            .populate('studentId', 'name email photoUrl targetExam')
+            .sort({ joinedAt: -1 })
+            .limit(200)
+            .lean();
+
+        const attemptStats = await CreatorExamResult.aggregate([
+            { $match: { creatorId: new mongoose.Types.ObjectId(creatorId) } },
+            {
+                $group: {
+                    _id: '$studentId',
+                    attempts: { $sum: 1 },
+                    bestPercentage: { $max: '$percentage' },
+                    avgAccuracy: { $avg: '$accuracy' },
+                    lastAttemptAt: { $max: '$submittedAt' },
+                    studentName: { $last: '$studentName' },
+                    studentEmail: { $last: '$studentEmail' },
+                },
+            },
+        ]);
+
+        const statMap = new Map(attemptStats.map((s) => [String(s._id), s]));
+
+        const students = memberships.map((m) => {
+            const u = m.studentId && typeof m.studentId === 'object' ? m.studentId : null;
+            const sid = u ? String(u._id) : String(m.studentId);
+            const st = statMap.get(sid);
+            return {
+                studentId: sid,
+                name: u?.name || st?.studentName || 'Student',
+                email: u?.email || st?.studentEmail || '',
+                photoUrl: u?.photoUrl || '',
+                targetExam: u?.targetExam || '',
+                joinedAt: m.joinedAt,
+                attempts: st?.attempts || 0,
+                bestPercentage: Math.round((st?.bestPercentage || 0) * 10) / 10,
+                avgAccuracy: Math.round((st?.avgAccuracy || 0) * 10) / 10,
+                lastAttemptAt: st?.lastAttemptAt || null,
+            };
+        });
+
+        return res.json({ success: true, students });
+    } catch (err) {
+        console.error('❌ [CREATOR STUDENTS] error:', err);
+        return res.status(500).json({ success: false, message: 'Failed to load students.' });
+    }
+}
+
+// ======================================================================================
+// 📱 MOBILE APP APIs — STUDENT CREATOR'S HUB, LIVE EXAMS & INSTANT RANK
+// ======================================================================================
+
+export async function appDiscoverCreators(req, res) {
+    try {
+        const studentId = String(req.user.id || req.user._id);
+
+        const [memberships, featuredCreators, myResults] = await Promise.all([
+            CreatorMembership.find({ studentId })
+                .sort({ joinedAt: -1 })
+                .lean(),
+            Creator.find({ isActive: true })
+                .select('name channelName bio avatarUrl youtubeUrl category creatorCode isVerified stats')
+                .sort({ 'stats.totalAttempts': -1, createdAt: -1 })
+                .limit(20)
+                .lean(),
+            CreatorExamResult.find({ studentId })
+                .select('examId creatorId creatorCode examTitle score totalMarks percentage rank totalParticipants submittedAt')
+                .sort({ submittedAt: -1 })
+                .limit(15)
+                .lean(),
+        ]);
+
+        const joinedCreatorIds = memberships.map((m) => m.creatorId);
+        const joinedCreators = joinedCreatorIds.length
+            ? await Creator.find({ _id: { $in: joinedCreatorIds }, isActive: true })
+                  .select('name channelName bio avatarUrl youtubeUrl category creatorCode isVerified stats')
+                  .lean()
+            : [];
+
+        return res.json({
+            success: true,
+            joinedCreators,
+            featuredCreators,
+            recentResults: myResults,
+        });
+    } catch (err) {
+        console.error('❌ [APP CREATOR DISCOVER] error:', err);
+        return res.status(500).json({ success: false, message: 'Failed to load Creator Hub.' });
+    }
+}
+
+export async function appJoinCreatorByCode(req, res) {
+    try {
+        const studentId = String(req.user.id || req.user._id);
+        const rawCode = String(req.body?.creatorCode || '')
+            .toUpperCase()
+            .replace(/[^A-Z0-9_-]/g, '')
+            .trim();
+
+        if (!rawCode) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please enter a valid Creator Code.',
+            });
+        }
+
+        const creator = await Creator.findOne({ creatorCode: rawCode, isActive: true })
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category creatorCode isVerified stats')
+            .lean();
+
+        if (!creator) {
+            return res.status(404).json({
+                success: false,
+                message: `No active creator found with code "${rawCode}".`,
+            });
+        }
+
+        const upsertRes = await CreatorMembership.updateOne(
+            { creatorId: creator._id, studentId },
+            {
+                $setOnInsert: {
+                    creatorId: creator._id,
+                    studentId,
+                    creatorCode: creator.creatorCode,
+                    joinedAt: new Date(),
+                },
+            },
+            { upsert: true }
+        );
+
+        if (upsertRes.upsertedCount > 0) {
+            await Creator.updateOne(
+                { _id: creator._id },
+                { $inc: { 'stats.totalStudents': 1 } }
+            );
+        }
+
+        const exams = await CreatorExam.find({
+            creatorId: creator._id,
+            status: { $in: ['LIVE', 'ENDED'] },
+        })
+            .select('-questions')
+            .sort({ status: 1, createdAt: -1 })
+            .lean();
+
+        return res.json({
+            success: true,
+            message: `Joined ${creator.channelName}!`,
+            creator,
+            exams,
+        });
+    } catch (err) {
+        console.error('❌ [APP JOIN CREATOR] error:', err);
+        return res.status(500).json({ success: false, message: 'Could not join creator.' });
+    }
+}
+
+export async function appGetCreatorHubDetail(req, res) {
+    try {
+        const studentId = String(req.user.id || req.user._id);
+        const code = String(req.params.creatorCode || '')
+            .toUpperCase()
+            .replace(/[^A-Z0-9_-]/g, '')
+            .trim();
+
+        const creator = await Creator.findOne({ creatorCode: code, isActive: true })
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category creatorCode isVerified stats')
+            .lean();
+
+        if (!creator) {
+            return res.status(404).json({ success: false, message: 'Creator not found.' });
+        }
+
+        const [exams, myResults, membership] = await Promise.all([
+            CreatorExam.find({
+                creatorId: creator._id,
+                status: { $in: ['LIVE', 'ENDED'] },
+            })
+                .select('-questions')
+                .sort({ createdAt: -1 })
+                .lean(),
+            CreatorExamResult.find({ creatorId: creator._id, studentId })
+                .select('examId score totalMarks percentage rank totalParticipants submittedAt')
+                .sort({ submittedAt: -1 })
+                .lean(),
+            CreatorMembership.exists({ creatorId: creator._id, studentId }),
+        ]);
+
+        const latestResultByExam = new Map();
+        for (const r of myResults) {
+            const key = String(r.examId);
+            if (!latestResultByExam.has(key)) latestResultByExam.set(key, r);
+        }
+
+        const enrichedExams = exams.map((ex) => ({
+            ...ex,
+            myLatestResult: latestResultByExam.get(String(ex._id)) || null,
+        }));
+
+        return res.json({
+            success: true,
+            creator,
+            isJoined: Boolean(membership),
+            exams: enrichedExams,
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: 'Failed to load creator hub.' });
+    }
+}
+
+export async function appGetExamPaper(req, res) {
+    try {
+        const exam = await CreatorExam.findById(req.params.examId)
+            .populate('creatorId', 'name channelName creatorCode avatarUrl isVerified')
+            .lean();
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        if (exam.status !== 'LIVE') {
+            return res.status(403).json({
+                success: false,
+                message: 'This exam is not currently live.',
+            });
+        }
+
+        const studentId = String(req.user.id || req.user._id);
+        if (exam.allowRetake === false) {
+            const prev = await CreatorExamResult.findOne({ examId: exam._id, studentId })
+                .select('_id')
+                .lean();
+            if (prev) {
+                return res.status(409).json({
+                    success: false,
+                    message: 'You have already attempted this exam (retakes disabled).',
+                    existingResultId: prev._id,
+                });
+            }
+        }
+
+        // Strip correctIndex and explanation before sending exam paper to student app!
+        let safeQuestions = (exam.questions || []).map((q, idx) => ({
+            _id: String(q._id),
+            index: idx,
+            questionText: q.questionText,
+            options: q.options,
+            subject: q.subject || exam.subject || 'General',
+            difficulty: q.difficulty || 'Medium',
+            marks: typeof q.marks === 'number' ? q.marks : exam.positiveMarks,
+            negativeMarks:
+                typeof q.negativeMarks === 'number' ? q.negativeMarks : exam.negativeMarks,
+        }));
+
+        if (exam.shuffleQuestions) {
+            for (let i = safeQuestions.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [safeQuestions[i], safeQuestions[j]] = [safeQuestions[j], safeQuestions[i]];
+            }
+        }
+
+        return res.json({
+            success: true,
+            exam: {
+                _id: exam._id,
+                title: exam.title,
+                description: exam.description,
+                subject: exam.subject,
+                category: exam.category,
+                durationMinutes: exam.durationMinutes,
+                positiveMarks: exam.positiveMarks,
+                negativeMarks: exam.negativeMarks,
+                totalMarks: exam.totalMarks,
+                totalQuestions: exam.totalQuestions,
+                passPercentage: exam.passPercentage,
+                showSolutions: exam.showSolutions,
+                creator: exam.creatorId,
+                creatorCode: exam.creatorCode,
+                questions: safeQuestions,
+            },
+        });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: 'Failed to load exam.' });
+    }
+}
+
+export async function appSubmitCreatorExam(req, res) {
+    try {
+        const studentId = String(req.user.id || req.user._id);
+        const exam = await CreatorExam.findById(req.params.examId).lean();
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        if (exam.status !== 'LIVE') {
+            return res.status(403).json({
+                success: false,
+                message: 'This exam is no longer accepting submissions.',
+            });
+        }
+
+        const existingCount = await CreatorExamResult.countDocuments({
+            examId: exam._id,
+            studentId,
+        });
+        if (exam.allowRetake === false && existingCount > 0) {
+            return res.status(409).json({
+                success: false,
+                message: 'Duplicate submission blocked — retakes are disabled for this exam.',
+            });
+        }
+
+        const incomingAnswers = Array.isArray(req.body?.answers) ? req.body.answers : [];
+        const answerByQuestionId = new Map();
+        const answerByIndex = new Map();
+
+        for (const a of incomingAnswers) {
+            if (a?.questionId) answerByQuestionId.set(String(a.questionId), a);
+            if (Number.isInteger(a?.questionIndex)) answerByIndex.set(a.questionIndex, a);
+        }
+
+        const defaultPos = Number(exam.positiveMarks) || 4;
+        const defaultNeg = Number(exam.negativeMarks ?? 1);
+
+        let positiveTotal = 0;
+        let negativeTotal = 0;
+        let correctCount = 0;
+        let wrongCount = 0;
+        let skippedCount = 0;
+        let totalTimeFromQuestions = 0;
+        const subjectMap = new Map();
+
+        const breakdown = (exam.questions || []).map((q, idx) => {
+            const qId = String(q._id);
+            const submitted = answerByQuestionId.get(qId) || answerByIndex.get(idx) || null;
+            const selectedIndex =
+                submitted && Number.isInteger(Number(submitted.selectedIndex))
+                    ? Number(submitted.selectedIndex)
+                    : -1;
+            const timeTakenSec = Math.max(0, Number(submitted?.timeTakenSec) || 0);
+            totalTimeFromQuestions += timeTakenSec;
+
+            const qMarks = typeof q.marks === 'number' ? q.marks : defaultPos;
+            const qNeg = typeof q.negativeMarks === 'number' ? q.negativeMarks : defaultNeg;
+            const subject = q.subject || exam.subject || 'General';
+
+            if (!subjectMap.has(subject)) {
+                subjectMap.set(subject, {
+                    subject,
+                    total: 0,
+                    correct: 0,
+                    wrong: 0,
+                    skipped: 0,
+                    score: 0,
+                });
+            }
+            const sBucket = subjectMap.get(subject);
+            sBucket.total++;
+
+            let isCorrect = false;
+            let isSkipped = true;
+            let marksAwarded = 0;
+
+            if (selectedIndex >= 0 && selectedIndex < (q.options?.length || 0)) {
+                isSkipped = false;
+                if (selectedIndex === q.correctIndex) {
+                    isCorrect = true;
+                    marksAwarded = qMarks;
+                    positiveTotal += qMarks;
+                    correctCount++;
+                    sBucket.correct++;
+                } else {
+                    isCorrect = false;
+                    marksAwarded = -qNeg;
+                    negativeTotal += qNeg;
+                    wrongCount++;
+                    sBucket.wrong++;
+                }
+            } else {
+                skippedCount++;
+                sBucket.skipped++;
+            }
+
+            sBucket.score += marksAwarded;
+
+            return {
+                questionId: qId,
+                questionIndex: idx,
+                questionText: q.questionText,
+                options: q.options,
+                selectedIndex,
+                correctIndex: q.correctIndex,
+                isCorrect,
+                isSkipped,
+                marksAwarded: Math.round(marksAwarded * 100) / 100,
+                explanation: exam.showSolutions ? q.explanation || '' : '',
+                timeTakenSec,
+                subject,
+            };
+        });
+
+        const score = Math.round((positiveTotal - negativeTotal) * 100) / 100;
+        const totalMarks = Number(exam.totalMarks) || exam.questions.length * defaultPos || 1;
+        const percentage = Math.round(((score / totalMarks) * 100) * 10) / 10;
+        const attempted = correctCount + wrongCount;
+        const accuracy = attempted > 0 ? Math.round(((correctCount / attempted) * 100) * 10) / 10 : 0;
+        const passed = percentage >= (Number(exam.passPercentage) || 33);
+        const timeTakenSeconds = Math.max(
+            1,
+            Math.min(
+                (exam.durationMinutes || 60) * 60,
+                Number(req.body?.timeTakenSeconds) || totalTimeFromQuestions || 1
+            )
+        );
+
+        const subjectBreakdown = Array.from(subjectMap.values()).map((s) => {
+            const sAttempted = s.correct + s.wrong;
+            return {
+                ...s,
+                score: Math.round(s.score * 100) / 100,
+                accuracy: sAttempted > 0 ? Math.round(((s.correct / sAttempted) * 100) * 10) / 10 : 0,
+            };
+        });
+
+        const strongSubjects = subjectBreakdown
+            .filter((s) => s.accuracy >= 70)
+            .map((s) => s.subject);
+        const weakSubjects = subjectBreakdown
+            .filter((s) => s.accuracy < 50 && s.correct + s.wrong > 0)
+            .map((s) => s.subject);
+
+        const created = await CreatorExamResult.create({
+            examId: exam._id,
+            creatorId: exam.creatorId,
+            creatorCode: exam.creatorCode,
+            examTitle: exam.title,
+            studentId,
+            studentName: req.user.name || 'Student',
+            studentEmail: req.user.email || '',
+            studentPhotoUrl: req.user.photoUrl || '',
+            attemptNumber: existingCount + 1,
+            score,
+            totalMarks,
+            positiveMarks: Math.round(positiveTotal * 100) / 100,
+            negativeMarks: Math.round(negativeTotal * 100) / 100,
+            percentage,
+            accuracy,
+            passed,
+            correctCount,
+            wrongCount,
+            skippedCount,
+            totalQuestions: exam.questions.length,
+            timeTakenSeconds,
+            answers: breakdown,
+            analytics: {
+                subjectBreakdown,
+                avgTimePerQuestion:
+                    exam.questions.length > 0
+                        ? Math.round((timeTakenSeconds / exam.questions.length) * 10) / 10
+                        : 0,
+                strongSubjects,
+                weakSubjects,
+            },
+            submittedAt: new Date(),
+        });
+
+        // Recompute ranks across all submissions for this exam & update exam/creator aggregates
+        await computeAndPersistExamRanks(exam._id);
+        const freshResult = await CreatorExamResult.findById(created._id).lean();
+
+        const [examAgg, leaderboardPreview] = await Promise.all([
+            CreatorExamResult.aggregate([
+                { $match: { examId: exam._id } },
+                {
+                    $group: {
+                        _id: null,
+                        attemptsCount: { $sum: 1 },
+                        highestScore: { $max: '$score' },
+                        avgScore: { $avg: '$score' },
+                        avgAccuracy: { $avg: '$accuracy' },
+                    },
+                },
+            ]),
+            CreatorExamResult.find({ examId: exam._id })
+                .select('studentId studentName studentPhotoUrl score totalMarks percentage accuracy timeTakenSeconds rank')
+                .sort({ score: -1, timeTakenSeconds: 1, submittedAt: 1 })
+                .limit(20)
+                .lean(),
+        ]);
+
+        const agg = examAgg[0];
+        if (agg) {
+            await Promise.all([
+                CreatorExam.updateOne(
+                    { _id: exam._id },
+                    {
+                        $set: {
+                            'stats.attemptsCount': agg.attemptsCount,
+                            'stats.highestScore': Math.round((agg.highestScore || 0) * 100) / 100,
+                            'stats.avgScore': Math.round((agg.avgScore || 0) * 100) / 100,
+                            'stats.avgAccuracy': Math.round((agg.avgAccuracy || 0) * 10) / 10,
+                        },
+                    }
+                ),
+                Creator.updateOne(
+                    { _id: exam.creatorId },
+                    { $inc: { 'stats.totalAttempts': 1 } }
+                ),
+            ]);
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: 'Exam submitted and graded!',
+            result: freshResult,
+            leaderboardPreview,
+        });
+    } catch (err) {
+        console.error('❌ [APP SUBMIT CREATOR EXAM] error:', err);
+        return res.status(500).json({
+            success: false,
+            message: err?.message || 'Failed to submit exam.',
+        });
+    }
+}
+
+export async function appGetResultDetail(req, res) {
+    try {
+        const studentId = String(req.user.id || req.user._id);
+        const result = await CreatorExamResult.findById(req.params.resultId)
+            .populate('creatorId', 'name channelName creatorCode avatarUrl')
+            .lean();
+
+        if (!result) {
+            return res.status(404).json({ success: false, message: 'Result not found.' });
+        }
+
+        if (String(result.studentId) !== studentId) {
+            return res.status(403).json({ success: false, message: 'Access denied.' });
+        }
+
+        const leaderboard = await CreatorExamResult.find({ examId: result.examId })
+            .select('studentId studentName studentPhotoUrl score totalMarks percentage accuracy timeTakenSeconds rank')
+            .sort({ score: -1, timeTakenSeconds: 1, submittedAt: 1 })
+            .limit(25)
+            .lean();
+
+        return res.json({
+            success: true,
+            result,
+            leaderboard,
+        });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: 'Failed to load result.' });
+    }
+}
+
+export async function appGetExamLeaderboard(req, res) {
+    try {
+        const studentId = String(req.user.id || req.user._id);
+        const exam = await CreatorExam.findById(req.params.examId)
+            .select('title subject totalMarks totalQuestions creatorCode')
+            .lean();
+
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+
+        const leaderboard = await CreatorExamResult.find({ examId: exam._id })
+            .select('studentId studentName studentPhotoUrl score totalMarks percentage accuracy timeTakenSeconds rank submittedAt')
+            .sort({ score: -1, timeTakenSeconds: 1, submittedAt: 1 })
+            .limit(50)
+            .lean();
+
+        const myBest = await CreatorExamResult.findOne({ examId: exam._id, studentId })
+            .select('score totalMarks percentage accuracy rank totalParticipants percentile timeTakenSeconds')
+            .sort({ score: -1, timeTakenSeconds: 1 })
+            .lean();
+
+        return res.json({
+            success: true,
+            exam,
+            leaderboard,
+            myRank: myBest,
+        });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: 'Failed to load leaderboard.' });
+    }
+}
