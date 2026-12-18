@@ -139,7 +139,7 @@ class TokenBucketLimiter {
 // ✅ EXPORT INSTANCE: 
 // Capacity: 50 Request Burst
 // Refill: 1 Token every 1 second (High throughput for Dev/Prod mix)
-export const limiter = new TokenBucketLimiter(50, 1); 
+export const limiter = new TokenBucketLimiter(500, 1);
 
 
 /**
@@ -160,6 +160,11 @@ const headerOne = (req, name) => {
  * Never throw: duplicate headers can be string[]; .split must run on a coerced string only.
  */
 export const getClientIp = (req) => {
+    let rawIp = req.socket?.remoteAddress || req.ip || "";
+    if (rawIp === "127.0.0.1" || rawIp === "::1" || rawIp === "::ffff:127.0.0.1") {
+        return "127.0.0.1";
+    }
+
     const cfIp = headerOne(req, "cf-connecting-ip");
     if (cfIp && net.isIP(cfIp.trim())) return cfIp.trim();
 
