@@ -41,6 +41,17 @@ const uploadSpreadsheet = multer({
     },
 });
 
+const handleSpreadsheetUpload = (req, res, next) => {
+    uploadSpreadsheet.single('file')(req, res, (err) => {
+        if (!err) return next();
+        const message =
+            err.code === 'LIMIT_FILE_SIZE'
+                ? 'File is too large. Maximum allowed size is 5 MB.'
+                : err.message || 'Invalid file upload.';
+        return res.status(400).json({ success: false, message });
+    });
+};
+
 // ======================================================================================
 // 🔐 CREATOR AUTH ROUTES
 // ======================================================================================
@@ -64,7 +75,7 @@ router.post('/exams/:examId/questions', protectCreator, addManualQuestions);
 router.post(
     '/exams/:examId/upload-questions',
     protectCreator,
-    uploadSpreadsheet.single('file'),
+    handleSpreadsheetUpload,
     uploadSpreadsheetQuestions
 );
 router.get('/exams/:examId/leaderboard', protectCreator, getCreatorExamLeaderboard);

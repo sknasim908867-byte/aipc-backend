@@ -270,12 +270,14 @@ export async function getCreatorDashboard(req, res) {
     try {
         const creatorId = req.creator._id;
 
-        const [exams, totalMembers, recentResults, aggStats] = await Promise.all([
+        const [exams, totalExams, liveExams, totalMembers, recentResults, aggStats] = await Promise.all([
             CreatorExam.find({ creatorId })
                 .select('-questions')
                 .sort({ createdAt: -1 })
                 .limit(20)
                 .lean(),
+            CreatorExam.countDocuments({ creatorId }),
+            CreatorExam.countDocuments({ creatorId, status: 'LIVE' }),
             CreatorMembership.countDocuments({ creatorId }),
             CreatorExamResult.find({ creatorId })
                 .select('examId examTitle studentName score totalMarks percentage accuracy rank timeTakenSeconds submittedAt')
@@ -301,13 +303,11 @@ export async function getCreatorDashboard(req, res) {
             avgAccuracy: 0,
         };
 
-        const liveExams = exams.filter((e) => e.status === 'LIVE').length;
-
         return res.json({
             success: true,
             creator: sanitizeCreatorResponse(req.creator),
             kpis: {
-                totalExams: exams.length,
+                totalExams,
                 liveExams,
                 totalStudents: totalMembers,
                 totalAttempts: summaryAgg.totalAttempts,
@@ -499,6 +499,13 @@ export async function updateCreatorExam(req, res) {
                 });
             }
             exam.status = req.body.status;
+        }
+
+        if (exam.status === 'LIVE' && (!exam.questions || exam.questions.length === 0)) {
+            return res.status(400).json({
+                success: false,
+                message: 'A LIVE exam must keep at least 1 question. Move it to DRAFT first or add a replacement.',
+            });
         }
 
         await exam.save();
