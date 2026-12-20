@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { OAuth2Client } from 'google-auth-library';
+import admin from '../config/firebase.js';
 import Creator, { CreatorMembership } from '../models/Creator.js';
 import CreatorExam from '../models/CreatorExam.js';
 import CreatorExamResult from '../models/CreatorExamResult.js';
@@ -269,55 +270,92 @@ export async function getCreatorAuthConfig(req, res) {
     const ids = getAllowedGoogleClientIds();
     return res.json({
         success: true,
+        firebaseAuthEnabled: Boolean(admin?.apps?.length),
         googleClientId: ids[0] || null,
     });
 }
 
+async function verifyCreatorGoogleToken(rawToken) {
+    const firebaseReady = Boolean(admin?.apps?.length);
+    const clientIds = getAllowedGoogleClientIds();
+
+    if (!firebaseReady && clientIds.length === 0) {
+        return { errorStatus: 503, errorMessage: 'Google Sign-In is not configured on the server.' };
+    }
+
+    // Primary: Firebase ID Token (matches student login project aipc-486414-ed610)
+    if (firebaseReady) {
+        try {
+            const decoded = await admin.auth().verifyIdToken(rawToken);
+            if (!decoded?.email) {
+                return { errorStatus: 401, errorMessage: 'Google account did not provide an email address.' };
+            }
+            if (decoded.email_verified !== true) {
+                return { errorStatus: 401, errorMessage: 'A verified Google email address is required.' };
+            }
+            return {
+                provider: 'firebase',
+                email: String(decoded.email).toLowerCase().trim(),
+                googleSub: String(decoded.uid || '').trim(),
+                name: String(decoded.name || '').trim().slice(0, 100),
+                picture: String(decoded.picture || '').trim(),
+            };
+        } catch (fbErr) {
+            if (clientIds.length === 0) {
+                console.error('❌ [CREATOR GOOGLE AUTH] Firebase verify failed:', fbErr?.message || fbErr);
+                return { errorStatus: 401, errorMessage: 'Google sign-in token is invalid or expired. Please try again.' };
+            }
+        }
+    }
+
+    // Fallback: Google Identity Services ID Token (backward compatibility)
+    try {
+        const ticket = await googleOAuthClient.verifyIdToken({
+            idToken: rawToken,
+            audience: clientIds,
+        });
+        const payload = ticket.getPayload();
+        if (!payload?.email || payload?.email_verified !== true) {
+            return { errorStatus: 401, errorMessage: 'A verified Google email address is required.' };
+        }
+        return {
+            provider: 'gis',
+            email: String(payload.email).toLowerCase().trim(),
+            googleSub: String(payload.sub || '').trim(),
+            name: String(payload.name || '').trim().slice(0, 100),
+            picture: String(payload.picture || '').trim(),
+        };
+    } catch (verifyErr) {
+        console.error('❌ [CREATOR GOOGLE AUTH] token verify failed:', verifyErr?.message || verifyErr);
+        return { errorStatus: 401, errorMessage: 'Google sign-in token is invalid or expired. Please try again.' };
+    }
+}
+
 export async function googleAuthCreator(req, res) {
     try {
-        const clientIds = getAllowedGoogleClientIds();
-        if (clientIds.length === 0) {
-            return res.status(503).json({
-                success: false,
-                message: 'Google Sign-In is not configured on the server.',
-            });
-        }
-
-        const credential = String(req.body?.credential || req.body?.idToken || '').trim();
-        if (!credential) {
+        const rawToken = String(req.body?.idToken || req.body?.token || req.body?.credential || '').trim();
+        if (!rawToken) {
             return res.status(400).json({
                 success: false,
-                message: 'Google credential token is required.',
+                message: 'Google sign-in token is required.',
             });
         }
 
-        let payload;
-        try {
-            const ticket = await googleOAuthClient.verifyIdToken({
-                idToken: credential,
-                audience: clientIds,
-            });
-            payload = ticket.getPayload();
-        } catch (verifyErr) {
-            console.error('❌ [CREATOR GOOGLE AUTH] token verify failed:', verifyErr?.message || verifyErr);
-            return res.status(401).json({
+        const verified = await verifyCreatorGoogleToken(rawToken);
+        if (verified.errorStatus) {
+            return res.status(verified.errorStatus).json({
                 success: false,
-                message: 'Google sign-in token is invalid or expired. Please try again.',
+                message: verified.errorMessage,
             });
         }
 
-        if (!payload?.email || payload?.email_verified !== true) {
-            return res.status(401).json({
-                success: false,
-                message: 'A verified Google email address is required.',
-            });
-        }
-
-        const normalizedEmail = String(payload.email).toLowerCase().trim();
-        const googleSub = String(payload.sub || '').trim();
-        const googleName = String(payload.name || '').trim().slice(0, 100);
-        const safeName = googleName.length >= 2 ? googleName : normalizedEmail.split('@')[0].slice(0, 100) || 'Creator';
-        const googlePic = String(payload.picture || '').trim();
+        const normalizedEmail = verified.email;
+        const googleSub = verified.googleSub;
+        const safeName =
+            verified.name.length >= 2
+                ? verified.name
+                : normalizedEmail.split('@')[0].slice(0, 100) || 'Creator';
+        const googlePic = verified.picture;
 
         let creator = await Creator.findOne({ email: normalizedEmail }).lean();
         if (creator) {
