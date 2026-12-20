@@ -85,6 +85,17 @@ const creatorSchema = new mongoose.Schema(
             default: 'creator',
             immutable: true,
         },
+        authSource: {
+            type: String,
+            enum: ['local', 'google'],
+            default: 'local',
+        },
+        googleId: {
+            type: String,
+            default: '',
+            trim: true,
+            index: true,
+        },
         isVerified: {
             type: Boolean,
             default: false,

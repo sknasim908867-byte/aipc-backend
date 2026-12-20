@@ -1,9 +1,26 @@
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
+import { OAuth2Client } from 'google-auth-library';
 import Creator, { CreatorMembership } from '../models/Creator.js';
 import CreatorExam from '../models/CreatorExam.js';
 import CreatorExamResult from '../models/CreatorExamResult.js';
 import { parseQuestionsFromSpreadsheet } from '../utils/creatorSpreadsheetParser.js';
+
+const googleOAuthClient = new OAuth2Client();
+
+function stripEnvValue(val) {
+    return String(val || '').trim().replace(/^['"]|['"]$/g, '').trim();
+}
+
+function getAllowedGoogleClientIds() {
+    const raw = [
+        process.env.GOOGLE_CLIENT_ID,
+        process.env.GOOGLE_MAIN_CLIENT_ID,
+        process.env.GOOGLE_WEB_CLIENT_ID,
+    ];
+    return [...new Set(raw.map(stripEnvValue).filter(Boolean))];
+}
 
 function signCreatorToken(creatorId) {
     if (!process.env.JWT_SECRET) {
@@ -223,9 +240,13 @@ export async function loginCreator(req, res) {
 
         const isMatch = await creator.matchPassword(String(password));
         if (!isMatch) {
+            const message =
+                creator.authSource === 'google'
+                    ? 'This account uses Google Sign-In. Please click "Continue with Google".'
+                    : 'Invalid email or password.';
             return res.status(401).json({
                 success: false,
-                message: 'Invalid email or password.',
+                message,
             });
         }
 
@@ -240,6 +261,148 @@ export async function loginCreator(req, res) {
         return res.status(500).json({
             success: false,
             message: 'Login failed due to server error.',
+        });
+    }
+}
+
+export async function getCreatorAuthConfig(req, res) {
+    const ids = getAllowedGoogleClientIds();
+    return res.json({
+        success: true,
+        googleClientId: ids[0] || null,
+    });
+}
+
+export async function googleAuthCreator(req, res) {
+    try {
+        const clientIds = getAllowedGoogleClientIds();
+        if (clientIds.length === 0) {
+            return res.status(503).json({
+                success: false,
+                message: 'Google Sign-In is not configured on the server.',
+            });
+        }
+
+        const credential = String(req.body?.credential || req.body?.idToken || '').trim();
+        if (!credential) {
+            return res.status(400).json({
+                success: false,
+                message: 'Google credential token is required.',
+            });
+        }
+
+        let payload;
+        try {
+            const ticket = await googleOAuthClient.verifyIdToken({
+                idToken: credential,
+                audience: clientIds,
+            });
+            payload = ticket.getPayload();
+        } catch (verifyErr) {
+            console.error('❌ [CREATOR GOOGLE AUTH] token verify failed:', verifyErr?.message || verifyErr);
+            return res.status(401).json({
+                success: false,
+                message: 'Google sign-in token is invalid or expired. Please try again.',
+            });
+        }
+
+        if (!payload?.email || payload?.email_verified !== true) {
+            return res.status(401).json({
+                success: false,
+                message: 'A verified Google email address is required.',
+            });
+        }
+
+        const normalizedEmail = String(payload.email).toLowerCase().trim();
+        const googleSub = String(payload.sub || '').trim();
+        const googleName = String(payload.name || '').trim().slice(0, 100);
+        const safeName = googleName.length >= 2 ? googleName : normalizedEmail.split('@')[0].slice(0, 100) || 'Creator';
+        const googlePic = String(payload.picture || '').trim();
+
+        let creator = await Creator.findOne({ email: normalizedEmail }).lean();
+        if (creator) {
+            if (creator.isActive === false) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Creator account is suspended. Contact support.',
+                });
+            }
+
+            const patch = {};
+            if (googleSub && creator.googleId !== googleSub) patch.googleId = googleSub;
+            if (googlePic && !creator.avatarUrl) patch.avatarUrl = googlePic;
+            if (Object.keys(patch).length > 0) {
+                await Creator.updateOne({ _id: creator._id }, { $set: patch });
+                creator = { ...creator, ...patch };
+            }
+
+            const token = signCreatorToken(creator._id);
+            return res.json({
+                success: true,
+                isNewCreator: false,
+                token,
+                creator: sanitizeCreatorResponse(creator),
+            });
+        }
+
+        let normalizedCode;
+        const rawCode = req.body?.creatorCode;
+        if (rawCode && String(rawCode).trim()) {
+            normalizedCode = String(rawCode)
+                .toUpperCase()
+                .replace(/[^A-Z0-9_-]/g, '');
+            if (normalizedCode.length < 4 || normalizedCode.length > 16) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Creator Code must be 4–16 alphanumeric characters.',
+                });
+            }
+            const codeTaken = await Creator.exists({ creatorCode: normalizedCode });
+            if (codeTaken) {
+                return res.status(409).json({
+                    success: false,
+                    message: `Creator Code "${normalizedCode}" is already taken.`,
+                });
+            }
+        }
+
+        const rawChannel = String(req.body?.channelName || '').trim().slice(0, 120);
+        const defaultChannel = `${safeName}'s Studio`.slice(0, 120);
+        const channelName = rawChannel.length >= 2 ? rawChannel : defaultChannel.length >= 2 ? defaultChannel : 'Creator Studio';
+        const category = String(req.body?.category || 'General').trim() || 'General';
+        const randomPassword = crypto.randomBytes(32).toString('hex');
+
+        const created = await Creator.create({
+            name: safeName.length >= 2 ? safeName : 'Creator',
+            email: normalizedEmail,
+            password: randomPassword,
+            channelName,
+            category,
+            avatarUrl: googlePic,
+            authSource: 'google',
+            googleId: googleSub,
+            ...(normalizedCode ? { creatorCode: normalizedCode } : {}),
+        });
+
+        const token = signCreatorToken(created._id);
+        return res.status(201).json({
+            success: true,
+            isNewCreator: true,
+            message: 'Creator studio created with Google!',
+            token,
+            creator: sanitizeCreatorResponse(created),
+        });
+    } catch (err) {
+        console.error('❌ [CREATOR GOOGLE AUTH] error:', err);
+        if (err?.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: 'A creator account or Creator Code with these details already exists.',
+            });
+        }
+        return res.status(500).json({
+            success: false,
+            message: err?.message || 'Google sign-in failed.',
         });
     }
 }

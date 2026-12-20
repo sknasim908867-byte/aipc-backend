@@ -5,6 +5,8 @@ import { protectCreator } from '../middleware/creatorAuthMiddleware.js';
 import {
     registerCreator,
     loginCreator,
+    getCreatorAuthConfig,
+    googleAuthCreator,
     getCreatorMe,
     updateCreatorProfile,
     getCreatorDashboard,
@@ -55,8 +57,10 @@ const handleSpreadsheetUpload = (req, res, next) => {
 // ======================================================================================
 // 🔐 CREATOR AUTH ROUTES
 // ======================================================================================
+router.get('/auth/config', getCreatorAuthConfig);
 router.post('/auth/register', registerCreator);
 router.post('/auth/login', loginCreator);
+router.post('/auth/google', googleAuthCreator);
 router.get('/auth/me', protectCreator, getCreatorMe);
 router.put('/auth/profile', protectCreator, updateCreatorProfile);
 

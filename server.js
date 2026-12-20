@@ -594,8 +594,8 @@ const getPriority = (url) => {
     if (/^\/api\/v1\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold|social\/notifications)/.test(pathOnly)) return 'HIGH';
     if (/^\/api\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold)/.test(pathOnly)) return 'HIGH';
     // Mobile/web auth — register, sync, OAuth, etc. must not be shed as LOW (503 looks like "offline")
-    if (/^\/api\/v1\/creators\/auth\/(login|register)$/.test(pathOnly)) return 'CRITICAL';
-    if (/^\/api\/creators\/auth\/(login|register)$/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/v1\/creators\/auth\/(login|register|google|config)$/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/creators\/auth\/(login|register|google|config)$/.test(pathOnly)) return 'CRITICAL';
     if (/^\/api\/v1\/creators(\/|$)/.test(pathOnly)) return 'HIGH';
     if (/^\/api\/creators(\/|$)/.test(pathOnly)) return 'HIGH';
     if (/^\/api\/v1\/auth\//.test(pathOnly)) return 'HIGH';
