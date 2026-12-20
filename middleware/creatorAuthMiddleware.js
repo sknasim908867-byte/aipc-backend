@@ -31,8 +31,19 @@ export async function protectCreator(req, res, next) {
             return res.status(401).json({ success: false, message: 'Creator account not found.' });
         }
 
-        if (creator.isActive === false) {
-            return res.status(403).json({ success: false, message: 'Creator account is suspended.' });
+        if (creator.isActive === false || creator.approvalStatus === 'blocked') {
+            const reason = creator.statusReason ? `: ${creator.statusReason}` : '.';
+            return res.status(403).json({
+                success: false,
+                message: `Creator Studio account is blocked${reason}`,
+                approvalStatus: 'blocked',
+            });
+        }
+
+        // Gentle activity timestamp (every ~5 minutes, non-blocking)
+        const lastActive = creator.lastActiveAt ? new Date(creator.lastActiveAt).getTime() : 0;
+        if (Date.now() - lastActive > 5 * 60 * 1000) {
+            Creator.updateOne({ _id: creator._id }, { $set: { lastActiveAt: new Date() } }).catch(() => {});
         }
 
         req.creator = creator;

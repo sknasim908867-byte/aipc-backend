@@ -6,7 +6,17 @@ import admin from '../config/firebase.js';
 import Creator, { CreatorMembership } from '../models/Creator.js';
 import CreatorExam from '../models/CreatorExam.js';
 import CreatorExamResult from '../models/CreatorExamResult.js';
+import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
+import CreatorReport from '../models/CreatorReport.js';
 import { parseQuestionsFromSpreadsheet } from '../utils/creatorSpreadsheetParser.js';
+import {
+    assertCreatorCanPublish,
+    buildCreatorQuotaSnapshot,
+    consumePushQuota,
+    getCreatorPlatformConfig,
+    resolveCreatorLimits,
+    sendBrandedCreatorBroadcast,
+} from '../services/creatorPlatformService.js';
 
 const googleOAuthClient = new OAuth2Client();
 
@@ -167,23 +177,35 @@ export async function registerCreator(req, res) {
             }
         }
 
+        const config = await getCreatorPlatformConfig();
+        const rawOrgType = String(req.body?.orgType || 'coaching').trim().toLowerCase();
+        const orgType = ['coaching', 'school', 'college', 'youtuber', 'educator'].includes(rawOrgType)
+            ? rawOrgType
+            : 'coaching';
+
         const creator = await Creator.create({
             name: String(name).trim(),
             email: normalizedEmail,
             password: String(password),
             channelName: String(channelName).trim(),
             category: String(category || 'General').trim(),
+            orgType,
             bio: String(bio || '').trim(),
             youtubeUrl: String(youtubeUrl || '').trim(),
             telegramUrl: String(telegramUrl || '').trim(),
             phone: String(phone || '').trim(),
+            approvalStatus: config?.requireApprovalForNew ? 'pending' : 'approved',
+            lastLoginAt: new Date(),
+            lastActiveAt: new Date(),
             ...(normalizedCode ? { creatorCode: normalizedCode } : {}),
         });
 
         const token = signCreatorToken(creator._id);
         return res.status(201).json({
             success: true,
-            message: 'Creator account registered successfully.',
+            message: config?.requireApprovalForNew
+                ? 'Studio created! Pending admin approval before going LIVE.'
+                : 'Creator account registered successfully.',
             token,
             creator: sanitizeCreatorResponse(creator),
         });
@@ -232,10 +254,12 @@ export async function loginCreator(req, res) {
             });
         }
 
-        if (creator.isActive === false) {
+        if (creator.isActive === false || creator.approvalStatus === 'blocked') {
             return res.status(403).json({
                 success: false,
-                message: 'Creator account is suspended. Contact support.',
+                message: creator.statusReason
+                    ? `Creator account is blocked: ${creator.statusReason}`
+                    : 'Creator account is blocked. Contact support.',
             });
         }
 
@@ -250,6 +274,11 @@ export async function loginCreator(req, res) {
                 message,
             });
         }
+
+        await Creator.updateOne(
+            { _id: creator._id },
+            { $set: { lastLoginAt: new Date(), lastActiveAt: new Date() } }
+        ).catch(() => {});
 
         const token = signCreatorToken(creator._id);
         return res.json({
@@ -410,15 +439,25 @@ export async function googleAuthCreator(req, res) {
         const category = String(req.body?.category || 'General').trim() || 'General';
         const randomPassword = crypto.randomBytes(32).toString('hex');
 
+        const config = await getCreatorPlatformConfig();
+        const rawOrgType = String(req.body?.orgType || 'coaching').trim().toLowerCase();
+        const orgType = ['coaching', 'school', 'college', 'youtuber', 'educator'].includes(rawOrgType)
+            ? rawOrgType
+            : 'coaching';
+
         const created = await Creator.create({
             name: safeName.length >= 2 ? safeName : 'Creator',
             email: normalizedEmail,
             password: randomPassword,
             channelName,
             category,
+            orgType,
             avatarUrl: googlePic,
             authSource: 'google',
             googleId: googleSub,
+            approvalStatus: config?.requireApprovalForNew ? 'pending' : 'approved',
+            lastLoginAt: new Date(),
+            lastActiveAt: new Date(),
             ...(normalizedCode ? { creatorCode: normalizedCode } : {}),
         });
 
@@ -454,12 +493,35 @@ export async function getCreatorMe(req, res) {
 
 export async function updateCreatorProfile(req, res) {
     try {
-        const allowed = ['name', 'channelName', 'bio', 'category', 'youtubeUrl', 'telegramUrl', 'avatarUrl', 'phone'];
+        const allowed = [
+            'name',
+            'channelName',
+            'bio',
+            'category',
+            'orgType',
+            'tagline',
+            'brandColor',
+            'address',
+            'websiteUrl',
+            'youtubeUrl',
+            'telegramUrl',
+            'avatarUrl',
+            'phone',
+        ];
         const updates = {};
         for (const field of allowed) {
             if (req.body?.[field] !== undefined) {
                 updates[field] = String(req.body[field]).trim();
             }
+        }
+        if (updates.orgType && !['coaching', 'school', 'college', 'youtuber', 'educator'].includes(updates.orgType)) {
+            delete updates.orgType;
+        }
+        if (updates.brandColor && !/^#[0-9a-fA-F]{6}$/.test(updates.brandColor)) {
+            updates.brandColor = '#6366f1';
+        }
+        if (Array.isArray(req.body?.batches)) {
+            updates.batches = [...new Set(req.body.batches.map((b) => String(b || '').trim()).filter(Boolean))].slice(0, 30);
         }
 
         const updated = await Creator.findByIdAndUpdate(
@@ -488,7 +550,7 @@ export async function getCreatorDashboard(req, res) {
     try {
         const creatorId = req.creator._id;
 
-        const [exams, totalExams, liveExams, totalMembers, recentResults, aggStats] = await Promise.all([
+        const [exams, totalExams, liveExams, totalMembers, recentResults, aggStats, config, openReportsCount, notificationsCount] = await Promise.all([
             CreatorExam.find({ creatorId })
                 .select('-questions')
                 .sort({ createdAt: -1 })
@@ -513,6 +575,9 @@ export async function getCreatorDashboard(req, res) {
                     },
                 },
             ]),
+            getCreatorPlatformConfig(),
+            CreatorReport.countDocuments({ creatorId, workflowStatus: { $ne: 'finalized' } }),
+            CreatorAnnouncement.countDocuments({ creatorId }),
         ]);
 
         const summaryAgg = aggStats[0] || {
@@ -524,6 +589,8 @@ export async function getCreatorDashboard(req, res) {
         return res.json({
             success: true,
             creator: sanitizeCreatorResponse(req.creator),
+            quotas: buildCreatorQuotaSnapshot(req.creator, config),
+            platformNotice: config?.globalNotice || '',
             kpis: {
                 totalExams,
                 liveExams,
@@ -531,6 +598,8 @@ export async function getCreatorDashboard(req, res) {
                 totalAttempts: summaryAgg.totalAttempts,
                 avgPercentage: Math.round((summaryAgg.avgPercentage || 0) * 10) / 10,
                 avgAccuracy: Math.round((summaryAgg.avgAccuracy || 0) * 10) / 10,
+                openReportsCount,
+                notificationsCount,
             },
             exams,
             recentResults,
@@ -595,11 +664,40 @@ export async function createCreatorExam(req, res) {
         }
 
         const validStatus = ['DRAFT', 'LIVE', 'ENDED'].includes(status) ? status : 'DRAFT';
-        if (validStatus === 'LIVE' && cleanQuestions.length === 0) {
+        const config = await getCreatorPlatformConfig();
+        const limits = resolveCreatorLimits(req.creator, config);
+
+        const existingExamsCount = await CreatorExam.countDocuments({ creatorId: req.creator._id });
+        if (existingExamsCount >= limits.maxExams) {
+            return res.status(403).json({
+                success: false,
+                message: `Exam limit reached (${limits.maxExams} exams max). Contact admin to upgrade your limit.`,
+            });
+        }
+        if (cleanQuestions.length > limits.maxQuestionsPerExam) {
             return res.status(400).json({
                 success: false,
-                message: 'Add at least 1 question before publishing an exam LIVE.',
+                message: `Maximum ${limits.maxQuestionsPerExam} questions allowed per exam.`,
             });
+        }
+        if (validStatus === 'LIVE') {
+            const gate = assertCreatorCanPublish(req.creator, limits, 'publish live exams');
+            if (!gate.ok) {
+                return res.status(gate.status).json({ success: false, message: gate.message });
+            }
+            const liveCount = await CreatorExam.countDocuments({ creatorId: req.creator._id, status: 'LIVE' });
+            if (liveCount >= limits.maxLiveExams) {
+                return res.status(403).json({
+                    success: false,
+                    message: `Live exam limit reached (${limits.maxLiveExams} active LIVE exams max).`,
+                });
+            }
+            if (cleanQuestions.length === 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Add at least 1 question before publishing an exam LIVE.',
+                });
+            }
         }
 
         const exam = await CreatorExam.create({
@@ -609,6 +707,9 @@ export async function createCreatorExam(req, res) {
             description: String(description || '').trim(),
             subject: String(subject || 'General').trim(),
             category: String(category || req.creator.category || 'General').trim(),
+            batchName: String(req.body?.batchName || '').trim().slice(0, 100),
+            classGrade: String(req.body?.classGrade || '').trim().slice(0, 80),
+            notifyOnLive: req.body?.notifyOnLive !== false,
             durationMinutes: Math.max(1, Math.min(360, Number(durationMinutes) || 30)),
             positiveMarks: Math.max(0.25, Number(positiveMarks) || 4),
             negativeMarks: Math.max(0, Number(negativeMarks ?? 1)),
@@ -626,6 +727,26 @@ export async function createCreatorExam(req, res) {
             { _id: req.creator._id },
             { $inc: { 'stats.totalExams': 1 } }
         );
+
+        // Auto-send branded push notification when created directly as LIVE
+        if (validStatus === 'LIVE' && exam.notifyOnLive !== false) {
+            consumePushQuota(req.creator, config)
+                .then((q) => {
+                    if (q.ok) {
+                        return sendBrandedCreatorBroadcast({
+                            creator: req.creator,
+                            title: `LIVE Exam: ${exam.title}`,
+                            message: `${exam.totalQuestions} MCQs • ${exam.durationMinutes} min. Open Creator's Hub and attempt now!`,
+                            type: 'exam_live',
+                            targetBatch: exam.batchName || '',
+                            examId: exam._id,
+                            sendPush: true,
+                        });
+                    }
+                    return null;
+                })
+                .catch(() => {});
+        }
 
         return res.status(201).json({
             success: true,
@@ -674,6 +795,9 @@ export async function updateCreatorExam(req, res) {
             'description',
             'subject',
             'category',
+            'batchName',
+            'classGrade',
+            'notifyOnLive',
             'durationMinutes',
             'positiveMarks',
             'negativeMarks',
@@ -685,6 +809,10 @@ export async function updateCreatorExam(req, res) {
             'allowRetake',
         ];
 
+        const prevStatus = exam.status;
+        const config = await getCreatorPlatformConfig();
+        const limits = resolveCreatorLimits(req.creator, config);
+
         for (const field of editableFields) {
             if (req.body?.[field] !== undefined) {
                 exam[field] = req.body[field];
@@ -692,6 +820,12 @@ export async function updateCreatorExam(req, res) {
         }
 
         if (Array.isArray(req.body?.questions)) {
+            if (req.body.questions.length > limits.maxQuestionsPerExam) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Maximum ${limits.maxQuestionsPerExam} questions allowed per exam.`,
+                });
+            }
             const cleanQuestions = [];
             for (let i = 0; i < req.body.questions.length; i++) {
                 const { question, error } = normalizeQuestionInput(req.body.questions[i]);
@@ -710,11 +844,30 @@ export async function updateCreatorExam(req, res) {
             if (!['DRAFT', 'LIVE', 'ENDED'].includes(req.body.status)) {
                 return res.status(400).json({ success: false, message: 'Invalid exam status.' });
             }
-            if (req.body.status === 'LIVE' && (!exam.questions || exam.questions.length === 0)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Cannot set exam LIVE with 0 questions. Add questions first.',
-                });
+            if (req.body.status === 'LIVE') {
+                const gate = assertCreatorCanPublish(req.creator, limits, 'publish live exams');
+                if (!gate.ok) {
+                    return res.status(gate.status).json({ success: false, message: gate.message });
+                }
+                if (prevStatus !== 'LIVE') {
+                    const liveCount = await CreatorExam.countDocuments({
+                        creatorId: req.creator._id,
+                        status: 'LIVE',
+                        _id: { $ne: exam._id },
+                    });
+                    if (liveCount >= limits.maxLiveExams) {
+                        return res.status(403).json({
+                            success: false,
+                            message: `Live exam limit reached (${limits.maxLiveExams} active LIVE exams max).`,
+                        });
+                    }
+                }
+                if (!exam.questions || exam.questions.length === 0) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Cannot set exam LIVE with 0 questions. Add questions first.',
+                    });
+                }
             }
             exam.status = req.body.status;
         }
@@ -727,7 +880,37 @@ export async function updateCreatorExam(req, res) {
         }
 
         await exam.save();
-        return res.json({ success: true, message: 'Exam updated.', exam });
+
+        // Auto-send branded push notification when exam transitions DRAFT/ENDED → LIVE
+        let notified = false;
+        if (prevStatus !== 'LIVE' && exam.status === 'LIVE' && exam.notifyOnLive !== false) {
+            try {
+                const q = await consumePushQuota(req.creator, config);
+                if (q.ok) {
+                    await sendBrandedCreatorBroadcast({
+                        creator: req.creator,
+                        title: `LIVE Exam: ${exam.title}`,
+                        message: `${exam.totalQuestions} MCQs • ${exam.durationMinutes} min. Open Creator's Hub and attempt now!`,
+                        type: 'exam_live',
+                        targetBatch: exam.batchName || '',
+                        examId: exam._id,
+                        sendPush: true,
+                    });
+                    notified = true;
+                }
+            } catch {
+                // Non-blocking
+            }
+        }
+
+        return res.json({
+            success: true,
+            message: notified
+                ? `Exam is LIVE and students were notified under "${req.creator.channelName}"!`
+                : 'Exam updated.',
+            exam,
+            notified,
+        });
     } catch (err) {
         return res.status(400).json({ success: false, message: err?.message || 'Update failed.' });
     }
@@ -996,8 +1179,8 @@ export async function appDiscoverCreators(req, res) {
             CreatorMembership.find({ studentId })
                 .sort({ joinedAt: -1 })
                 .lean(),
-            Creator.find({ isActive: true })
-                .select('name channelName bio avatarUrl youtubeUrl category creatorCode isVerified stats')
+            Creator.find({ isActive: true, approvalStatus: { $ne: 'blocked' } })
+                .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
                 .sort({ 'stats.totalAttempts': -1, createdAt: -1 })
                 .limit(20)
                 .lean(),
@@ -1010,8 +1193,8 @@ export async function appDiscoverCreators(req, res) {
 
         const joinedCreatorIds = memberships.map((m) => m.creatorId);
         const joinedCreators = joinedCreatorIds.length
-            ? await Creator.find({ _id: { $in: joinedCreatorIds }, isActive: true })
-                  .select('name channelName bio avatarUrl youtubeUrl category creatorCode isVerified stats')
+            ? await Creator.find({ _id: { $in: joinedCreatorIds }, isActive: true, approvalStatus: { $ne: 'blocked' } })
+                  .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
                   .lean()
             : [];
 
@@ -1042,8 +1225,8 @@ export async function appJoinCreatorByCode(req, res) {
             });
         }
 
-        const creator = await Creator.findOne({ creatorCode: rawCode, isActive: true })
-            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category creatorCode isVerified stats')
+        const creator = await Creator.findOne({ creatorCode: rawCode, isActive: true, approvalStatus: { $ne: 'blocked' } })
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
             .lean();
 
         if (!creator) {
@@ -1102,14 +1285,14 @@ export async function appGetCreatorHubDetail(req, res) {
             .trim();
 
         const creator = await Creator.findOne({ creatorCode: code, isActive: true })
-            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category creatorCode isVerified stats')
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
             .lean();
 
         if (!creator) {
             return res.status(404).json({ success: false, message: 'Creator not found.' });
         }
 
-        const [exams, myResults, membership] = await Promise.all([
+        const [exams, myResults, membership, announcements] = await Promise.all([
             CreatorExam.find({
                 creatorId: creator._id,
                 status: { $in: ['LIVE', 'ENDED'] },
@@ -1122,6 +1305,10 @@ export async function appGetCreatorHubDetail(req, res) {
                 .sort({ submittedAt: -1 })
                 .lean(),
             CreatorMembership.exists({ creatorId: creator._id, studentId }),
+            CreatorAnnouncement.find({ creatorId: creator._id })
+                .sort({ createdAt: -1 })
+                .limit(20)
+                .lean(),
         ]);
 
         const latestResultByExam = new Map();
@@ -1140,6 +1327,7 @@ export async function appGetCreatorHubDetail(req, res) {
             creator,
             isJoined: Boolean(membership),
             exams: enrichedExams,
+            announcements,
         });
     } catch (err) {
         return res.status(500).json({ success: false, message: 'Failed to load creator hub.' });

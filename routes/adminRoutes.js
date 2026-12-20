@@ -119,6 +119,18 @@ import {
     deleteAdminAuditLogEntry,
 } from '../controllers/adminStaffController.js';
 import {
+    getAdminCreatorsOverview,
+    listAdminCreators,
+    getAdminCreatorDetail,
+    updateAdminCreatorStatus,
+    updateAdminCreatorLimits,
+    resetAdminCreatorPassword,
+    listAdminCreatorReports,
+    finalizeAdminCreatorReport,
+    getAdminCreatorConfig,
+    putAdminCreatorConfig,
+} from '../controllers/adminCreatorController.js';
+import {
   listAppCrashes,
   listAppCrashUserSummary,
   deleteAppCrash,
@@ -323,6 +335,18 @@ router.get('/post-reports', requireAdminPermission('moderation'), listAdminPostR
 router.get('/exam-countdown-reviews', requireAdminPermission('moderation'), listAdminExamCountdownReviews);
 router.post('/exam-countdown/:postId/resolve', requireAdminPermission('moderation'), resolveAdminExamCountdownReview);
 router.get('/user-blocks', requireAdminPermission('moderation'), listAdminBlocks);
+
+// ── Creator Studios / Coaching Centers Management ────────────────────────────
+router.get('/creators/overview', requireAdminPermission('analytics'), getAdminCreatorsOverview);
+router.get('/creators/config', requireAdminPermission('settings'), getAdminCreatorConfig);
+router.put('/creators/config', requireAdminPermission('settings'), putAdminCreatorConfig);
+router.get('/creators/reports', requireAdminPermission('moderation'), listAdminCreatorReports);
+router.patch('/creators/reports/:reportId/finalize', requireAdminPermission('moderation'), finalizeAdminCreatorReport);
+router.get('/creators', requireAdminPermission('users'), listAdminCreators);
+router.get('/creators/:id', requireAdminPermission('users'), getAdminCreatorDetail);
+router.patch('/creators/:id/status', requireAdminPermission('users'), updateAdminCreatorStatus);
+router.put('/creators/:id/limits', requireAdminPermission('users'), updateAdminCreatorLimits);
+router.post('/creators/:id/reset-password', requireAdminPermission('users'), resetAdminCreatorPassword);
 
 // ── Results ───────────────────────────────────────────────────────────────────
 router.get('/results/stats', requireAdminPermission('analytics'), getResultStats);

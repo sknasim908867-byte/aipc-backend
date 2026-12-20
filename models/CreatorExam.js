@@ -88,6 +88,27 @@ const creatorExamSchema = new mongoose.Schema(
             default: 'General',
             trim: true,
         },
+        batchName: {
+            type: String,
+            default: '',
+            trim: true,
+            maxlength: [100, 'Batch name cannot exceed 100 characters'],
+        },
+        classGrade: {
+            type: String,
+            default: '',
+            trim: true,
+            maxlength: [80, 'Class/Grade cannot exceed 80 characters'],
+        },
+        notifyOnLive: {
+            type: Boolean,
+            default: true,
+        },
+        source: {
+            type: String,
+            enum: ['manual', 'spreadsheet', 'ai'],
+            default: 'manual',
+        },
         durationMinutes: {
             type: Number,
             required: true,
