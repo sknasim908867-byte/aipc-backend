@@ -297,6 +297,7 @@ export async function loginCreator(req, res) {
 
 export async function getCreatorAuthConfig(req, res) {
     const ids = getAllowedGoogleClientIds();
+    res.set('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=180');
     return res.json({
         success: true,
         firebaseAuthEnabled: Boolean(admin?.apps?.length),

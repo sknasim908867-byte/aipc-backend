@@ -1669,6 +1669,9 @@ export const markAllNotificationsRead = async (req, res) => {
     try {
         const userId = req.user._id || req.user.id;
         await SocialNotification.markAllRead(userId);
+        if (redis?.status === "ready") {
+            redis.del(`social:unread:${userId}`).catch(() => {});
+        }
         res.json({ success: true, message: "All notifications marked as read." });
     } catch (err) {
         res.status(500).json({ success: false, message: "Could not mark notifications." });
@@ -1685,6 +1688,9 @@ export const markNotificationRead = async (req, res) => {
             { _id: req.params.notifId, recipient: userId },
             { $set: { isRead: true } }
         );
+        if (redis?.status === "ready") {
+            redis.del(`social:unread:${userId}`).catch(() => {});
+        }
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ success: false, message: "Could not update notification." });
@@ -1697,7 +1703,21 @@ export const markNotificationRead = async (req, res) => {
 export const getUnreadCount = async (req, res) => {
     try {
         const userId = req.user._id || req.user.id;
+        const cacheKey = `social:unread:${userId}`;
+        if (redis?.status === "ready") {
+            const cached = await redis.get(cacheKey).catch(() => null);
+            if (cached !== null && cached !== undefined) {
+                res.set("Cache-Control", "private, max-age=10");
+                res.set("X-Count-Cache", "HIT");
+                return res.json({ success: true, count: Number(cached) || 0 });
+            }
+        }
         const count = await SocialNotification.getUnreadCount(userId);
+        if (redis?.status === "ready") {
+            redis.setex(cacheKey, 15, String(count)).catch(() => {});
+        }
+        res.set("Cache-Control", "private, max-age=10");
+        res.set("X-Count-Cache", "MISS");
         res.json({ success: true, count });
     } catch (err) {
         res.status(500).json({ success: false, count: 0 });
@@ -1722,6 +1742,9 @@ export const deleteNotification = async (req, res) => {
             return res.status(404).json({ success: false, message: "Notification not found." });
         }
 
+        if (redis?.status === "ready") {
+            redis.del(`social:unread:${userId}`).catch(() => {});
+        }
         res.json({ success: true, message: "Notification deleted." });
     } catch (err) {
         res.status(500).json({ success: false, message: "Could not delete notification." });
@@ -1736,6 +1759,9 @@ export const deleteAllNotifications = async (req, res) => {
     try {
         const userId = req.user._id || req.user.id;
         const result = await SocialNotification.deleteMany({ recipient: userId });
+        if (redis?.status === "ready") {
+            redis.del(`social:unread:${userId}`).catch(() => {});
+        }
         res.json({ success: true, message: "All notifications deleted.", deleted: result.deletedCount });
     } catch (err) {
         res.status(500).json({ success: false, message: "Could not delete notifications." });
