@@ -398,7 +398,7 @@ app.all(
 );
 
 // CORS — early so preflight (OPTIONS) completes before heavier middleware.
-const DEFAULT_ORIGINS = "https://aipcportal.in,https://www.aipcportal.in,https://admin.aipcportal.in,https://creator.aipcportal.in,https://aipc-admin.sknasim908867.workers.dev,http://localhost:5173,http://localhost:5175,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:5175,http://127.0.0.1:4173";
+const DEFAULT_ORIGINS = "https://aipcportal.in,https://www.aipcportal.in,https://admin.aipcportal.in,https://creator.aipcportal.in,https://aipc-creator.aipcportal.in,https://aipc-admin.sknasim908867.workers.dev,https://aipc-creator.sknasim908867.workers.dev,http://localhost:5173,http://localhost:5175,http://localhost:4173,http://127.0.0.1:5173,http://127.0.0.1:5175,http://127.0.0.1:4173";
 // Union env with defaults: if ALLOWED_ORIGINS is set on the VPS it used to *replace* the whole list,
 // which dropped admin.aipcportal.in and broke CORS preflight for the admin SPA.
 const CORS_ORIGINS_RAW = [DEFAULT_ORIGINS, process.env.ALLOWED_ORIGINS].filter(Boolean).join(",");
