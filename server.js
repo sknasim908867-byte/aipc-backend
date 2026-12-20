@@ -594,6 +594,10 @@ const getPriority = (url) => {
     if (/^\/api\/v1\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold|social\/notifications)/.test(pathOnly)) return 'HIGH';
     if (/^\/api\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold)/.test(pathOnly)) return 'HIGH';
     // Mobile/web auth — register, sync, OAuth, etc. must not be shed as LOW (503 looks like "offline")
+    if (/^\/api\/v1\/creators\/auth\/(login|register)$/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/creators\/auth\/(login|register)$/.test(pathOnly)) return 'CRITICAL';
+    if (/^\/api\/v1\/creators(\/|$)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/creators(\/|$)/.test(pathOnly)) return 'HIGH';
     if (/^\/api\/v1\/auth\//.test(pathOnly)) return 'HIGH';
     if (/^\/api\/auth\//.test(pathOnly)) return 'HIGH';
     if (/^\/auth\//.test(pathOnly)) return 'HIGH';
@@ -644,7 +648,9 @@ app.use((req, res, next) => {
     const isAuthTraffic =
         /^\/auth\//.test(pathOnlyEarly) ||
         /^\/api\/v1\/auth\//.test(pathOnlyEarly) ||
-        /^\/api\/auth\//.test(pathOnlyEarly);
+        /^\/api\/auth\//.test(pathOnlyEarly) ||
+        /^\/api\/v1\/creators\/auth\//.test(pathOnlyEarly) ||
+        /^\/api\/creators\/auth\//.test(pathOnlyEarly);
 
     // Trigger: CPU > 80% OR event-loop lag > 100ms → shed the request.
     // NOTE: isOverloaded and lastOverloadTime are ONLY mutated by systemWatchdog (the 5s timer),

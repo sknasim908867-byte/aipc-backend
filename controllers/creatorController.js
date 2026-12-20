@@ -171,6 +171,23 @@ export async function registerCreator(req, res) {
         });
     } catch (err) {
         console.error('❌ [CREATOR AUTH] register error:', err);
+        if (err?.code === 11000) {
+            const key = Object.keys(err?.keyPattern || err?.keyValue || {})[0];
+            const msg =
+                key === 'creatorCode'
+                    ? 'This Creator Code is already taken. Try another code or leave it blank.'
+                    : key === 'email'
+                    ? 'A creator account with this email already exists.'
+                    : 'An account with these details already exists.';
+            return res.status(409).json({ success: false, message: msg });
+        }
+        if (err?.name === 'ValidationError') {
+            const firstErr = Object.values(err.errors || {})[0]?.message;
+            return res.status(400).json({
+                success: false,
+                message: firstErr || err.message || 'Invalid registration details.',
+            });
+        }
         return res.status(500).json({
             success: false,
             message: err?.message || 'Registration failed.',
