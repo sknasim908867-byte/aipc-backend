@@ -158,6 +158,14 @@ const creatorExamSchema = new mongoose.Schema(
             type: Date,
             default: null,
         },
+        reminderSentAt: {
+            type: Date,
+            default: null,
+        },
+        autoResultNotifiedAt: {
+            type: Date,
+            default: null,
+        },
         shuffleQuestions: {
             type: Boolean,
             default: false,

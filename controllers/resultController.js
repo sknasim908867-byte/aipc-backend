@@ -19,6 +19,10 @@ import Exam from "../models/Exam.js";
 import Result from "../models/resultModel.js";
 import { syncStudyJourneyFromExamSubmit } from "../services/studyJourney/studyJourneyHook.js";
 import { invalidateResultsDashboard } from "../services/dashboardResponseCache.js";
+import {
+    normalizeCreatorBranding,
+    resolveCreatorBrandingForBankOrExam,
+} from "../services/creatorBrandingResolver.js";
 import mongoose from "mongoose";
 import crypto from "crypto";
 import zlib from "zlib";
@@ -721,11 +725,27 @@ export const submitExam = async (req, res) => {
             console.log("🚨 [BACKEND-DEBUG] R2 Upload SUCCESS. URL:", r2UploadUrl);
         }
 
+        const resolvedCreatorBranding = await resolveCreatorBrandingForBankOrExam({
+            bankDoc: bankId ? source : null,
+            examDoc: bankId ? null : source,
+            creatorCode: req.body?.creatorCode || source?.creatorCode || '',
+            explicitBranding: req.body?.creatorBranding || null,
+        });
+
+        const incomingIntegrity = req.body?.integrity && typeof req.body.integrity === 'object' ? req.body.integrity : {};
+        const incomingSignals = incomingIntegrity.signals && typeof incomingIntegrity.signals === 'object' ? incomingIntegrity.signals : {};
+        const effectiveIntegrityStatus = incomingSignals.autoSubmitted
+            ? 'AUTO_SUBMITTED'
+            : Number(incomingSignals.violations || 0) >= 3
+              ? 'SUSPICIOUS'
+              : integrityStatus;
+
         // 6. DB Save
         const resultEntry = new Result({
             sessionId, studentId, 
             bankId: source._id, 
             examTitle,
+            ...(resolvedCreatorBranding ? { creatorBranding: resolvedCreatorBranding } : {}),
             integrityHash: generateIntegrityHash({ sessionId, studentId, totalMarks: stats.score, submissionTime, answersSummary: detailedReport.map(r=>r.selectedOptionId) }),
             submittedAt: submissionTime,
             timeTakenSeconds: timeTakenSeconds || 0,
@@ -763,8 +783,8 @@ export const submitExam = async (req, res) => {
                 sectionPerformance: sectionPerformance
             },
             integrity: {
-                status: integrityStatus,
-                signals: { burstCount }
+                status: effectiveIntegrityStatus,
+                signals: { ...incomingSignals, burstCount }
             },
             intelligence: {
                 psychology: {
@@ -964,10 +984,18 @@ export const getResultById = async (req, res) => {
         // fetches it directly (React Native decompresses Content-Encoding: gzip
         // automatically at the OS network layer, so Node.js RAM is never touched).
         const r2Url = result.isHeavyDataOnCloud ? (signedReportUrl || null) : null;
+        let creatorBranding = normalizeCreatorBranding(result.creatorBranding);
+        if (!creatorBranding && result.bankId?._id) {
+            const bDoc = await QuestionBank.findById(result.bankId._id)
+                .select('createdBy user creatorId creatorCode')
+                .lean();
+            creatorBranding = await resolveCreatorBrandingForBankOrExam({ bankDoc: bDoc });
+        }
 
         const resultData = {
             ...result,
             examTitle,
+            ...(creatorBranding ? { creatorBranding } : {}),
             fullReportUrl:      signedReportUrl,
             r2Url,
             isCloudStored:      !!r2Url,
@@ -1733,11 +1761,29 @@ export const saveLocalResult = async (req, res) => {
         }
 
         // ── Persist Metadata to MongoDB ───────────────────────────────────────────
+        const [localBankDoc, localExamDoc] = await Promise.all([
+            bankId && mongoose.isValidObjectId(bankId)
+                ? QuestionBank.findById(bankId).select('createdBy user creatorId creatorCode creatorBranding').lean()
+                : Promise.resolve(null),
+            examId && mongoose.isValidObjectId(examId)
+                ? Exam.findById(examId).select('createdBy creatorId creatorCode creatorBranding').lean()
+                : Promise.resolve(null),
+        ]);
+        const resolvedCreatorBranding = await resolveCreatorBrandingForBankOrExam({
+            bankDoc: localBankDoc,
+            examDoc: localExamDoc,
+            creatorCode: req.body?.creatorCode || '',
+            explicitBranding: req.body?.creatorBranding || null,
+        });
+        const localIntegrity = req.body?.integrity && typeof req.body.integrity === 'object' ? req.body.integrity : {};
+        const localSignals = localIntegrity.signals && typeof localIntegrity.signals === 'object' ? localIntegrity.signals : {};
+
         const resultEntry = new Result({
             sessionId,
             studentId,
             bankId:          bankId || undefined,
             examTitle:       title  || "Exam Result",
+            ...(resolvedCreatorBranding ? { creatorBranding: resolvedCreatorBranding } : {}),
             submittedAt:     date   ? new Date(date) : new Date(),
             timeTakenSeconds,
             meta: {
@@ -1769,7 +1815,15 @@ export const saveLocalResult = async (req, res) => {
                 },
                 cognitive:  { staminaScore: 0 },
             },
-            integrity: { status: 'VERIFIED', score: 100 },
+            integrity: {
+                status: localSignals.autoSubmitted
+                    ? 'AUTO_SUBMITTED'
+                    : Number(localSignals.violations || 0) >= 3
+                      ? 'SUSPICIOUS'
+                      : 'VERIFIED',
+                score: 100,
+                signals: localSignals,
+            },
             markForReview: {
                 correct: markedReviewCorrect,
                 wrong:   markedReviewWrong,
@@ -1823,7 +1877,7 @@ export const getPaginatedResults = async (req, res) => {
                 .sort({ submittedAt: -1 })
                 .skip(skip)
                 .limit(limit + 1)          // fetch one extra to determine hasMore
-                .select("examTitle score.total score.percentage meta.totalMarks stats.correct stats.wrong stats.skipped timeTakenSeconds submittedAt bankId")
+                .select("examTitle score.total score.percentage meta.totalMarks stats.correct stats.wrong stats.skipped timeTakenSeconds submittedAt bankId creatorBranding")
                 .lean(),
             page === 1
                 ? Result.countDocuments({ studentId })
@@ -1843,6 +1897,7 @@ export const getPaginatedResults = async (req, res) => {
             timeTaken:  r.timeTakenSeconds  ?? 0,
             createdAt:  r.submittedAt,
             bankId:     r.bankId ?? null,
+            creatorBranding: normalizeCreatorBranding(r.creatorBranding),
         }));
 
         // Aggregate stats only on first page (includes ALL results, not just this page)

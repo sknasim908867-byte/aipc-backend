@@ -57,6 +57,7 @@ import { notifyBankImport, notifyBankPublish, notifyBankPurchase, notifyBankFlag
 import { trackEvent } from "../services/PsychProfilerService.js";
 import { isStaffAdmin, canStaffModerate } from "../middleware/authMiddleware.js";
 import { logAdminAction } from "../services/adminAuditLog.js";
+import { resolveCreatorBrandingForBankOrExam } from "../services/creatorBrandingResolver.js";
 
 // ========================================================================================================
 // ⚙️ 1. INFRASTRUCTURE & SCALING LAYER
@@ -1181,7 +1182,15 @@ export const getBankById = async (req, res) => {
             }
         }
 
-        const responsePayload = { success: true, bank: safeBank, ...paidMeta };
+        const creatorBranding = await resolveCreatorBrandingForBankOrExam({
+            bankDoc: bank,
+            creatorCode: req.query?.creatorCode || bank.creatorCode || "",
+        });
+        if (creatorBranding) {
+            safeBank.creatorBranding = creatorBranding;
+        }
+
+        const responsePayload = { success: true, bank: safeBank, ...(creatorBranding ? { creatorBranding } : {}), ...paidMeta };
 
         // --- 4. Cache (compressed) ---
         if (redis && redis.status === 'ready') {

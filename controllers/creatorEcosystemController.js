@@ -255,7 +255,11 @@ export async function listCreatorNotifications(req, res) {
 
         return res.json({
             success: true,
-            announcements,
+            announcements: announcements.map((a) => {
+                const readCount = Array.isArray(a.readByStudentIds) ? a.readByStudentIds.length : 0;
+                const readRate = a.recipientsCount > 0 ? Math.round((readCount / a.recipientsCount) * 100) : 0;
+                return { ...a, readCount, readRate };
+            }),
             totalStudents,
             quotas: buildCreatorQuotaSnapshot(freshCreator || req.creator, config),
         });
@@ -268,11 +272,20 @@ export async function sendCreatorNotification(req, res) {
     try {
         const title = String(req.body?.title || '').trim();
         const message = String(req.body?.message || '').trim();
-        const type = ['announcement', 'exam_live', 'schedule', 'result', 'reminder', 'message'].includes(req.body?.type)
+        const type = ['announcement', 'exam_live', 'schedule', 'result', 'reminder', 'message', 'event'].includes(req.body?.type)
             ? req.body.type
             : 'announcement';
+        const audience = ['all', 'batch', 'active', 'inactive', 'toppers', 'low_scorers'].includes(req.body?.audience)
+            ? req.body.audience
+            : 'all';
         const targetBatch = String(req.body?.targetBatch || '').trim();
         const examId = req.body?.examId && mongoose.isValidObjectId(req.body.examId) ? req.body.examId : null;
+        const scheduledFor = req.body?.scheduledFor || null;
+        const isScheduled = Boolean(
+            scheduledFor &&
+                !Number.isNaN(new Date(scheduledFor).getTime()) &&
+                new Date(scheduledFor).getTime() > Date.now() + 30_000
+        );
         const sendPush = req.body?.sendPush !== false;
 
         if (title.length < 3 || message.length < 5) {
@@ -289,7 +302,7 @@ export async function sendCreatorNotification(req, res) {
             return res.status(gate.status).json({ success: false, message: gate.message });
         }
 
-        if (sendPush) {
+        if (sendPush && !isScheduled) {
             const quotaRes = await consumePushQuota(freshCreator || req.creator, config);
             if (!quotaRes.ok) {
                 return res.status(quotaRes.status).json({ success: false, message: quotaRes.message });
@@ -301,15 +314,19 @@ export async function sendCreatorNotification(req, res) {
             title,
             message,
             type,
+            audience,
             targetBatch,
             examId,
+            scheduledFor,
             sendPush,
         });
 
         const afterCreator = await Creator.findById(req.creator._id).lean();
         return res.status(201).json({
             success: true,
-            message: sendPush
+            message: isScheduled
+                ? `Broadcast scheduled for ${new Date(scheduledFor).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}!`
+                : sendPush
                 ? `Sent under "${(freshCreator || req.creator).channelName}" to ${announcement.recipientsCount} student(s) (${announcement.pushSentCount} push delivered).`
                 : `Posted message to ${announcement.recipientsCount} student(s).`,
             announcement,

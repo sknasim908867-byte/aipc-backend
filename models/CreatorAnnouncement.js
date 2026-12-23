@@ -46,8 +46,13 @@ const creatorAnnouncementSchema = new mongoose.Schema(
         },
         type: {
             type: String,
-            enum: ['announcement', 'exam_live', 'schedule', 'result', 'reminder', 'message'],
+            enum: ['announcement', 'exam_live', 'schedule', 'result', 'reminder', 'message', 'event'],
             default: 'announcement',
+        },
+        audience: {
+            type: String,
+            enum: ['all', 'batch', 'active', 'inactive', 'toppers', 'low_scorers'],
+            default: 'all',
         },
         targetBatch: {
             type: String,
@@ -58,6 +63,26 @@ const creatorAnnouncementSchema = new mongoose.Schema(
             type: mongoose.Schema.Types.ObjectId,
             ref: 'CreatorExam',
             default: null,
+        },
+        eventId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'CreatorEvent',
+            default: null,
+        },
+        status: {
+            type: String,
+            enum: ['sent', 'scheduled'],
+            default: 'sent',
+            index: true,
+        },
+        scheduledFor: {
+            type: Date,
+            default: null,
+            index: true,
+        },
+        sentAt: {
+            type: Date,
+            default: Date.now,
         },
         sendPush: {
             type: Boolean,
@@ -75,6 +100,10 @@ const creatorAnnouncementSchema = new mongoose.Schema(
             type: Number,
             default: 0,
         },
+        readByStudentIds: {
+            type: [String],
+            default: [],
+        },
         sentBy: {
             type: String,
             default: '',
@@ -86,6 +115,7 @@ const creatorAnnouncementSchema = new mongoose.Schema(
 
 creatorAnnouncementSchema.index({ creatorId: 1, createdAt: -1 });
 creatorAnnouncementSchema.index({ creatorCode: 1, createdAt: -1 });
+creatorAnnouncementSchema.index({ status: 1, scheduledFor: 1 });
 
 const CreatorAnnouncement =
     mongoose.models.CreatorAnnouncement ||

@@ -130,6 +130,7 @@ import {
     getAdminCreatorConfig,
     putAdminCreatorConfig,
 } from '../controllers/adminCreatorController.js';
+import { getAdminCreatorsTracker } from '../controllers/creatorOpsController.js';
 import {
   listAppCrashes,
   listAppCrashUserSummary,
@@ -338,6 +339,7 @@ router.get('/user-blocks', requireAdminPermission('moderation'), listAdminBlocks
 
 // ── Creator Studios / Coaching Centers Management ────────────────────────────
 router.get('/creators/overview', requireAdminPermission('analytics'), getAdminCreatorsOverview);
+router.get('/creators/tracker', requireAdminPermission('analytics'), getAdminCreatorsTracker);
 router.get('/creators/config', requireAdminPermission('settings'), getAdminCreatorConfig);
 router.put('/creators/config', requireAdminPermission('settings'), putAdminCreatorConfig);
 router.get('/creators/reports', requireAdminPermission('moderation'), listAdminCreatorReports);

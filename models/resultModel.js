@@ -37,6 +37,19 @@ const resultSchema = new mongoose.Schema({
     // Exam title snapshot (root-level for fast queries without populate)
     examTitle: { type: String, default: "Practice Exam" },
 
+    // Creator / Coaching / YouTuber Branding Snapshot (when exam/bank belongs to a creator)
+    creatorBranding: {
+        creatorId: { type: mongoose.Schema.Types.ObjectId, ref: "Creator", default: null },
+        creatorCode: { type: String, default: "" },
+        channelName: { type: String, default: "" },
+        creatorName: { type: String, default: "" },
+        avatarUrl: { type: String, default: "" },
+        orgType: { type: String, default: "educator" },
+        tagline: { type: String, default: "" },
+        brandColor: { type: String, default: "#0F62FE" },
+        isVerified: { type: Boolean, default: false }
+    },
+
     // ==================================================================================
     // 📸 2. EXAM SNAPSHOT
     // ==================================================================================
@@ -113,14 +126,17 @@ const resultSchema = new mongoose.Schema({
     // 🛡️ 5. PROCTORING SIGNALS
     // ==================================================================================
     integrity: {
-        status: { type: String, enum: ['VERIFIED', 'SUSPICIOUS', 'REJECTED'], default: 'VERIFIED' },
+        status: { type: String, enum: ['VERIFIED', 'SUSPICIOUS', 'REJECTED', 'AUTO_SUBMITTED'], default: 'VERIFIED' },
         score: { type: Number, default: 100 }, 
         signals: {
             tabSwitches: { type: Number, default: 0 },
             fullscreenExits: { type: Number, default: 0 },
             mouseLeaveCount: { type: Number, default: 0 },
             burstRate: { type: Number, default: 0 }, 
-            timeDrift: { type: Number, default: 0 }  
+            timeDrift: { type: Number, default: 0 },
+            violations: { type: Number, default: 0 },
+            autoSubmitted: { type: Boolean, default: false },
+            lastReason: { type: String, default: "" }
         },
         deviceHash: { type: String }, 
         ipHash: { type: String }      

@@ -51,6 +51,17 @@ const creatorExamResultSchema = new mongoose.Schema(
             trim: true,
             index: true,
         },
+        creatorBranding: {
+            creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Creator', default: null },
+            creatorCode: { type: String, default: '' },
+            channelName: { type: String, default: '' },
+            creatorName: { type: String, default: '' },
+            avatarUrl: { type: String, default: '' },
+            orgType: { type: String, default: 'educator' },
+            tagline: { type: String, default: '' },
+            brandColor: { type: String, default: '#0F62FE' },
+            isVerified: { type: Boolean, default: false },
+        },
         examTitle: {
             type: String,
             default: '',
@@ -150,6 +161,14 @@ const creatorExamResultSchema = new mongoose.Schema(
             avgTimePerQuestion: { type: Number, default: 0 },
             strongSubjects: { type: [String], default: [] },
             weakSubjects: { type: [String], default: [] },
+        },
+        integrity: {
+            status: { type: String, enum: ['VERIFIED', 'SUSPICIOUS', 'FLAGGED', 'AUTO_SUBMITTED'], default: 'VERIFIED' },
+            violations: { type: Number, default: 0 },
+            tabSwitches: { type: Number, default: 0 },
+            fullscreenExits: { type: Number, default: 0 },
+            autoSubmitted: { type: Boolean, default: false },
+            lastReason: { type: String, default: '' },
         },
         submittedAt: {
             type: Date,

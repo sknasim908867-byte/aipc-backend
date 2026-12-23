@@ -17,6 +17,14 @@ import {
     resolveCreatorLimits,
     sendBrandedCreatorBroadcast,
 } from '../services/creatorPlatformService.js';
+import {
+    triggerExamResultAutomation,
+    triggerWelcomeAutomation,
+} from '../services/creatorAutomationService.js';
+import {
+    CREATOR_BRANDING_SELECT,
+    normalizeCreatorBranding,
+} from '../services/creatorBrandingResolver.js';
 
 const googleOAuthClient = new OAuth2Client();
 
@@ -1186,7 +1194,8 @@ export async function appDiscoverCreators(req, res) {
                 .limit(20)
                 .lean(),
             CreatorExamResult.find({ studentId })
-                .select('examId creatorId creatorCode examTitle score totalMarks percentage rank totalParticipants submittedAt')
+                .select('examId creatorId creatorCode creatorBranding examTitle score totalMarks percentage rank totalParticipants submittedAt')
+                .populate('creatorId', CREATOR_BRANDING_SELECT)
                 .sort({ submittedAt: -1 })
                 .limit(15)
                 .lean(),
@@ -1199,11 +1208,16 @@ export async function appDiscoverCreators(req, res) {
                   .lean()
             : [];
 
+        const enrichedRecentResults = myResults.map((r) => ({
+            ...r,
+            creatorBranding: normalizeCreatorBranding(r.creatorBranding || r.creatorId),
+        }));
+
         return res.json({
             success: true,
             joinedCreators,
             featuredCreators,
-            recentResults: myResults,
+            recentResults: enrichedRecentResults,
         });
     } catch (err) {
         console.error('❌ [APP CREATOR DISCOVER] error:', err);
@@ -1255,6 +1269,7 @@ export async function appJoinCreatorByCode(req, res) {
                 { _id: creator._id },
                 { $inc: { 'stats.totalStudents': 1 } }
             );
+            void triggerWelcomeAutomation({ creator, student: req.user }).catch(() => {});
         }
 
         const exams = await CreatorExam.find({
@@ -1318,14 +1333,17 @@ export async function appGetCreatorHubDetail(req, res) {
             if (!latestResultByExam.has(key)) latestResultByExam.set(key, r);
         }
 
+        const creatorBranding = normalizeCreatorBranding(creator);
         const enrichedExams = exams.map((ex) => ({
             ...ex,
+            creatorBranding,
             myLatestResult: latestResultByExam.get(String(ex._id)) || null,
         }));
 
         return res.json({
             success: true,
             creator,
+            creatorBranding,
             isJoined: Boolean(membership),
             exams: enrichedExams,
             announcements,
@@ -1338,7 +1356,7 @@ export async function appGetCreatorHubDetail(req, res) {
 export async function appGetExamPaper(req, res) {
     try {
         const exam = await CreatorExam.findById(req.params.examId)
-            .populate('creatorId', 'name channelName creatorCode avatarUrl isVerified')
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
             .lean();
 
         if (!exam) {
@@ -1386,8 +1404,11 @@ export async function appGetExamPaper(req, res) {
             }
         }
 
+        const creatorBranding = normalizeCreatorBranding(exam.creatorId || { creatorCode: exam.creatorCode });
+
         return res.json({
             success: true,
+            creatorBranding,
             exam: {
                 _id: exam._id,
                 title: exam.title,
@@ -1402,6 +1423,7 @@ export async function appGetExamPaper(req, res) {
                 passPercentage: exam.passPercentage,
                 showSolutions: exam.showSolutions,
                 creator: exam.creatorId,
+                creatorBranding,
                 creatorCode: exam.creatorCode,
                 questions: safeQuestions,
             },
@@ -1557,10 +1579,32 @@ export async function appSubmitCreatorExam(req, res) {
             .filter((s) => s.accuracy < 50 && s.correct + s.wrong > 0)
             .map((s) => s.subject);
 
+        const creatorDoc = await Creator.findById(exam.creatorId)
+            .select(CREATOR_BRANDING_SELECT)
+            .lean();
+        const creatorBrandingSnapshot = normalizeCreatorBranding(
+            creatorDoc || { creatorCode: exam.creatorCode }
+        );
+
+        const rawIntegrity = req.body?.integrity && typeof req.body.integrity === 'object' ? req.body.integrity : {};
+        const rawSignals = rawIntegrity.signals && typeof rawIntegrity.signals === 'object' ? rawIntegrity.signals : {};
+        const violations = Math.max(0, Number(rawIntegrity.violations ?? rawSignals.violations ?? rawIntegrity.tabSwitches ?? rawSignals.tabSwitches ?? 0) || 0);
+        const tabSwitches = Math.max(0, Number(rawIntegrity.tabSwitches ?? rawSignals.tabSwitches ?? violations) || 0);
+        const fullscreenExits = Math.max(0, Number(rawIntegrity.fullscreenExits ?? rawSignals.fullscreenExits ?? 0) || 0);
+        const autoSubmitted = Boolean(rawIntegrity.autoSubmitted ?? rawSignals.autoSubmitted);
+        const integrityStatus = autoSubmitted
+            ? 'AUTO_SUBMITTED'
+            : violations >= 3
+              ? 'FLAGGED'
+              : violations >= 1
+                ? 'SUSPICIOUS'
+                : 'VERIFIED';
+
         const created = await CreatorExamResult.create({
             examId: exam._id,
             creatorId: exam.creatorId,
             creatorCode: exam.creatorCode,
+            creatorBranding: creatorBrandingSnapshot || undefined,
             examTitle: exam.title,
             studentId,
             studentName: req.user.name || 'Student',
@@ -1589,12 +1633,30 @@ export async function appSubmitCreatorExam(req, res) {
                 strongSubjects,
                 weakSubjects,
             },
+            integrity: {
+                status: integrityStatus,
+                violations,
+                tabSwitches,
+                fullscreenExits,
+                autoSubmitted,
+                lastReason: String(rawIntegrity.lastReason || '').slice(0, 160),
+            },
             submittedAt: new Date(),
         });
 
         // Recompute ranks across all submissions for this exam & update exam/creator aggregates
         await computeAndPersistExamRanks(exam._id);
-        const freshResult = await CreatorExamResult.findById(created._id).lean();
+        const freshResultRaw = await CreatorExamResult.findById(created._id)
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
+            .lean();
+        const freshResult = freshResultRaw
+            ? {
+                  ...freshResultRaw,
+                  creatorBranding: normalizeCreatorBranding(
+                      freshResultRaw.creatorId || freshResultRaw.creatorBranding || creatorBrandingSnapshot
+                  ),
+              }
+            : null;
 
         const [examAgg, leaderboardPreview] = await Promise.all([
             CreatorExamResult.aggregate([
@@ -1637,9 +1699,17 @@ export async function appSubmitCreatorExam(req, res) {
             ]);
         }
 
+        // Non-blocking automation: send personal topper congrats / score card DM
+        if (freshResult) {
+            (creatorDoc ? Promise.resolve(creatorDoc) : Creator.findById(exam.creatorId).select('name channelName creatorCode brandColor orgType').lean())
+                .then((c) => c && triggerExamResultAutomation({ creator: c, exam, student: req.user, result: freshResult }))
+                .catch(() => {});
+        }
+
         return res.status(201).json({
             success: true,
             message: 'Exam submitted and graded!',
+            creatorBranding: freshResult?.creatorBranding || creatorBrandingSnapshot,
             result: freshResult,
             leaderboardPreview,
         });
@@ -1655,17 +1725,25 @@ export async function appSubmitCreatorExam(req, res) {
 export async function appGetResultDetail(req, res) {
     try {
         const studentId = String(req.user.id || req.user._id);
-        const result = await CreatorExamResult.findById(req.params.resultId)
-            .populate('creatorId', 'name channelName creatorCode avatarUrl')
+        const resultRaw = await CreatorExamResult.findById(req.params.resultId)
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
             .lean();
 
-        if (!result) {
+        if (!resultRaw) {
             return res.status(404).json({ success: false, message: 'Result not found.' });
         }
 
-        if (String(result.studentId) !== studentId) {
+        if (String(resultRaw.studentId) !== studentId) {
             return res.status(403).json({ success: false, message: 'Access denied.' });
         }
+
+        const creatorBranding = normalizeCreatorBranding(
+            resultRaw.creatorId || resultRaw.creatorBranding || { creatorCode: resultRaw.creatorCode }
+        );
+        const result = {
+            ...resultRaw,
+            creatorBranding,
+        };
 
         const leaderboard = await CreatorExamResult.find({ examId: result.examId })
             .select('studentId studentName studentPhotoUrl score totalMarks percentage accuracy timeTakenSeconds rank')
@@ -1675,6 +1753,7 @@ export async function appGetResultDetail(req, res) {
 
         return res.json({
             success: true,
+            creatorBranding,
             result,
             leaderboard,
         });
@@ -1687,12 +1766,15 @@ export async function appGetExamLeaderboard(req, res) {
     try {
         const studentId = String(req.user.id || req.user._id);
         const exam = await CreatorExam.findById(req.params.examId)
-            .select('title subject totalMarks totalQuestions creatorCode')
+            .select('title subject totalMarks totalQuestions creatorId creatorCode')
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
             .lean();
 
         if (!exam) {
             return res.status(404).json({ success: false, message: 'Exam not found.' });
         }
+
+        const creatorBranding = normalizeCreatorBranding(exam.creatorId || { creatorCode: exam.creatorCode });
 
         const leaderboard = await CreatorExamResult.find({ examId: exam._id })
             .select('studentId studentName studentPhotoUrl score totalMarks percentage accuracy timeTakenSeconds rank submittedAt')
@@ -1707,6 +1789,7 @@ export async function appGetExamLeaderboard(req, res) {
 
         return res.json({
             success: true,
+            creatorBranding,
             exam,
             leaderboard,
             myRank: myBest,

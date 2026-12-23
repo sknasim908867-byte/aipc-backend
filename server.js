@@ -1141,6 +1141,7 @@ import { startDailyExamPushCron, stopDailyExamPushCron } from "./cron/dailyExamP
 import { startScheduledPushCron, stopScheduledPushCron } from "./cron/scheduledPushCron.js";
 import { startWeeklyTopperResetCron, stopWeeklyTopperResetCron } from "./cron/weeklyTopperResetCron.js";
 import { startKbcDailyCaResetCron, stopKbcDailyCaResetCron } from "./cron/kbcDailyCaResetCron.js";
+import { startCreatorAutomationCron, stopCreatorAutomationCron } from "./cron/creatorAutomationCron.js";
 
 // ========================================================================================================
 // ⚡ PHASE 14-A: ROUTES (superCache mounted early — see mountWaterfallCache after CORS)
@@ -1685,6 +1686,12 @@ const startServer = async () => {
         } catch (kbcCaErr) {
             console.warn("⚠️ [Server] KBC Daily CA cron failed (non-fatal):", kbcCaErr.message);
         }
+
+        try {
+            startCreatorAutomationCron();
+        } catch (creatorAutoErr) {
+            console.warn("⚠️ [Server] Creator automation cron failed (non-fatal):", creatorAutoErr.message);
+        }
     }, 45_000);
 
     console.log("⚡ [BOOT] Deferred services online (sockets, workers, crons)");
@@ -1758,6 +1765,7 @@ const startServer = async () => {
             stopExamCountdownReminderCron();
             stopWeeklyTopperResetCron();
             stopKbcDailyCaResetCron();
+            stopCreatorAutomationCron();
             stopScheduledPushCron();
             stopRetentionEngine();
             stopAutoPilotFomoCron();

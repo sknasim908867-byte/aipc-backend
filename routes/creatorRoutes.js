@@ -41,6 +41,28 @@ import {
     appSubmitCreatorReport,
     appGetMyCreatorReports,
 } from '../controllers/creatorEcosystemController.js';
+import {
+    getCreatorTracker,
+    getCreatorStudentProgress,
+    listCreatorMessageThreads,
+    getCreatorMessageThread,
+    sendCreatorPersonalMessage,
+    getCreatorAutomation,
+    updateCreatorAutomation,
+    runCreatorAutomationNow,
+    listCreatorEvents,
+    createCreatorEvent,
+    updateCreatorEvent,
+    deleteCreatorEvent,
+    remindCreatorEvent,
+    markCreatorEventAttendance,
+    appGetCreatorEvents,
+    appRsvpCreatorEvent,
+    appGetStudentCreatorMessages,
+    appSendStudentMessageToCreator,
+    appMarkCreatorMessagesRead,
+    appMarkAnnouncementRead,
+} from '../controllers/creatorOpsController.js';
 
 const router = express.Router();
 
@@ -85,6 +107,20 @@ router.put('/auth/profile', protectCreator, updateCreatorProfile);
 router.get('/dashboard', protectCreator, getCreatorDashboard);
 router.get('/quotas', protectCreator, getCreatorQuotas);
 router.get('/students', protectCreator, getCreatorStudents);
+router.get('/students/:studentId/progress', protectCreator, getCreatorStudentProgress);
+router.get('/tracker', protectCreator, getCreatorTracker);
+router.get('/messages/threads', protectCreator, listCreatorMessageThreads);
+router.get('/messages/thread/:studentId', protectCreator, getCreatorMessageThread);
+router.post('/messages/send', protectCreator, sendCreatorPersonalMessage);
+router.get('/automation', protectCreator, getCreatorAutomation);
+router.put('/automation', protectCreator, updateCreatorAutomation);
+router.post('/automation/run-now', protectCreator, runCreatorAutomationNow);
+router.get('/events', protectCreator, listCreatorEvents);
+router.post('/events', protectCreator, createCreatorEvent);
+router.patch('/events/:eventId', protectCreator, updateCreatorEvent);
+router.delete('/events/:eventId', protectCreator, deleteCreatorEvent);
+router.post('/events/:eventId/remind', protectCreator, remindCreatorEvent);
+router.patch('/events/:eventId/attendance', protectCreator, markCreatorEventAttendance);
 router.get('/notifications', protectCreator, listCreatorNotifications);
 router.post('/notifications', protectCreator, sendCreatorNotification);
 router.get('/reports', protectCreator, listCreatorReports);
@@ -110,6 +146,12 @@ router.get('/exams/:examId/leaderboard', protectCreator, getCreatorExamLeaderboa
 // ======================================================================================
 router.get('/app/discover', protect, appDiscoverCreators);
 router.get('/app/notifications', protect, appGetStudentCreatorNotifications);
+router.post('/app/notifications/:announcementId/read', protect, appMarkAnnouncementRead);
+router.get('/app/events', protect, appGetCreatorEvents);
+router.post('/app/events/:eventId/rsvp', protect, appRsvpCreatorEvent);
+router.get('/app/messages', protect, appGetStudentCreatorMessages);
+router.post('/app/messages', protect, appSendStudentMessageToCreator);
+router.post('/app/messages/:creatorId/read', protect, appMarkCreatorMessagesRead);
 router.post('/app/reports', protect, appSubmitCreatorReport);
 router.get('/app/my-reports', protect, appGetMyCreatorReports);
 router.post('/app/join', protect, appJoinCreatorByCode);

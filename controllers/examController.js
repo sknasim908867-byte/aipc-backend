@@ -32,6 +32,10 @@ import { invalidateResultsDashboard } from '../services/dashboardResponseCache.j
 import { selectPracticeQuestions, clearSeenQuestions } from '../services/practiceSeenRedis.js';
 import { shuffleArray } from '../utils/shuffleArray.js';
 import { maybeUploadResultReportToR2 } from '../services/resultReportR2.js';
+import {
+    normalizeCreatorBranding,
+    resolveCreatorBrandingForBankOrExam,
+} from '../services/creatorBrandingResolver.js';
 import crypto from 'crypto';
 
 /** Resolve authenticated user id — cached auth users expose `.id`; lean docs use `._id`. */
@@ -696,8 +700,21 @@ export const getExamDetails = catchAsync(async (req, res) => {
         await redis.setex(sessionKey, ttlSecs, Date.now().toString()).catch(() => {});
     }
 
+    let resolvedCreatorBranding = null;
+    try {
+        resolvedCreatorBranding = await resolveCreatorBrandingForBankOrExam({
+            examDoc: examDoc ? data : null,
+            bankDoc: examDoc ? null : data,
+            creatorCode: req.query?.creatorCode || data?.creatorCode || '',
+        });
+        if (resolvedCreatorBranding) {
+            data.creatorBranding = resolvedCreatorBranding;
+        }
+    } catch (_) {}
+
     sendResponse(res, 200, {
         exam: data,
+        ...(resolvedCreatorBranding ? { creatorBranding: resolvedCreatorBranding } : {}),
         totalQuestions: data.questions?.length || data.config?.totalQuestions || 0,
     }, "Details fetched");
 });
@@ -1289,11 +1306,32 @@ export const submitExam = catchAsync(async (req, res) => {
             analysis: { sectionPerformance: sectionStats },
         });
 
+        const [sourceBankDoc, sourceExamDoc] = await Promise.all([
+            safeBankId ? QuestionBank.findById(safeBankId).select('createdBy user creatorId creatorCode creatorBranding').lean() : Promise.resolve(null),
+            safeExamId ? Exam.findById(safeExamId).select('createdBy authorName creatorId creatorCode creatorBranding').lean() : Promise.resolve(null),
+        ]);
+        const resolvedCreatorBranding = await resolveCreatorBrandingForBankOrExam({
+            bankDoc: sourceBankDoc,
+            examDoc: sourceExamDoc,
+            creatorCode: req.body?.creatorCode || '',
+            explicitBranding: req.body?.creatorBranding || null,
+        });
+
+        const rawIntegritySignals = (integrity && typeof integrity === 'object' && integrity.signals) || {};
+        const reqViolations = Math.max(0, Number(rawIntegritySignals.violations ?? integrity?.violations ?? 0) || 0);
+        const reqAutoSubmitted = Boolean(rawIntegritySignals.autoSubmitted ?? integrity?.autoSubmitted);
+        const finalIntegrityStatus = reqAutoSubmitted
+            ? 'AUTO_SUBMITTED'
+            : reqViolations >= 3
+              ? 'SUSPICIOUS'
+              : psych.integrityStatus;
+
         const newResult = new Result({
             studentId: String(studentId),
             examId:  safeExamId,
             bankId:  safeBankId,
             examTitle: req.body.title || "Practice Exam",
+            ...(resolvedCreatorBranding ? { creatorBranding: resolvedCreatorBranding } : {}),
             score: {
                 total:      parseFloat(score.toFixed(2)),
                 positive:   parseFloat(sumPositiveAwarded.toFixed(2)),
@@ -1332,9 +1370,9 @@ export const submitExam = catchAsync(async (req, res) => {
             },
         integrity: {
             ...(integrity || {}),
-            status: psych.integrityStatus,
+            status: finalIntegrityStatus,
             signals: {
-                ...((integrity && integrity.signals) || {}),
+                ...rawIntegritySignals,
                 burstCount: psych.burstCount,
             },
         },
@@ -1649,10 +1687,19 @@ export const getResultById = async (req, res) => {
         // fetches it directly (React Native decompresses Content-Encoding: gzip
         // automatically at the OS network layer, so Node.js RAM is never touched).
         const r2Url = result.isHeavyDataOnCloud ? (signedReportUrl || null) : null;
+        let creatorBranding = normalizeCreatorBranding(result.creatorBranding);
+        if (!creatorBranding && (result.bankId || result.examId)) {
+            const [bDoc, eDoc] = await Promise.all([
+                result.bankId?._id ? QuestionBank.findById(result.bankId._id).select('createdBy user creatorId creatorCode').lean() : Promise.resolve(null),
+                result.examId ? Exam.findById(result.examId).select('createdBy creatorId creatorCode').lean() : Promise.resolve(null),
+            ]);
+            creatorBranding = await resolveCreatorBrandingForBankOrExam({ bankDoc: bDoc, examDoc: eDoc });
+        }
 
         const resultData = {
                 ...result,
                 examTitle,
+                ...(creatorBranding ? { creatorBranding } : {}),
                 fullReportUrl:   signedReportUrl,
                 r2Url,
                 isCloudStored:   !!r2Url,
