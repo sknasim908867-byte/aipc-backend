@@ -35,7 +35,7 @@ module.exports = {
       // PM2 uses /usr/bin/node unless set; prefer NVM Node 20 on deploy VPS.
       interpreter: NVM_NODE_PATH,
 
-      // ── Single instance (Socket.io requires sticky sessions for cluster) ──
+      // ── Single instance (1GB VPS: 2 forks/workers fight on :5000 or OOM-thrash) ──
       instances: 1,
       exec_mode: "fork",
 
@@ -67,8 +67,8 @@ module.exports = {
         AUTH_USER_CACHE_TTL_SEC: "60",
         AUTH_USER_L1_MAX: "200",
         CACHE_ENABLED: "true",
-        CPU_OVERLOAD_THRESHOLD: "88",
-        LAG_OVERLOAD_THRESHOLD: "800",
+        CPU_OVERLOAD_THRESHOLD: "92",
+        LAG_OVERLOAD_THRESHOLD: "1200",
       },
 
       // ── Auto-restart on memory pressure ───────────────────────────────────

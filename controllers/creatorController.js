@@ -509,6 +509,7 @@ export async function updateCreatorProfile(req, res) {
             'category',
             'orgType',
             'tagline',
+            'defaultExamInstructions',
             'brandColor',
             'address',
             'websiteUrl',

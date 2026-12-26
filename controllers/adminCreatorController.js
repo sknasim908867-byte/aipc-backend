@@ -364,6 +364,8 @@ export async function updateAdminCreatorLimits(req, res) {
             'monthlyPushLimit',
             'dailyAiQuestionLimit',
             'monthlyAiQuestionLimit',
+            'maxAiQuestionsPerRequest',
+            'dailyAiRequestLimit',
         ];
         const boolFields = ['canSendPush', 'canUseAiGenerator', 'canGoLive'];
         const setObj = {};
@@ -593,6 +595,8 @@ export async function putAdminCreatorConfig(req, res) {
                 'monthlyPushLimit',
                 'dailyAiQuestionLimit',
                 'monthlyAiQuestionLimit',
+                'maxAiQuestionsPerRequest',
+                'dailyAiRequestLimit',
             ];
             for (const f of numFields) {
                 if (body.defaultLimits[f] !== undefined) {

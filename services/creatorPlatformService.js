@@ -70,7 +70,9 @@ export function buildCreatorQuotaSnapshot(creator, config) {
     const pushSentToday = u.pushDayKey === dayKey ? Number(u.pushSentToday || 0) : 0;
     const pushSentMonth = u.pushMonthKey === monthKey ? Number(u.pushSentMonth || 0) : 0;
     const aiQuestionsToday = u.aiDayKey === dayKey ? Number(u.aiQuestionsToday || 0) : 0;
+    const aiRequestsToday = u.aiDayKey === dayKey ? Number(u.aiRequestsToday || 0) : 0;
     const aiQuestionsMonth = u.aiMonthKey === monthKey ? Number(u.aiQuestionsMonth || 0) : 0;
+    const aiLastRequestAt = u.aiLastRequestAt || null;
 
     return {
         limits,
@@ -79,6 +81,8 @@ export function buildCreatorQuotaSnapshot(creator, config) {
             pushSentMonth,
             totalPushSent: Number(u.totalPushSent || 0),
             aiQuestionsToday,
+            aiRequestsToday,
+            aiLastRequestAt,
             aiQuestionsMonth,
             totalAiQuestions: Number(u.totalAiQuestions || 0),
             totalReportsReceived: Number(u.totalReportsReceived || 0),
@@ -87,6 +91,7 @@ export function buildCreatorQuotaSnapshot(creator, config) {
             pushToday: Math.max(0, limits.dailyPushLimit - pushSentToday),
             pushMonth: Math.max(0, limits.monthlyPushLimit - pushSentMonth),
             aiQuestionsToday: Math.max(0, limits.dailyAiQuestionLimit - aiQuestionsToday),
+            aiRequestsToday: Math.max(0, limits.dailyAiRequestLimit - aiRequestsToday),
             aiQuestionsMonth: Math.max(0, limits.monthlyAiQuestionLimit - aiQuestionsMonth),
         },
         dayKey,
@@ -173,32 +178,208 @@ export async function consumePushQuota(creator, config) {
     return { ok: true, snap };
 }
 
-export async function consumeAiQuestionQuota(creator, config, requestedCount) {
-    const snap = buildCreatorQuotaSnapshot(creator, config);
+export const AI_REQUEST_COOLDOWN_MS = 8_000;
+
+function checkAiQuotaSnapshot(snap, requestedCount, { checkCooldown = false, cooldownMs = AI_REQUEST_COOLDOWN_MS } = {}) {
     if (snap.limits.canUseAiGenerator === false) {
         return {
             ok: false,
             status: 403,
+            errorCode: 'AI_DISABLED',
             message: 'AI Question Generator is disabled for your studio by admin.',
-        };
-    }
-    const n = Math.max(1, Number(requestedCount) || 1);
-    if (snap.usage.aiQuestionsToday + n > snap.limits.dailyAiQuestionLimit) {
-        return {
-            ok: false,
-            status: 429,
-            message: `Daily AI question limit exceeded (${snap.usage.aiQuestionsToday}/${snap.limits.dailyAiQuestionLimit} used today; requested ${n}).`,
-        };
-    }
-    if (snap.usage.aiQuestionsMonth + n > snap.limits.monthlyAiQuestionLimit) {
-        return {
-            ok: false,
-            status: 429,
-            message: `Monthly AI question limit exceeded (${snap.usage.aiQuestionsMonth}/${snap.limits.monthlyAiQuestionLimit} used this month; requested ${n}).`,
+            snap,
         };
     }
 
-    return { ok: true, snap };
+    const maxPerReq = Math.max(1, Number(snap.limits.maxAiQuestionsPerRequest ?? DEFAULT_CREATOR_LIMITS.maxAiQuestionsPerRequest));
+    const dailyReqLimit = Math.max(0, Number(snap.limits.dailyAiRequestLimit ?? DEFAULT_CREATOR_LIMITS.dailyAiRequestLimit));
+    const dailyQLimit = Math.max(0, Number(snap.limits.dailyAiQuestionLimit ?? DEFAULT_CREATOR_LIMITS.dailyAiQuestionLimit));
+    const monthlyQLimit = Math.max(0, Number(snap.limits.monthlyAiQuestionLimit ?? DEFAULT_CREATOR_LIMITS.monthlyAiQuestionLimit));
+    const n = Math.max(1, Math.floor(Number(requestedCount) || 1));
+
+    if (n > maxPerReq) {
+        return {
+            ok: false,
+            status: 400,
+            errorCode: 'AI_PER_REQUEST_LIMIT',
+            message: `You can generate at most ${maxPerReq} AI questions per request (requested ${n}).`,
+            snap,
+        };
+    }
+    if (dailyReqLimit === 0 || snap.usage.aiRequestsToday >= dailyReqLimit) {
+        return {
+            ok: false,
+            status: 429,
+            errorCode: 'AI_DAILY_REQUEST_LIMIT',
+            message: `Daily AI generation call limit reached (${snap.usage.aiRequestsToday}/${dailyReqLimit} calls today). Resets at 12:00 AM IST.`,
+            snap,
+        };
+    }
+    if (dailyQLimit === 0 || snap.usage.aiQuestionsToday + n > dailyQLimit) {
+        return {
+            ok: false,
+            status: 429,
+            errorCode: 'AI_DAILY_QUESTION_LIMIT',
+            message: `Daily AI question limit exceeded (${snap.usage.aiQuestionsToday}/${dailyQLimit} used today; requested ${n}). Remaining today: ${Math.max(0, dailyQLimit - snap.usage.aiQuestionsToday)}.`,
+            snap,
+        };
+    }
+    if (monthlyQLimit === 0 || snap.usage.aiQuestionsMonth + n > monthlyQLimit) {
+        return {
+            ok: false,
+            status: 429,
+            errorCode: 'AI_MONTHLY_QUESTION_LIMIT',
+            message: `Monthly AI question limit exceeded (${snap.usage.aiQuestionsMonth}/${monthlyQLimit} used this month; requested ${n}). Remaining this month: ${Math.max(0, monthlyQLimit - snap.usage.aiQuestionsMonth)}.`,
+            snap,
+        };
+    }
+    if (checkCooldown && snap.usage.aiLastRequestAt) {
+        const elapsed = Date.now() - new Date(snap.usage.aiLastRequestAt).getTime();
+        if (elapsed >= 0 && elapsed < cooldownMs) {
+            const waitSec = Math.ceil((cooldownMs - elapsed) / 1000);
+            return {
+                ok: false,
+                status: 429,
+                errorCode: 'AI_COOLDOWN',
+                message: `Please wait ${waitSec}s before generating another AI batch.`,
+                snap,
+            };
+        }
+    }
+    return { ok: true, snap, requested: n };
+}
+
+/**
+ * Atomically reserves AI question & request quota in MongoDB so concurrent
+ * requests across tabs cannot bypass daily/monthly creator limits.
+ */
+export async function reserveAiQuestionQuotaAtomic(
+    creator,
+    config,
+    requestedCount,
+    { cooldownMs = AI_REQUEST_COOLDOWN_MS } = {}
+) {
+    const preSnap = buildCreatorQuotaSnapshot(creator, config);
+    const preCheck = checkAiQuotaSnapshot(preSnap, requestedCount, { checkCooldown: true, cooldownMs });
+    if (!preCheck.ok) return preCheck;
+
+    const n = preCheck.requested;
+    const { dayKey, monthKey, limits } = preSnap;
+    const now = new Date();
+    const cooldownCutoff = new Date(now.getTime() - cooldownMs);
+
+    const effToday = {
+        $cond: [{ $eq: [{ $ifNull: ['$usage.aiDayKey', ''] }, dayKey] }, { $ifNull: ['$usage.aiQuestionsToday', 0] }, 0],
+    };
+    const effReqs = {
+        $cond: [{ $eq: [{ $ifNull: ['$usage.aiDayKey', ''] }, dayKey] }, { $ifNull: ['$usage.aiRequestsToday', 0] }, 0],
+    };
+    const effMonth = {
+        $cond: [{ $eq: [{ $ifNull: ['$usage.aiMonthKey', ''] }, monthKey] }, { $ifNull: ['$usage.aiQuestionsMonth', 0] }, 0],
+    };
+
+    const reservedDoc = await Creator.findOneAndUpdate(
+        {
+            _id: creator._id,
+            $expr: {
+                $and: [
+                    { $lte: [{ $add: [effToday, n] }, Number(limits.dailyAiQuestionLimit)] },
+                    { $lte: [{ $add: [effReqs, 1] }, Number(limits.dailyAiRequestLimit)] },
+                    { $lte: [{ $add: [effMonth, n] }, Number(limits.monthlyAiQuestionLimit)] },
+                    {
+                        $or: [
+                            { $eq: [{ $ifNull: ['$usage.aiLastRequestAt', null] }, null] },
+                            { $lte: ['$usage.aiLastRequestAt', cooldownCutoff] },
+                        ],
+                    },
+                ],
+            },
+        },
+        [
+            {
+                $set: {
+                    'usage.aiDayKey': dayKey,
+                    'usage.aiQuestionsToday': { $add: [effToday, n] },
+                    'usage.aiRequestsToday': { $add: [effReqs, 1] },
+                    'usage.aiLastRequestAt': now,
+                    'usage.aiMonthKey': monthKey,
+                    'usage.aiQuestionsMonth': { $add: [effMonth, n] },
+                    'usage.totalAiQuestions': { $add: [{ $ifNull: ['$usage.totalAiQuestions', 0] }, n] },
+                },
+            },
+        ],
+        { new: true, lean: true }
+    );
+
+    if (!reservedDoc) {
+        const fresh = await Creator.findById(creator._id).lean();
+        const freshSnap = buildCreatorQuotaSnapshot(fresh || creator, config);
+        return checkAiQuotaSnapshot(freshSnap, n, { checkCooldown: true, cooldownMs });
+    }
+
+    const afterSnap = buildCreatorQuotaSnapshot(reservedDoc, config);
+    return {
+        ok: true,
+        snap: afterSnap,
+        reservation: {
+            creatorId: creator._id,
+            reservedCount: n,
+            dayKey,
+            monthKey,
+        },
+    };
+}
+
+/**
+ * Reconciles an atomic reservation after the AI provider returns (refunds unused
+ * questions if fewer than requested came back, or refunds the whole request on error).
+ */
+export async function settleAiQuestionQuota(reservation, actualGeneratedCount, { refundRequest = false } = {}) {
+    if (!reservation?.creatorId) return;
+    const reserved = Math.max(0, Number(reservation.reservedCount) || 0);
+    const actual = Math.max(0, Math.min(reserved, Number(actualGeneratedCount) || 0));
+    const deltaQ = actual - reserved; // <= 0
+    const deltaReq = refundRequest ? -1 : 0;
+    if (deltaQ === 0 && deltaReq === 0) return;
+
+    await Creator.updateOne(
+        { _id: reservation.creatorId },
+        [
+            {
+                $set: {
+                    'usage.aiQuestionsToday': {
+                        $cond: [
+                            { $eq: ['$usage.aiDayKey', reservation.dayKey] },
+                            { $max: [0, { $add: [{ $ifNull: ['$usage.aiQuestionsToday', 0] }, deltaQ] }] },
+                            { $ifNull: ['$usage.aiQuestionsToday', 0] },
+                        ],
+                    },
+                    'usage.aiRequestsToday': {
+                        $cond: [
+                            { $eq: ['$usage.aiDayKey', reservation.dayKey] },
+                            { $max: [0, { $add: [{ $ifNull: ['$usage.aiRequestsToday', 0] }, deltaReq] }] },
+                            { $ifNull: ['$usage.aiRequestsToday', 0] },
+                        ],
+                    },
+                    'usage.aiQuestionsMonth': {
+                        $cond: [
+                            { $eq: ['$usage.aiMonthKey', reservation.monthKey] },
+                            { $max: [0, { $add: [{ $ifNull: ['$usage.aiQuestionsMonth', 0] }, deltaQ] }] },
+                            { $ifNull: ['$usage.aiQuestionsMonth', 0] },
+                        ],
+                    },
+                    'usage.totalAiQuestions': {
+                        $max: [0, { $add: [{ $ifNull: ['$usage.totalAiQuestions', 0] }, deltaQ] }],
+                    },
+                },
+            },
+        ]
+    );
+}
+
+export async function consumeAiQuestionQuota(creator, config, requestedCount) {
+    const snap = buildCreatorQuotaSnapshot(creator, config);
+    return checkAiQuotaSnapshot(snap, requestedCount, { checkCooldown: false });
 }
 
 export async function recordAiQuestionsGenerated(creator, count) {
@@ -209,6 +390,7 @@ export async function recordAiQuestionsGenerated(creator, count) {
     const fresh = await Creator.findById(creator._id).select('usage').lean();
     const u = fresh?.usage || {};
     const nextToday = (u.aiDayKey === dayKey ? Number(u.aiQuestionsToday || 0) : 0) + n;
+    const nextReqs = (u.aiDayKey === dayKey ? Number(u.aiRequestsToday || 0) : 0) + 1;
     const nextMonth = (u.aiMonthKey === monthKey ? Number(u.aiQuestionsMonth || 0) : 0) + n;
 
     await Creator.updateOne(
@@ -217,6 +399,8 @@ export async function recordAiQuestionsGenerated(creator, count) {
             $set: {
                 'usage.aiDayKey': dayKey,
                 'usage.aiQuestionsToday': nextToday,
+                'usage.aiRequestsToday': nextReqs,
+                'usage.aiLastRequestAt': new Date(),
                 'usage.aiMonthKey': monthKey,
                 'usage.aiQuestionsMonth': nextMonth,
             },

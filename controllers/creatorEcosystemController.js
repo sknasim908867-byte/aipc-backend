@@ -8,11 +8,11 @@ import sendEmail from '../utils/sendEmail.js';
 import {
     assertCreatorCanPublish,
     buildCreatorQuotaSnapshot,
-    consumeAiQuestionQuota,
     consumePushQuota,
     getCreatorPlatformConfig,
-    recordAiQuestionsGenerated,
+    reserveAiQuestionQuotaAtomic,
     sendBrandedCreatorBroadcast,
+    settleAiQuestionQuota,
 } from '../services/creatorPlatformService.js';
 import { generateCreatorQuestionsFromPrompt } from '../services/creatorAiQuestionService.js';
 
@@ -166,7 +166,7 @@ export async function aiGenerateExamQuestions(req, res) {
             return res.status(gate.status).json({ success: false, message: gate.message });
         }
 
-        const count = Math.max(1, Math.min(30, Number(req.body?.count) || 10));
+        const count = Math.max(1, Math.min(30, Math.floor(Number(req.body?.count) || 10)));
         const prompt = String(req.body?.prompt || '').trim();
         const difficulty = ['Easy', 'Medium', 'Hard'].includes(req.body?.difficulty)
             ? req.body.difficulty
@@ -183,31 +183,48 @@ export async function aiGenerateExamQuestions(req, res) {
             });
         }
 
-        const quotaCheck = await consumeAiQuestionQuota(freshCreator || req.creator, config, count);
-        if (!quotaCheck.ok) {
-            return res.status(quotaCheck.status).json({ success: false, message: quotaCheck.message });
-        }
-
-        const maxQ = quotaCheck.snap.limits.maxQuestionsPerExam;
+        const preSnap = buildCreatorQuotaSnapshot(freshCreator || req.creator, config);
+        const maxQ = preSnap.limits.maxQuestionsPerExam;
         if (autoSave && exam.questions.length + count > maxQ) {
             return res.status(400).json({
                 success: false,
                 message: `This exam can have at most ${maxQ} questions (currently ${exam.questions.length}).`,
+                quotas: preSnap,
             });
         }
 
-        const { questions, providerUsed } = await generateCreatorQuestionsFromPrompt({
-            userPrompt: prompt,
-            count,
-            difficulty,
-            language,
-            subject,
-            provider,
-            examTitle: exam.title,
-            orgName: freshCreator?.channelName || req.creator.channelName,
-        });
+        const quotaCheck = await reserveAiQuestionQuotaAtomic(freshCreator || req.creator, config, count);
+        if (!quotaCheck.ok) {
+            return res.status(quotaCheck.status).json({
+                success: false,
+                errorCode: quotaCheck.errorCode || 'AI_QUOTA_EXCEEDED',
+                message: quotaCheck.message,
+                quotas: quotaCheck.snap,
+            });
+        }
 
-        await recordAiQuestionsGenerated(req.creator, questions.length);
+        let questions = [];
+        let providerUsed = 'Auto AI';
+        try {
+            const genRes = await generateCreatorQuestionsFromPrompt({
+                userPrompt: prompt,
+                count,
+                difficulty,
+                language,
+                subject,
+                provider,
+                examTitle: exam.title,
+                orgName: freshCreator?.channelName || req.creator.channelName,
+            });
+            questions = genRes.questions || [];
+            providerUsed = genRes.providerUsed || 'Auto AI';
+            await settleAiQuestionQuota(quotaCheck.reservation, questions.length, {
+                refundRequest: questions.length === 0,
+            });
+        } catch (genErr) {
+            await settleAiQuestionQuota(quotaCheck.reservation, 0, { refundRequest: true }).catch(() => {});
+            throw genErr;
+        }
 
         let updatedExam = null;
         if (autoSave) {

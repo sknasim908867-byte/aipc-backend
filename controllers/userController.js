@@ -891,6 +891,17 @@ export const updateCompanionSettings = async (req, res) => {
             else if (lower === "hindi") $set.preferredLanguage = "Hindi";
         }
 
+        if (typeof body.appLanguage === "string") {
+            const code = String(body.appLanguage).trim().toLowerCase().slice(0, 8);
+            const ALLOWED_APP_LANGS = new Set([
+                "en", "hi", "bn", "te", "ta", "mr", "gu",
+                "kn", "ml", "pa", "or", "as", "ur", "sa",
+            ]);
+            if (ALLOWED_APP_LANGS.has(code)) {
+                $set.appLanguage = code;
+            }
+        }
+
         if (body.userPsychology && typeof body.userPsychology === "object") {
             const p = body.userPsychology;
             if (Array.isArray(p.weakSubjects)) {
@@ -927,7 +938,7 @@ export const updateCompanionSettings = async (req, res) => {
 
         const user = await User.findById(uid)
             .select(
-                "assistantName userPsychology agentActionsEnabled preferredTitle assistantVoice preferredLanguage"
+                "assistantName userPsychology agentActionsEnabled preferredTitle assistantVoice preferredLanguage appLanguage"
             )
             .lean();
 
@@ -957,6 +968,9 @@ export const updateCompanionSettings = async (req, res) => {
                     ? user.assistantVoice.trim()
                     : "default",
             preferredLanguage: plOut,
+            appLanguage: typeof user?.appLanguage === "string" && user.appLanguage.trim()
+                ? user.appLanguage.trim().toLowerCase()
+                : "en",
         });
     } catch (err) {
         console.error("❌ [USERS/companion] Error:", err.message);

@@ -593,6 +593,9 @@ const getPriority = (url) => {
     if (/^\/api\/admin\//.test(pathOnly)) return 'HIGH';
     if (/^\/api\/v1\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold|social\/notifications)/.test(pathOnly)) return 'HIGH';
     if (/^\/api\/(exam\/questions|student\/profile|wallet\/status|wallet\/history|billing\/convert-gold)/.test(pathOnly)) return 'HIGH';
+    // Core student browsing, tests, games, analytics & profile APIs — never shed with 503 during brief CPU/lag spikes
+    if (/^\/api\/v1\/(banks|exams|features|kbc|rapid-fire|study-journey|wallet|notifications|users\/(profile|companion|notification-settings|ai-settings)|challenges|pk-battles|battle|results|analytics|referrals|leaderboard|config|outreach)(\/|$)/.test(pathOnly)) return 'HIGH';
+    if (/^\/api\/(banks|exams|features|kbc|rapid-fire|study-journey|wallet|notifications|users\/(profile|companion|notification-settings|ai-settings)|challenges|pk-battles|battle|results|analytics|referrals|leaderboard|config|outreach)(\/|$)/.test(pathOnly)) return 'HIGH';
     // Mobile/web auth — register, sync, OAuth, etc. must not be shed as LOW (503 looks like "offline")
     if (/^\/api\/v1\/creators\/auth\/(login|register|google|config|forgot-password|reset-password)$/.test(pathOnly)) return 'CRITICAL';
     if (/^\/api\/creators\/auth\/(login|register|google|config|forgot-password|reset-password)$/.test(pathOnly)) return 'CRITICAL';
@@ -604,15 +607,15 @@ const getPriority = (url) => {
     return 'LOW';
 };
 
-// CPU_OVERLOAD_THRESHOLD: shed requests only when process CPU exceeds this %
-const CPU_OVERLOAD_THRESHOLD  = Number(process.env.CPU_OVERLOAD_THRESHOLD) || 88;
+// CPU_OVERLOAD_THRESHOLD: shed LOW-priority traffic only when process CPU exceeds this %
+const CPU_OVERLOAD_THRESHOLD  = Number(process.env.CPU_OVERLOAD_THRESHOLD) || 92;
 // LAG_OVERLOAD_THRESHOLD: or when event-loop p99 lag exceeds this ms
-const LAG_OVERLOAD_THRESHOLD  = Number(process.env.LAG_OVERLOAD_THRESHOLD) || 800;
+const LAG_OVERLOAD_THRESHOLD  = Number(process.env.LAG_OVERLOAD_THRESHOLD) || 1200;
 // Recovery: clear overload flag once both metrics fall below these calm thresholds
-const CPU_CALM_THRESHOLD      = 60;
-const LAG_CALM_THRESHOLD      = 150;
+const CPU_CALM_THRESHOLD      = Number(process.env.CPU_CALM_THRESHOLD) || 70;
+const LAG_CALM_THRESHOLD      = Number(process.env.LAG_CALM_THRESHOLD) || 250;
 // Stabilization timer: server must stay calm for this long before exiting overload state
-const STABILIZATION_TIME_MS   = 12000;
+const STABILIZATION_TIME_MS   = Number(process.env.STABILIZATION_TIME_MS) || 5000;
 
 let isOverloaded    = false;
 let lastOverloadTime = 0; // Timestamp of the last moment the server was in the danger zone

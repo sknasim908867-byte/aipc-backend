@@ -3,7 +3,7 @@ import Creator from '../models/Creator.js';
 import User from '../models/userModel.js';
 
 export const CREATOR_BRANDING_SELECT =
-    'name channelName creatorCode avatarUrl orgType tagline brandColor isVerified';
+    'name channelName creatorCode avatarUrl orgType tagline defaultExamInstructions brandColor isVerified';
 
 export function normalizeCreatorBranding(raw) {
     if (!raw || typeof raw !== 'object') return null;
@@ -16,6 +16,9 @@ export function normalizeCreatorBranding(raw) {
         ? raw.orgType
         : 'educator';
     const tagline = String(raw.tagline || '').trim();
+    const defaultExamInstructions = String(raw.defaultExamInstructions || raw.examInstructions || '')
+        .trim()
+        .slice(0, 3000);
     const brandColor = /^#[0-9a-fA-F]{6}$/.test(String(raw.brandColor || ''))
         ? String(raw.brandColor)
         : '#0F62FE';
@@ -35,6 +38,7 @@ export function normalizeCreatorBranding(raw) {
         avatarUrl,
         orgType,
         tagline,
+        defaultExamInstructions,
         brandColor,
         isVerified,
     };
