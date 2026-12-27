@@ -511,4 +511,43 @@ router.put('/focus-guard/config', requireAdminPermission('settings'), adminPutFo
 router.get('/focus-guard/stats', requireAdminPermission('analytics'), adminGetFocusGuardStatsHandler);
 router.get('/focus-guard/users', requireAdminPermission('analytics'), adminGetFocusGuardUsersHandler);
 
+// ── AI Camera & Encrypted Private R2 Model Vault ─────────────────────────────
+import {
+    adminGetCameraAiConfig,
+    adminPutCameraAiConfig,
+    adminUploadCameraModel,
+    adminRotateCameraModelKey,
+    adminDeleteCameraModel,
+} from '../controllers/cameraAiController.js';
+
+const cameraModelUpload = multer({
+    storage: multer.diskStorage({
+        destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+        filename: (_req, file, cb) => {
+            const ext = path.extname(file.originalname || '').toLowerCase() === '.tflite' ? '.tflite' : '.task';
+            cb(null, `aipc_cam_${Date.now()}_${randomBytes(4).toString('hex')}${ext}`);
+        },
+    }),
+    limits: { fileSize: 30 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        const ok = /\.(task|tflite)$/i.test(file.originalname || '');
+        if (!ok) {
+            cb(new Error('Only .task or .tflite model files are allowed.'));
+            return;
+        }
+        cb(null, true);
+    },
+}).single('file');
+
+router.get('/camera/config', requireAdminPermission('settings'), adminGetCameraAiConfig);
+router.put('/camera/config', requireAdminPermission('settings'), adminPutCameraAiConfig);
+router.post('/camera/models/:modelId/upload', requireAdminPermission('settings'), (req, res, next) => {
+    cameraModelUpload(req, res, (err) => {
+        if (err) return res.status(400).json({ success: false, message: err.message });
+        next();
+    });
+}, adminUploadCameraModel);
+router.post('/camera/models/:modelId/rotate-key', requireAdminPermission('settings'), adminRotateCameraModelKey);
+router.delete('/camera/models/:modelId', requireAdminPermission('settings'), adminDeleteCameraModel);
+
 export default router;

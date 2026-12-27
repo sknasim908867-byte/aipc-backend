@@ -1127,6 +1127,7 @@ import tutorialRoutes from "./routes/tutorialRoutes.js";
 import studyJourneyRoutes from "./routes/studyJourneyRoutes.js";
 import referralRoutes from "./routes/referralRoutes.js";
 import mediaRoutes from "./routes/mediaRoutes.js";
+import cameraRoutes from "./routes/cameraRoutes.js";
 import creatorRoutes from "./routes/creatorRoutes.js";
 import { startPlacementNudgeScheduler } from "./services/placementNudgeService.js";
 import { startStoryCleanupCron, stopStoryCleanupCron } from "./cron/cleanupCron.js";
@@ -1212,6 +1213,7 @@ const routes = [
     { path: '/study-journey', route: studyJourneyRoutes, limiter: apiLimiter },
     { path: '/referrals', route: referralRoutes, limiter: apiLimiter },
     { path: '/media', route: mediaRoutes, limiter: apiLimiter },
+    { path: '/camera', route: cameraRoutes, limiter: apiLimiter },
     { path: '/creators', route: creatorRoutes, limiter: apiLimiter },
 ];
 console.log("\n🛤️  [ROUTE MAP] Registering Endpoints:");
