@@ -37,6 +37,7 @@ import {
     sendCreatorNotification,
     listCreatorReports,
     reviewCreatorReport,
+    teacherReportStudent,
     appGetStudentCreatorNotifications,
     appSubmitCreatorReport,
     appGetMyCreatorReports,
@@ -63,6 +64,49 @@ import {
     appMarkCreatorMessagesRead,
     appMarkAnnouncementRead,
 } from '../controllers/creatorOpsController.js';
+import {
+    getMyCreatorKyc,
+    submitCreatorKyc,
+    getCreatorPortalKyc,
+    submitCreatorPortalKyc,
+} from '../controllers/creatorKycController.js';
+import {
+    teacherListPlaylists,
+    teacherImportYouTubePlaylistLinks,
+    teacherCreatePlaylist,
+    teacherUpdatePlaylist,
+    teacherDeletePlaylist,
+    teacherAddPlaylistLesson,
+    teacherDeletePlaylistLesson,
+    teacherListPlaylistDoubts,
+    teacherReplyPlaylistDoubt,
+    teacherPreviewFeeSplit,
+    teacherListClasses,
+    teacherCreateClass,
+    teacherUpdateClass,
+    teacherDeleteClass,
+    teacherListClassDoubts,
+    teacherReplyDoubt,
+    teacherModerateDoubt,
+    teacherListMaterials,
+    teacherUploadMaterial,
+    teacherDeleteMaterial,
+    teacherStreamMaterial,
+    teacherGetMonetizationOverview,
+    teacherMarkAlertsRead,
+    teacherUpdatePayoutSchedule,
+    teacherRequestPayout,
+    appGetCreatorContent,
+    appGetPlaylistDetail,
+    appGetPlaylistLessonAccess,
+    appPostPlaylistDoubt,
+    appGetClassAccess,
+    appPostClassDoubt,
+    appGetMaterialMeta,
+    appStreamMaterialPdf,
+    appCreateCommerceOrder,
+    appVerifyCommercePayment,
+} from '../controllers/creatorCommerceController.js';
 
 const router = express.Router();
 
@@ -89,8 +133,32 @@ const handleSpreadsheetUpload = (req, res, next) => {
     });
 };
 
+const uploadMaterialPdf = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024 },
+    fileFilter: (req, file, cb) => {
+        const name = String(file.originalname || '').toLowerCase();
+        const mime = String(file.mimetype || '').toLowerCase();
+        if (name.endsWith('.pdf') || mime === 'application/pdf') {
+            return cb(null, true);
+        }
+        return cb(new Error('Only PDF files (.pdf, max 15 MB) are supported for study notes.'));
+    },
+});
+
+const handleMaterialUpload = (req, res, next) => {
+    uploadMaterialPdf.single('file')(req, res, (err) => {
+        if (!err) return next();
+        const message =
+            err.code === 'LIMIT_FILE_SIZE'
+                ? 'PDF is too large. Maximum allowed size is 15 MB.'
+                : err.message || 'Invalid PDF upload.';
+        return res.status(400).json({ success: false, message });
+    });
+};
+
 // ======================================================================================
-// 🔐 CREATOR AUTH ROUTES
+// 🔐 TEACHER / CREATOR AUTH ROUTES
 // ======================================================================================
 router.get('/auth/config', getCreatorAuthConfig);
 router.post('/auth/register', registerCreator);
@@ -102,9 +170,11 @@ router.get('/auth/me', protectCreator, getCreatorMe);
 router.put('/auth/profile', protectCreator, updateCreatorProfile);
 
 // ======================================================================================
-// 📊 CREATOR PORTAL ROUTES (Authenticated Creators)
+// 📊 TEACHER PORTAL ROUTES (Authenticated Teachers)
 // ======================================================================================
 router.get('/dashboard', protectCreator, getCreatorDashboard);
+router.get('/kyc', protectCreator, getCreatorPortalKyc);
+router.post('/kyc', protectCreator, submitCreatorPortalKyc);
 router.get('/quotas', protectCreator, getCreatorQuotas);
 router.get('/students', protectCreator, getCreatorStudents);
 router.get('/students/:studentId/progress', protectCreator, getCreatorStudentProgress);
@@ -124,6 +194,7 @@ router.patch('/events/:eventId/attendance', protectCreator, markCreatorEventAtte
 router.get('/notifications', protectCreator, listCreatorNotifications);
 router.post('/notifications', protectCreator, sendCreatorNotification);
 router.get('/reports', protectCreator, listCreatorReports);
+router.post('/reports/student', protectCreator, teacherReportStudent);
 router.patch('/reports/:reportId/review', protectCreator, reviewCreatorReport);
 router.get('/exams/template', downloadQuestionTemplate);
 router.get('/exams', protectCreator, listCreatorExams);
@@ -141,10 +212,45 @@ router.post(
 );
 router.get('/exams/:examId/leaderboard', protectCreator, getCreatorExamLeaderboard);
 
+// ── Secret Video Playlists (Free / Paid, No-Copy YouTube) ─────────────────────
+router.get('/playlists', protectCreator, teacherListPlaylists);
+router.post('/playlists/import-youtube', protectCreator, teacherImportYouTubePlaylistLinks);
+router.post('/playlists', protectCreator, teacherCreatePlaylist);
+router.patch('/playlists/:id', protectCreator, teacherUpdatePlaylist);
+router.delete('/playlists/:id', protectCreator, teacherDeletePlaylist);
+router.post('/playlists/:id/lessons', protectCreator, teacherAddPlaylistLesson);
+router.delete('/playlists/:id/lessons/:lessonId', protectCreator, teacherDeletePlaylistLesson);
+router.get('/playlists/:id/doubts', protectCreator, teacherListPlaylistDoubts);
+router.post('/playlists/:id/doubts/reply', protectCreator, teacherReplyPlaylistDoubt);
+
+// ── Special Online Classes & Doubts ───────────────────────────────────────────
+router.get('/classes', protectCreator, teacherListClasses);
+router.post('/classes', protectCreator, teacherCreateClass);
+router.patch('/classes/:id', protectCreator, teacherUpdateClass);
+router.delete('/classes/:id', protectCreator, teacherDeleteClass);
+router.get('/classes/:id/doubts', protectCreator, teacherListClassDoubts);
+router.post('/classes/:id/doubts/reply', protectCreator, teacherReplyDoubt);
+router.patch('/doubts/:doubtId', protectCreator, teacherModerateDoubt);
+
+// ── Protected Study Materials / Notes (Gzip R2) ───────────────────────────────
+router.get('/materials', protectCreator, teacherListMaterials);
+router.post('/materials', protectCreator, handleMaterialUpload, teacherUploadMaterial);
+router.delete('/materials/:id', protectCreator, teacherDeleteMaterial);
+router.get('/materials/:id/stream', protectCreator, teacherStreamMaterial);
+
+// ── Zomato Targets, 30-Day Settlement Wallet, Calculator & Withdrawals ────────
+router.get('/monetization', protectCreator, teacherGetMonetizationOverview);
+router.get('/monetization/preview-split', protectCreator, teacherPreviewFeeSplit);
+router.post('/monetization/alerts/read', protectCreator, teacherMarkAlertsRead);
+router.put('/monetization/payout-schedule', protectCreator, teacherUpdatePayoutSchedule);
+router.post('/monetization/payouts', protectCreator, teacherRequestPayout);
+
 // ======================================================================================
 // 📱 MOBILE APP & WEB HUB ROUTES (Authenticated Students)
 // ======================================================================================
 router.get('/app/discover', protect, appDiscoverCreators);
+router.get('/app/kyc', protect, getMyCreatorKyc);
+router.post('/app/kyc', protect, submitCreatorKyc);
 router.get('/app/notifications', protect, appGetStudentCreatorNotifications);
 router.post('/app/notifications/:announcementId/read', protect, appMarkAnnouncementRead);
 router.get('/app/events', protect, appGetCreatorEvents);
@@ -156,6 +262,16 @@ router.post('/app/reports', protect, appSubmitCreatorReport);
 router.get('/app/my-reports', protect, appGetMyCreatorReports);
 router.post('/app/join', protect, appJoinCreatorByCode);
 router.get('/app/hub/:creatorCode', protect, appGetCreatorHubDetail);
+router.get('/app/content/:creatorCode', protect, appGetCreatorContent);
+router.get('/app/playlists/:playlistId', protect, appGetPlaylistDetail);
+router.get('/app/playlists/:playlistId/lessons/:lessonId/access', protect, appGetPlaylistLessonAccess);
+router.post('/app/playlists/:playlistId/doubts', protect, appPostPlaylistDoubt);
+router.get('/app/classes/:classId/access', protect, appGetClassAccess);
+router.post('/app/classes/:classId/doubts', protect, appPostClassDoubt);
+router.get('/app/materials/:materialId', protect, appGetMaterialMeta);
+router.get('/app/materials/:materialId/stream', protect, appStreamMaterialPdf);
+router.post('/app/commerce/create-order', protect, appCreateCommerceOrder);
+router.post('/app/commerce/verify', protect, appVerifyCommercePayment);
 router.get('/app/exams/:examId', protect, appGetExamPaper);
 router.post('/app/exams/:examId/submit', protect, appSubmitCreatorExam);
 router.get('/app/exams/:examId/leaderboard', protect, appGetExamLeaderboard);

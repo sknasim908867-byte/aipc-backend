@@ -7,6 +7,10 @@ import CreatorReport from '../models/CreatorReport.js';
 import CreatorMessage from '../models/CreatorMessage.js';
 import CreatorEvent from '../models/CreatorEvent.js';
 import CreatorAutomation, { CreatorAutomationLog } from '../models/CreatorAutomation.js';
+import TeacherPlaylist from '../models/TeacherPlaylist.js';
+import CreatorClass from '../models/CreatorClass.js';
+import CreatorMaterial from '../models/CreatorMaterial.js';
+import { CreatorEarningLedger, CreatorEnrollment } from '../models/CreatorCommerce.js';
 import User from '../models/userModel.js';
 import {
     assertCreatorCanPublish,
@@ -47,9 +51,17 @@ export async function getCreatorTracker(req, res) {
             dmCount,
             unreadFromStudents,
             openReports,
+            enrollments,
+            ledgerPaidAgg,
+            playlistsCount,
+            paidPlaylistsCount,
+            classesCount,
+            paidClassesCount,
+            materialsCount,
+            paidMaterialsCount,
         ] = await Promise.all([
             CreatorMembership.find({ creatorId })
-                .populate('studentId', 'name email photoUrl')
+                .populate('studentId', 'name email photoUrl phone')
                 .sort({ joinedAt: -1 })
                 .limit(500)
                 .lean(),
@@ -91,7 +103,7 @@ export async function getCreatorTracker(req, res) {
                 { $sort: { _id: 1 } },
             ]),
             CreatorExam.find({ creatorId })
-                .select('title subject status totalQuestions durationMinutes scheduledAt endsAt stats')
+                .select('title subject status totalQuestions durationMinutes scheduledAt endsAt isPaid priceInr stats')
                 .sort({ createdAt: -1 })
                 .limit(30)
                 .lean(),
@@ -111,17 +123,48 @@ export async function getCreatorTracker(req, res) {
             CreatorMessage.countDocuments({ creatorId }),
             CreatorMessage.countDocuments({ creatorId, senderRole: 'student', readByCreatorAt: null }),
             CreatorReport.countDocuments({ creatorId, workflowStatus: { $ne: 'finalized' } }),
+            CreatorEnrollment.find({ creatorId }).select('userId itemType itemId itemTitle priceInr').lean(),
+            CreatorEarningLedger.aggregate([
+                { $match: { creatorId: oid } },
+                {
+                    $group: {
+                        _id: '$userId',
+                        ordersCount: { $sum: 1 },
+                        spentPaise: { $sum: '$grossAmountPaise' },
+                        items: { $addToSet: '$itemTitle' },
+                    },
+                },
+            ]),
+            TeacherPlaylist.countDocuments({ creatorId, status: { $ne: 'archived' } }),
+            TeacherPlaylist.countDocuments({ creatorId, isFree: false, status: { $ne: 'archived' } }),
+            CreatorClass.countDocuments({ creatorId, status: { $ne: 'archived' } }),
+            CreatorClass.countDocuments({ creatorId, isFree: false, status: { $ne: 'archived' } }),
+            CreatorMaterial.countDocuments({ creatorId, status: { $ne: 'archived' } }),
+            CreatorMaterial.countDocuments({ creatorId, isFree: false, status: { $ne: 'archived' } }),
         ]);
 
         const stMap = new Map(studentAgg.map((s) => [String(s._id), s]));
+        const paidLedgerMap = new Map(ledgerPaidAgg.map((l) => [String(l._id), l]));
+        const enrolledByStudent = new Map();
+        for (const enr of enrollments) {
+            const uid = String(enr.userId);
+            if (!enrolledByStudent.has(uid)) enrolledByStudent.set(uid, []);
+            enrolledByStudent.get(uid).push(enr.itemTitle || enr.itemType);
+        }
+
         let active7d = 0;
         let active30d = 0;
         let inactiveCount = 0;
         let atRiskCount = 0;
+        let paidStudentsCount = 0;
         const studentsList = members.map((m) => {
             const u = m.studentId && typeof m.studentId === 'object' ? m.studentId : null;
             const sid = u ? String(u._id) : String(m.studentId);
             const st = stMap.get(sid);
+            const paidInfo = paidLedgerMap.get(sid);
+            const enrTitles = enrolledByStudent.get(sid) || [];
+            const isPaidBuyer = Boolean((paidInfo && paidInfo.ordersCount > 0) || enrTitles.length > 0);
+            if (isPaidBuyer) paidStudentsCount += 1;
             const last = st?.lastAttemptAt ? new Date(st.lastAttemptAt) : null;
             const isActive7 = last && last >= since7d;
             const isActive30 = last && last >= since30d;
@@ -135,6 +178,7 @@ export async function getCreatorTracker(req, res) {
                 studentId: sid,
                 name: u?.name || st?.studentName || 'Student',
                 email: u?.email || st?.studentEmail || '',
+                phone: u?.phone || '',
                 joinedAt: m.joinedAt,
                 attempts: st?.attempts || 0,
                 avgPercentage: avgPct,
@@ -143,6 +187,10 @@ export async function getCreatorTracker(req, res) {
                 lastAttemptAt: st?.lastAttemptAt || null,
                 engagement: isActive7 ? 'active' : isActive30 ? 'cooling' : 'inactive',
                 atRisk,
+                isPaidBuyer,
+                paidOrdersCount: paidInfo?.ordersCount || enrTitles.length || 0,
+                totalSpentInr: Math.round((paidInfo?.spentPaise || 0) / 100),
+                purchasedItems: paidInfo?.items?.length ? paidInfo.items : enrTitles,
             };
         });
 
@@ -195,10 +243,40 @@ export async function getCreatorTracker(req, res) {
             0
         );
 
+        const totalPaidOrders = ledgerPaidAgg.reduce((acc, l) => acc + (l.ordersCount || 0), 0);
+        const grossSalesInr = Math.round(ledgerPaidAgg.reduce((acc, l) => acc + (l.spentPaise || 0), 0) / 100);
+        const freeOnlyStudents = Math.max(0, members.length - paidStudentsCount);
+        const conversionRatePct = members.length > 0 ? Math.round((paidStudentsCount / members.length) * 1000) / 10 : 0;
+
         return res.json({
             success: true,
+            creatorBranding: {
+                channelName: req.creator.channelName || req.creator.name,
+                creatorCode: req.creator.creatorCode,
+                avatarUrl: req.creator.avatarUrl || '',
+                brandColor: req.creator.brandColor || '#4f46e5',
+                orgType: req.creator.orgType || 'coaching',
+                isVerified: Boolean(req.creator.isVerified),
+                whatsappNumber: req.creator.whatsappNumber || '',
+                whatsappGroupUrl: req.creator.whatsappGroupUrl || '',
+            },
             summary: {
                 totalStudents: members.length,
+                freeOnlyStudents,
+                paidStudentsCount,
+                conversionRatePct,
+                totalPaidOrders,
+                grossSalesInr,
+                contentCounts: {
+                    playlists: playlistsCount,
+                    paidPlaylists: paidPlaylistsCount,
+                    classes: classesCount,
+                    paidClasses: paidClassesCount,
+                    materials: materialsCount,
+                    paidMaterials: paidMaterialsCount,
+                    exams: examTracker.length,
+                    paidExams: examTracker.filter((e) => e.isPaid).length,
+                },
                 active7d,
                 active30d,
                 inactiveCount,

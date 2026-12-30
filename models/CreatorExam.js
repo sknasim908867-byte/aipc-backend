@@ -170,6 +170,22 @@ const creatorExamSchema = new mongoose.Schema(
             type: Boolean,
             default: false,
         },
+        isPaid: {
+            type: Boolean,
+            default: false,
+            index: true,
+        },
+        priceInr: {
+            type: Number,
+            default: 0,
+            min: 0,
+            max: 50000,
+        },
+        enrolledCount: {
+            type: Number,
+            default: 0,
+            min: 0,
+        },
         showSolutions: {
             type: Boolean,
             default: true,

@@ -6,6 +6,8 @@ import CreatorExamResult from '../models/CreatorExamResult.js';
 import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
 import CreatorReport from '../models/CreatorReport.js';
 import CreatorPlatformConfig, { DEFAULT_CREATOR_LIMITS } from '../models/CreatorPlatformConfig.js';
+import { CreatorEarningLedger } from '../models/CreatorCommerce.js';
+import { notifyTeacherActivity } from '../services/creatorMilestoneService.js';
 import sendEmail from '../utils/sendEmail.js';
 import {
     buildCreatorQuotaSnapshot,
@@ -505,7 +507,14 @@ export async function finalizeAdminCreatorReport(req, res) {
         const adminStatus = ['approved_fix', 'action_taken', 'dismissed'].includes(req.body?.adminStatus)
             ? req.body.adminStatus
             : 'approved_fix';
-        const adminFinalAction = ['none', 'warning', 'hold_creator', 'block_creator', 'end_exam'].includes(req.body?.adminFinalAction)
+        const adminFinalAction = [
+            'none',
+            'warning',
+            'hold_creator',
+            'block_creator',
+            'end_exam',
+            'release_escrow_hold',
+        ].includes(req.body?.adminFinalAction)
             ? req.body.adminFinalAction
             : 'none';
         const adminNote = String(req.body?.adminNote || '').trim().slice(0, 1500);
@@ -546,7 +555,28 @@ export async function finalizeAdminCreatorReport(req, res) {
                 { _id: report.examId },
                 { $set: { status: 'ENDED', isLive: false } }
             );
+        } else if (adminFinalAction === 'release_escrow_hold' && (report.fraudFlags?.heldLedgerIds || []).length > 0) {
+            await CreatorEarningLedger.updateMany(
+                { _id: { $in: report.fraudFlags.heldLedgerIds }, adminVerifyStatus: 'held' },
+                {
+                    $set: {
+                        adminVerifyStatus: 'verified',
+                        verifiedBy: String(req.user?.email || 'Admin'),
+                        verifiedAt: new Date(),
+                        adminNote: adminNote || 'Escrow hold released after report review.',
+                    },
+                }
+            );
+            report.fraudFlags.escrowFreezeApplied = false;
+            await report.save();
         }
+
+        void notifyTeacherActivity({
+            creatorId: report.creatorId,
+            type: 'report',
+            title: `Admin Ruling on Report (${adminStatus.replace(/_/g, ' ')})`,
+            message: adminNote || `Platform Admin finalized report #${String(report._id).slice(-6)} with action: ${adminFinalAction}.`,
+        });
 
         return res.json({
             success: true,

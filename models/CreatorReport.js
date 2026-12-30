@@ -20,6 +20,26 @@ const creatorReportSchema = new mongoose.Schema(
             default: '',
             trim: true,
         },
+        reporterRole: {
+            type: String,
+            enum: ['student', 'teacher'],
+            default: 'student',
+            index: true,
+        },
+        itemType: {
+            type: String,
+            enum: ['general', 'exam', 'playlist', 'class', 'material', 'payout'],
+            default: 'general',
+        },
+        itemId: {
+            type: mongoose.Schema.Types.ObjectId,
+            default: null,
+        },
+        itemTitle: {
+            type: String,
+            default: '',
+            trim: true,
+        },
         examId: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'CreatorExam',
@@ -59,8 +79,25 @@ const creatorReportSchema = new mongoose.Schema(
         },
         category: {
             type: String,
-            enum: ['wrong_question', 'wrong_answer', 'exam_issue', 'coaching_conduct', 'payment_fraud', 'other'],
+            enum: [
+                'wrong_question',
+                'wrong_answer',
+                'exam_issue',
+                'coaching_conduct',
+                'payment_fraud',
+                'content_mismatch',
+                'missing_class',
+                'student_piracy',
+                'student_abuse',
+                'other',
+            ],
             default: 'wrong_question',
+        },
+        fraudFlags: {
+            escrowFreezeApplied: { type: Boolean, default: false },
+            heldLedgerIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'CreatorEarningLedger' }],
+            hasVerifiedEnrollment: { type: Boolean, default: false },
+            studentAccessBlocked: { type: Boolean, default: false },
         },
         severity: {
             type: String,
@@ -108,7 +145,7 @@ const creatorReportSchema = new mongoose.Schema(
         },
         adminFinalAction: {
             type: String,
-            enum: ['none', 'warning', 'hold_creator', 'block_creator', 'end_exam'],
+            enum: ['none', 'warning', 'hold_creator', 'block_creator', 'end_exam', 'release_escrow_hold'],
             default: 'none',
         },
         adminReviewedAt: {

@@ -8,6 +8,10 @@ import CreatorExam from '../models/CreatorExam.js';
 import CreatorExamResult from '../models/CreatorExamResult.js';
 import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
 import CreatorReport from '../models/CreatorReport.js';
+import TeacherPlaylist from '../models/TeacherPlaylist.js';
+import CreatorClass from '../models/CreatorClass.js';
+import { CreatorEnrollment } from '../models/CreatorCommerce.js';
+import { getMonetizationConfig } from '../services/creatorMilestoneService.js';
 import { parseQuestionsFromSpreadsheet } from '../utils/creatorSpreadsheetParser.js';
 import {
     assertCreatorCanPublish,
@@ -517,6 +521,8 @@ export async function updateCreatorProfile(req, res) {
             'telegramUrl',
             'avatarUrl',
             'phone',
+            'whatsappNumber',
+            'whatsappGroupUrl',
         ];
         const updates = {};
         for (const field of allowed) {
@@ -710,6 +716,26 @@ export async function createCreatorExam(req, res) {
             }
         }
 
+        const isPaid = Boolean(req.body?.isPaid && Number(req.body?.priceInr) > 0);
+        const priceInr = isPaid ? Math.min(50000, Math.max(10, Math.round(Number(req.body?.priceInr) || 0))) : 0;
+
+        if (!isPaid) {
+            const monoCfg = await getMonetizationConfig();
+            if (monoCfg.freeExamLimit > 0) {
+                const freeExamsCount = await CreatorExam.countDocuments({
+                    creatorId: req.creator._id,
+                    isPaid: { $ne: true },
+                });
+                if (freeExamsCount >= monoCfg.freeExamLimit) {
+                    return res.status(403).json({
+                        success: false,
+                        code: 'FREE_LIMIT_REACHED',
+                        message: `Free exam limit (${monoCfg.freeExamLimit}) reached. Set a price to host unlimited paid mock exams or contact AIPC Admin.`,
+                    });
+                }
+            }
+        }
+
         const exam = await CreatorExam.create({
             creatorId: req.creator._id,
             creatorCode: req.creator.creatorCode,
@@ -728,6 +754,8 @@ export async function createCreatorExam(req, res) {
             scheduledAt: scheduledAt ? new Date(scheduledAt) : null,
             endsAt: endsAt ? new Date(endsAt) : null,
             shuffleQuestions: Boolean(shuffleQuestions),
+            isPaid,
+            priceInr,
             showSolutions: showSolutions !== false,
             allowRetake: allowRetake !== false,
             questions: cleanQuestions,
@@ -827,6 +855,31 @@ export async function updateCreatorExam(req, res) {
             if (req.body?.[field] !== undefined) {
                 exam[field] = req.body[field];
             }
+        }
+
+        if (req.body?.isPaid !== undefined || req.body?.priceInr !== undefined) {
+            const wasPaid = Boolean(exam.isPaid);
+            const p = Number(req.body?.priceInr ?? exam.priceInr ?? 0);
+            const nextPaid = Boolean(req.body?.isPaid !== undefined ? req.body.isPaid : p > 0) && p > 0;
+            if (!nextPaid && wasPaid) {
+                const monoCfg = await getMonetizationConfig();
+                if (monoCfg.freeExamLimit > 0) {
+                    const freeExamsCount = await CreatorExam.countDocuments({
+                        creatorId: req.creator._id,
+                        isPaid: { $ne: true },
+                        _id: { $ne: exam._id },
+                    });
+                    if (freeExamsCount >= monoCfg.freeExamLimit) {
+                        return res.status(403).json({
+                            success: false,
+                            code: 'FREE_LIMIT_REACHED',
+                            message: `Free exam limit (${monoCfg.freeExamLimit}) reached.`,
+                        });
+                    }
+                }
+            }
+            exam.isPaid = nextPaid;
+            exam.priceInr = nextPaid ? Math.min(50000, Math.max(10, Math.round(p))) : 0;
         }
 
         if (Array.isArray(req.body?.questions)) {
@@ -1152,14 +1205,33 @@ export async function getCreatorStudents(req, res) {
 
         const statMap = new Map(attemptStats.map((s) => [String(s._id), s]));
 
+        const ledgerAgg = await CreatorMembership.db
+            .collection('creatorearningledgers')
+            .aggregate([
+                { $match: { creatorId: new mongoose.Types.ObjectId(creatorId) } },
+                {
+                    $group: {
+                        _id: '$userId',
+                        paidOrdersCount: { $sum: 1 },
+                        totalSpentPaise: { $sum: '$grossAmountPaise' },
+                        items: { $addToSet: '$itemTitle' },
+                    },
+                },
+            ])
+            .toArray()
+            .catch(() => []);
+        const paidMap = new Map(ledgerAgg.map((l) => [String(l._id), l]));
+
         const students = memberships.map((m) => {
             const u = m.studentId && typeof m.studentId === 'object' ? m.studentId : null;
             const sid = u ? String(u._id) : String(m.studentId);
             const st = statMap.get(sid);
+            const paid = paidMap.get(sid);
             return {
                 studentId: sid,
                 name: u?.name || st?.studentName || 'Student',
                 email: u?.email || st?.studentEmail || '',
+                phone: u?.phone || '',
                 photoUrl: u?.photoUrl || '',
                 targetExam: u?.targetExam || '',
                 joinedAt: m.joinedAt,
@@ -1167,6 +1239,10 @@ export async function getCreatorStudents(req, res) {
                 bestPercentage: Math.round((st?.bestPercentage || 0) * 10) / 10,
                 avgAccuracy: Math.round((st?.avgAccuracy || 0) * 10) / 10,
                 lastAttemptAt: st?.lastAttemptAt || null,
+                isPaidBuyer: Boolean(paid && paid.paidOrdersCount > 0),
+                paidOrdersCount: paid?.paidOrdersCount || 0,
+                totalSpentInr: Math.round((paid?.totalSpentPaise || 0) / 100),
+                purchasedItems: paid?.items || [],
             };
         });
 
@@ -1185,14 +1261,14 @@ export async function appDiscoverCreators(req, res) {
     try {
         const studentId = String(req.user.id || req.user._id);
 
-        const [memberships, featuredCreators, myResults] = await Promise.all([
+        const [memberships, rawFeaturedCreators, myResults, priorityPlaylists, priorityClasses, priorityPaidExams, myEnrollments] = await Promise.all([
             CreatorMembership.find({ studentId })
                 .sort({ joinedAt: -1 })
                 .lean(),
             Creator.find({ isActive: true, approvalStatus: { $ne: 'blocked' } })
                 .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
-                .sort({ 'stats.totalAttempts': -1, createdAt: -1 })
-                .limit(20)
+                .sort({ isVerified: -1, 'stats.totalPlaylists': -1, 'stats.totalAttempts': -1, createdAt: -1 })
+                .limit(30)
                 .lean(),
             CreatorExamResult.find({ studentId })
                 .select('examId creatorId creatorCode creatorBranding examTitle score totalMarks percentage rank totalParticipants submittedAt')
@@ -1200,7 +1276,45 @@ export async function appDiscoverCreators(req, res) {
                 .sort({ submittedAt: -1 })
                 .limit(15)
                 .lean(),
+            TeacherPlaylist.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
+                .select('title description subject examTag thumbnailUrl priceInr lessonsCount enrolledCount creatorCode creatorId')
+                .populate('creatorId', CREATOR_BRANDING_SELECT)
+                .sort({ enrolledCount: -1, createdAt: -1 })
+                .limit(8)
+                .lean(),
+            CreatorClass.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
+                .select('title description subject examTag thumbnailUrl priceInr durationLabel enrolledCount creatorCode creatorId')
+                .populate('creatorId', CREATOR_BRANDING_SELECT)
+                .sort({ enrolledCount: -1, createdAt: -1 })
+                .limit(6)
+                .lean(),
+            CreatorExam.find({ status: 'LIVE', isPaid: true, priceInr: { $gt: 0 } })
+                .select('title subject batchName priceInr totalQuestions durationMinutes creatorCode creatorId stats')
+                .populate('creatorId', CREATOR_BRANDING_SELECT)
+                .sort({ enrolledCount: -1, createdAt: -1 })
+                .limit(6)
+                .lean(),
+            CreatorEnrollment.find({ userId: studentId }).select('itemType itemId').lean(),
         ]);
+
+        const enrolledSet = new Set(myEnrollments.map((e) => `${e.itemType}:${String(e.itemId)}`));
+        const paidTeacherBoostIds = new Set([
+            ...priorityPlaylists.map((p) => String(p.creatorId?._id || p.creatorId || '')),
+            ...priorityClasses.map((c) => String(c.creatorId?._id || c.creatorId || '')),
+            ...priorityPaidExams.map((e) => String(e.creatorId?._id || e.creatorId || '')),
+        ]);
+
+        const featuredCreators = [...rawFeaturedCreators]
+            .map((c) => ({
+                ...c,
+                hasPaidCourses: paidTeacherBoostIds.has(String(c._id)),
+            }))
+            .sort((a, b) => {
+                const scoreA = (a.hasPaidCourses ? 1000 : 0) + (a.isVerified ? 500 : 0) + (a.stats?.totalPlaylists || 0) * 15 + (a.stats?.totalStudents || 0);
+                const scoreB = (b.hasPaidCourses ? 1000 : 0) + (b.isVerified ? 500 : 0) + (b.stats?.totalPlaylists || 0) * 15 + (b.stats?.totalStudents || 0);
+                return scoreB - scoreA;
+            })
+            .slice(0, 20);
 
         const joinedCreatorIds = memberships.map((m) => m.creatorId);
         const joinedCreators = joinedCreatorIds.length
@@ -1214,10 +1328,53 @@ export async function appDiscoverCreators(req, res) {
             creatorBranding: normalizeCreatorBranding(r.creatorBranding || r.creatorId),
         }));
 
+        const priorityPaidCourses = [
+            ...priorityPlaylists.map((p) => ({
+                itemType: 'playlist',
+                itemId: String(p._id),
+                title: p.title,
+                subtitle: `${p.lessonsCount || 0} Secret Classes · ${p.subject || 'Course'}`,
+                priceInr: p.priceInr,
+                enrolledCount: p.enrolledCount || 0,
+                hasAccess: enrolledSet.has(`playlist:${String(p._id)}`),
+                creatorCode: p.creatorCode,
+                teacherName: p.creatorId?.channelName || p.creatorId?.name || p.creatorCode,
+                isVerified: Boolean(p.creatorId?.isVerified),
+                brandColor: p.creatorId?.brandColor || '#4F46E5',
+            })),
+            ...priorityClasses.map((c) => ({
+                itemType: 'class',
+                itemId: String(c._id),
+                title: c.title,
+                subtitle: `${c.subject || 'Special Class'}${c.durationLabel ? ` · ${c.durationLabel}` : ''}`,
+                priceInr: c.priceInr,
+                enrolledCount: c.enrolledCount || 0,
+                hasAccess: enrolledSet.has(`class:${String(c._id)}`),
+                creatorCode: c.creatorCode,
+                teacherName: c.creatorId?.channelName || c.creatorId?.name || c.creatorCode,
+                isVerified: Boolean(c.creatorId?.isVerified),
+                brandColor: c.creatorId?.brandColor || '#DB2777',
+            })),
+            ...priorityPaidExams.map((ex) => ({
+                itemType: 'exam',
+                itemId: String(ex._id),
+                title: ex.title,
+                subtitle: `${ex.totalQuestions || 0} Qs · ${ex.durationMinutes || 30} min Live Test`,
+                priceInr: ex.priceInr,
+                enrolledCount: ex.stats?.attemptsCount || 0,
+                hasAccess: enrolledSet.has(`exam:${String(ex._id)}`),
+                creatorCode: ex.creatorCode,
+                teacherName: ex.creatorId?.channelName || ex.creatorId?.name || ex.creatorCode,
+                isVerified: Boolean(ex.creatorId?.isVerified),
+                brandColor: ex.creatorId?.brandColor || '#7C3AED',
+            })),
+        ].sort((a, b) => (b.enrolledCount || 0) - (a.enrolledCount || 0));
+
         return res.json({
             success: true,
             joinedCreators,
             featuredCreators,
+            priorityPaidCourses,
             recentResults: enrichedRecentResults,
         });
     } catch (err) {
@@ -1302,14 +1459,14 @@ export async function appGetCreatorHubDetail(req, res) {
             .trim();
 
         const creator = await Creator.findOne({ creatorCode: code, isActive: true })
-            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl whatsappNumber whatsappGroupUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
             .lean();
 
         if (!creator) {
             return res.status(404).json({ success: false, message: 'Creator not found.' });
         }
 
-        const [exams, myResults, membership, announcements] = await Promise.all([
+        const [exams, myResults, membership, announcements, examEnrollments] = await Promise.all([
             CreatorExam.find({
                 creatorId: creator._id,
                 status: { $in: ['LIVE', 'ENDED'] },
@@ -1326,8 +1483,12 @@ export async function appGetCreatorHubDetail(req, res) {
                 .sort({ createdAt: -1 })
                 .limit(20)
                 .lean(),
+            CreatorEnrollment.find({ userId: studentId, creatorId: creator._id, itemType: 'exam' })
+                .select('itemId')
+                .lean(),
         ]);
 
+        const enrolledExamIds = new Set(examEnrollments.map((e) => String(e.itemId)));
         const latestResultByExam = new Map();
         for (const r of myResults) {
             const key = String(r.examId);
@@ -1335,11 +1496,19 @@ export async function appGetCreatorHubDetail(req, res) {
         }
 
         const creatorBranding = normalizeCreatorBranding(creator);
-        const enrichedExams = exams.map((ex) => ({
-            ...ex,
-            creatorBranding,
-            myLatestResult: latestResultByExam.get(String(ex._id)) || null,
-        }));
+        const enrichedExams = exams
+            .map((ex) => ({
+                ...ex,
+                creatorBranding,
+                hasAccess: !ex.isPaid || !(ex.priceInr > 0) || enrolledExamIds.has(String(ex._id)),
+                myLatestResult: latestResultByExam.get(String(ex._id)) || null,
+            }))
+            .sort((a, b) => {
+                // Prioritize LIVE + Paid Coaching Exams at top
+                const pA = (a.status === 'LIVE' ? 10 : 0) + (a.isPaid && a.priceInr > 0 ? 5 : 0);
+                const pB = (b.status === 'LIVE' ? 10 : 0) + (b.isPaid && b.priceInr > 0 ? 5 : 0);
+                return pB - pA;
+            });
 
         return res.json({
             success: true,
@@ -1372,6 +1541,17 @@ export async function appGetExamPaper(req, res) {
         }
 
         const studentId = String(req.user.id || req.user._id);
+        if (exam.isPaid && exam.priceInr > 0) {
+            const enrolled = await CreatorEnrollment.exists({ userId: studentId, itemType: 'exam', itemId: exam._id });
+            if (!enrolled) {
+                return res.status(402).json({
+                    success: false,
+                    code: 'PURCHASE_REQUIRED',
+                    message: `Enroll for ₹${exam.priceInr} to attempt this mock exam.`,
+                    examMeta: { _id: exam._id, title: exam.title, priceInr: exam.priceInr },
+                });
+            }
+        }
         if (exam.allowRetake === false) {
             const prev = await CreatorExamResult.findOne({ examId: exam._id, studentId })
                 .select('_id')
@@ -1448,6 +1628,17 @@ export async function appSubmitCreatorExam(req, res) {
                 success: false,
                 message: 'This exam is no longer accepting submissions.',
             });
+        }
+
+        if (exam.isPaid && exam.priceInr > 0) {
+            const enrolled = await CreatorEnrollment.exists({ userId: studentId, itemType: 'exam', itemId: exam._id });
+            if (!enrolled) {
+                return res.status(402).json({
+                    success: false,
+                    code: 'PURCHASE_REQUIRED',
+                    message: `Enroll for ₹${exam.priceInr} to submit this mock exam.`,
+                });
+            }
         }
 
         const existingCount = await CreatorExamResult.countDocuments({

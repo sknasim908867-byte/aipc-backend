@@ -131,6 +131,17 @@ import {
     putAdminCreatorConfig,
 } from '../controllers/adminCreatorController.js';
 import { getAdminCreatorsTracker } from '../controllers/creatorOpsController.js';
+import { adminListCreatorKyc, adminReviewCreatorKyc } from '../controllers/creatorKycController.js';
+import {
+    adminCommerceOverview,
+    adminListLedger,
+    adminVerifyLedgerEntry,
+    adminRunSettlementSweep,
+    adminListPayouts,
+    adminProcessPayout,
+    adminGetMonetizationConfig,
+    adminSaveMonetizationConfig,
+} from '../controllers/creatorCommerceController.js';
 import {
   listAppCrashes,
   listAppCrashUserSummary,
@@ -344,6 +355,16 @@ router.get('/creators/config', requireAdminPermission('settings'), getAdminCreat
 router.put('/creators/config', requireAdminPermission('settings'), putAdminCreatorConfig);
 router.get('/creators/reports', requireAdminPermission('moderation'), listAdminCreatorReports);
 router.patch('/creators/reports/:reportId/finalize', requireAdminPermission('moderation'), finalizeAdminCreatorReport);
+router.get('/creators/kyc', requireAdminPermission('users'), adminListCreatorKyc);
+router.patch('/creators/kyc/:id/review', requireAdminPermission('users'), adminReviewCreatorKyc);
+router.get('/creators/commerce/overview', requireAdminPermission('analytics'), adminCommerceOverview);
+router.get('/creators/commerce/ledger', requireAdminPermission('analytics'), adminListLedger);
+router.patch('/creators/commerce/ledger/:id/verify', requireAdminPermission('settings'), adminVerifyLedgerEntry);
+router.post('/creators/commerce/settlement-sweep', requireAdminPermission('settings'), adminRunSettlementSweep);
+router.get('/creators/commerce/payouts', requireAdminPermission('analytics'), adminListPayouts);
+router.patch('/creators/commerce/payouts/:id', requireAdminPermission('settings'), adminProcessPayout);
+router.get('/creators/commerce/config', requireAdminPermission('settings'), adminGetMonetizationConfig);
+router.put('/creators/commerce/config', requireAdminPermission('settings'), adminSaveMonetizationConfig);
 router.get('/creators', requireAdminPermission('users'), listAdminCreators);
 router.get('/creators/:id', requireAdminPermission('users'), getAdminCreatorDetail);
 router.patch('/creators/:id/status', requireAdminPermission('users'), updateAdminCreatorStatus);

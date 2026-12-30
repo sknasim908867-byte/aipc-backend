@@ -4,6 +4,11 @@ import Creator, { CreatorMembership } from '../models/Creator.js';
 import CreatorExam from '../models/CreatorExam.js';
 import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
 import CreatorReport from '../models/CreatorReport.js';
+import TeacherPlaylist from '../models/TeacherPlaylist.js';
+import CreatorClass from '../models/CreatorClass.js';
+import CreatorMaterial from '../models/CreatorMaterial.js';
+import { CreatorEarningLedger, CreatorEnrollment } from '../models/CreatorCommerce.js';
+import { notifyTeacherActivity } from '../services/creatorMilestoneService.js';
 import sendEmail from '../utils/sendEmail.js';
 import {
     assertCreatorCanPublish,
@@ -454,6 +459,9 @@ export async function appSubmitCreatorReport(req, res) {
             creatorCode,
             creatorId,
             examId,
+            itemType,
+            itemId,
+            itemTitle,
             questionId,
             questionText,
             category,
@@ -480,36 +488,134 @@ export async function appSubmitCreatorReport(req, res) {
                 .lean();
         }
 
+        const safeItemType = ['general', 'exam', 'playlist', 'class', 'material', 'payout'].includes(itemType)
+            ? itemType
+            : examId
+            ? 'exam'
+            : 'general';
+        const resolvedItemId = mongoose.isValidObjectId(itemId || examId) ? (itemId || examId) : null;
+        let resolvedTitle = String(itemTitle || '').trim();
+
         let exam = null;
-        if (examId && mongoose.isValidObjectId(examId)) {
-            exam = await CreatorExam.findById(examId).select('title creatorId creatorCode').lean();
+        if (safeItemType === 'exam' && resolvedItemId) {
+            exam = await CreatorExam.findById(resolvedItemId).select('title creatorId creatorCode').lean();
             if (!creator && exam) {
                 creator = await Creator.findById(exam.creatorId).select('name channelName creatorCode').lean();
             }
+            if (exam && !resolvedTitle) resolvedTitle = exam.title;
+        } else if (safeItemType === 'playlist' && resolvedItemId) {
+            const pl = await TeacherPlaylist.findById(resolvedItemId).select('title creatorId').lean();
+            if (!creator && pl) creator = await Creator.findById(pl.creatorId).select('name channelName creatorCode').lean();
+            if (pl && !resolvedTitle) resolvedTitle = pl.title;
+        } else if (safeItemType === 'class' && resolvedItemId) {
+            const cls = await CreatorClass.findById(resolvedItemId).select('title creatorId').lean();
+            if (!creator && cls) creator = await Creator.findById(cls.creatorId).select('name channelName creatorCode').lean();
+            if (cls && !resolvedTitle) resolvedTitle = cls.title;
+        } else if (safeItemType === 'material' && resolvedItemId) {
+            const mat = await CreatorMaterial.findById(resolvedItemId).select('title creatorId').lean();
+            if (!creator && mat) creator = await Creator.findById(mat.creatorId).select('name channelName creatorCode').lean();
+            if (mat && !resolvedTitle) resolvedTitle = mat.title;
         }
 
         if (!creator) {
             return res.status(404).json({
                 success: false,
-                message: 'Could not find the coaching center / creator for this report.',
+                message: 'Could not find the coaching center / teacher for this report.',
             });
+        }
+
+        // Anti-spam duplicate report check (same student + teacher + item in last 12h)
+        const dupSince = new Date(Date.now() - 12 * 60 * 60 * 1000);
+        const dupFilter = {
+            creatorId: creator._id,
+            studentId,
+            reporterRole: 'student',
+            workflowStatus: { $in: ['open', 'awaiting_admin_final'] },
+            createdAt: { $gte: dupSince },
+            ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
+        };
+        const existingDup = await CreatorReport.exists(dupFilter);
+        if (existingDup) {
+            return res.status(429).json({
+                success: false,
+                message: 'You already have an active report under review for this item.',
+            });
+        }
+
+        const validCategories = [
+            'wrong_question',
+            'wrong_answer',
+            'exam_issue',
+            'coaching_conduct',
+            'payment_fraud',
+            'content_mismatch',
+            'missing_class',
+            'other',
+        ];
+        const cleanCategory = validCategories.includes(category) ? category : 'wrong_question';
+        const cleanSeverity = ['low', 'medium', 'high'].includes(severity)
+            ? severity
+            : ['payment_fraud', 'content_mismatch'].includes(cleanCategory)
+            ? 'high'
+            : 'medium';
+
+        const hasVerifiedEnrollment = Boolean(
+            await CreatorEnrollment.exists({
+                userId: studentId,
+                creatorId: creator._id,
+                ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
+            })
+        );
+
+        // Automatic Fraud Protection: hold linked unsettled ledger payouts if payment_fraud / mismatch / high severity
+        let heldLedgerIds = [];
+        if (hasVerifiedEnrollment && (cleanSeverity === 'high' || ['payment_fraud', 'content_mismatch'].includes(cleanCategory))) {
+            const unsettled = await CreatorEarningLedger.find({
+                creatorId: creator._id,
+                userId: studentId,
+                dispatchedStatus: { $in: ['locked', 'settling'] },
+                adminVerifyStatus: { $ne: 'held' },
+                ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
+            })
+                .select('_id')
+                .lean();
+            if (unsettled.length > 0) {
+                heldLedgerIds = unsettled.map((l) => l._id);
+                await CreatorEarningLedger.updateMany(
+                    { _id: { $in: heldLedgerIds } },
+                    {
+                        $set: {
+                            adminVerifyStatus: 'held',
+                            adminNote: `Auto-held by Fraud Shield pending ${cleanCategory.replace(/_/g, ' ')} review.`,
+                        },
+                    }
+                ).catch(() => {});
+            }
         }
 
         const report = await CreatorReport.create({
             creatorId: creator._id,
             creatorCode: creator.creatorCode,
             creatorChannelName: creator.channelName || creator.name || '',
+            reporterRole: 'student',
+            itemType: safeItemType,
+            itemId: resolvedItemId,
+            itemTitle: resolvedTitle.slice(0, 180),
             examId: exam?._id || null,
-            examTitle: exam?.title || '',
+            examTitle: exam?.title || resolvedTitle.slice(0, 180),
             questionId: String(questionId || '').trim(),
             questionText: String(questionText || '').trim().slice(0, 1000),
             studentId,
             studentName: req.user.name || 'Student',
             studentEmail: req.user.email || '',
-            category: ['wrong_question', 'wrong_answer', 'exam_issue', 'coaching_conduct', 'payment_fraud', 'other'].includes(category)
-                ? category
-                : 'wrong_question',
-            severity: ['low', 'medium', 'high'].includes(severity) ? severity : 'medium',
+            category: cleanCategory,
+            severity: cleanSeverity,
+            fraudFlags: {
+                escrowFreezeApplied: heldLedgerIds.length > 0,
+                heldLedgerIds,
+                hasVerifiedEnrollment,
+                studentAccessBlocked: false,
+            },
             description: cleanDesc.slice(0, 2000),
             workflowStatus: 'open',
         });
@@ -519,14 +625,100 @@ export async function appSubmitCreatorReport(req, res) {
             { $inc: { 'usage.totalReportsReceived': 1 } }
         ).catch(() => {});
 
+        void notifyTeacherActivity({
+            creatorId: creator._id,
+            type: 'report',
+            title: `Student Report: ${cleanCategory.replace(/_/g, ' ')}`,
+            message: `${req.user.name || 'A student'} filed a report${resolvedTitle ? ` on "${resolvedTitle}"` : ''}.${heldLedgerIds.length ? ' Linked settlement payout is auto-held until resolved.' : ''}`,
+            meta: { reportId: String(report._id), escrowFrozen: heldLedgerIds.length > 0 },
+        });
+
         return res.status(201).json({
             success: true,
-            message: `Report submitted to ${creator.channelName || 'the creator'} and AIPC Admin. Both will review it before final resolution.`,
+            message: heldLedgerIds.length
+                ? `Report submitted with Escrow Fraud Protection enabled! Linked teacher payout is held until AIPC Admin resolves it.`
+                : `Report submitted to ${creator.channelName || 'the teacher'} and AIPC Admin for dual review.`,
             report,
         });
     } catch (err) {
         console.error('❌ [APP CREATOR REPORT] error:', err);
         return res.status(400).json({ success: false, message: err?.message || 'Failed to submit report.' });
+    }
+}
+
+export async function teacherReportStudent(req, res) {
+    try {
+        const creatorId = req.creator._id;
+        const {
+            studentId,
+            studentName = 'Student',
+            category = 'student_piracy',
+            severity = 'high',
+            itemType = 'general',
+            itemId = null,
+            itemTitle = '',
+            description = '',
+            blockStudentAccess = false,
+        } = req.body || {};
+
+        const cleanStudentId = String(studentId || '').trim();
+        const cleanDesc = String(description || '').trim();
+        if (!cleanStudentId) {
+            return res.status(400).json({ success: false, message: 'Student ID is required.' });
+        }
+        if (cleanDesc.length < 5) {
+            return res.status(400).json({ success: false, message: 'Please describe the abuse/piracy issue (min 5 chars).' });
+        }
+
+        const safeCategory = ['student_piracy', 'student_abuse', 'payment_fraud', 'other'].includes(category)
+            ? category
+            : 'student_piracy';
+        const safeSeverity = ['low', 'medium', 'high'].includes(severity) ? severity : 'high';
+        const safeItemType = ['general', 'exam', 'playlist', 'class', 'material', 'payout'].includes(itemType)
+            ? itemType
+            : 'general';
+
+        let studentAccessBlocked = false;
+        if (blockStudentAccess) {
+            const delRes = await CreatorMembership.deleteOne({ creatorId, studentId: cleanStudentId });
+            studentAccessBlocked = delRes.deletedCount > 0 || true;
+        }
+
+        const report = await CreatorReport.create({
+            creatorId,
+            creatorCode: req.creator.creatorCode,
+            creatorChannelName: req.creator.channelName || req.creator.name || '',
+            reporterRole: 'teacher',
+            itemType: safeItemType,
+            itemId: mongoose.isValidObjectId(itemId) ? itemId : null,
+            itemTitle: String(itemTitle || '').trim().slice(0, 180),
+            studentId: cleanStudentId,
+            studentName: String(studentName || 'Student').trim().slice(0, 100),
+            category: safeCategory,
+            severity: safeSeverity,
+            fraudFlags: {
+                escrowFreezeApplied: false,
+                heldLedgerIds: [],
+                hasVerifiedEnrollment: Boolean(await CreatorEnrollment.exists({ creatorId, userId: cleanStudentId })),
+                studentAccessBlocked,
+            },
+            creatorStatus: 'disputed',
+            creatorNote: cleanDesc.slice(0, 1500),
+            creatorReviewedAt: new Date(),
+            creatorReviewedBy: req.creator.name || req.creator.channelName,
+            description: cleanDesc.slice(0, 2000),
+            workflowStatus: 'awaiting_admin_final',
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: studentAccessBlocked
+                ? 'Fraud/piracy report escalated to AIPC Admin & student removed from your classroom.'
+                : 'Fraud/piracy report submitted to AIPC Platform Admin for investigation.',
+            report,
+        });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: err?.message || 'Could not submit student report.' });
     }
 }
 
