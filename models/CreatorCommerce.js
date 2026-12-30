@@ -44,11 +44,15 @@ const creatorOrderSchema = new mongoose.Schema(
         grossAmountPaise: { type: Number, required: true, min: 100 },
         currency: { type: String, default: 'INR' },
         status: { type: String, enum: ['created', 'paid', 'failed'], default: 'created', index: true },
-        razorpayPaymentId: { type: String, default: null, sparse: true, unique: true },
+        razorpayPaymentId: { type: String },
         paidAt: { type: Date, default: null },
         source: { type: String, default: '' },
     },
     { timestamps: true }
+);
+creatorOrderSchema.index(
+    { razorpayPaymentId: 1 },
+    { unique: true, partialFilterExpression: { razorpayPaymentId: { $type: 'string', $gt: '' } } }
 );
 creatorOrderSchema.index({ userId: 1, itemType: 1, itemId: 1, status: 1 });
 creatorOrderSchema.index({ creatorId: 1, createdAt: -1 });
