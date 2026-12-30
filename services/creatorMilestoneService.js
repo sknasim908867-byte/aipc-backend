@@ -97,17 +97,40 @@ export function normalizeMonetizationConfig(raw = {}) {
     };
 }
 
+const MONETIZATION_CFG_CACHE_MS = 60_000;
+let _monetizationCfgCache = null; // { value, exp }
+let _discoverCatalogVersion = 0;
+
+export function invalidateMonetizationConfigCache() {
+    _monetizationCfgCache = null;
+}
+
+export function bumpDiscoverCatalogVersion() {
+    _discoverCatalogVersion += 1;
+    return _discoverCatalogVersion;
+}
+
+export function getDiscoverCatalogVersion() {
+    return _discoverCatalogVersion;
+}
+
 export async function getMonetizationConfig() {
+    const now = Date.now();
+    if (_monetizationCfgCache && _monetizationCfgCache.exp > now) {
+        return _monetizationCfgCache.value;
+    }
     const doc = await CreatorPlatformConfig.findOne({ key: 'default' }).select('monetization').lean();
     const raw = doc?.monetization || {};
     // Automatically migrate legacy placeholder 20% bronze/silver config if unmodified without rewards
     const looksLegacy =
         Array.isArray(raw?.milestoneTiers) &&
         raw.milestoneTiers.some((t) => t.id === 'bronze' && Number(t.rewardInr || 0) === 0);
-    if (looksLegacy && raw.withdrawalFeePct === undefined && raw.settlementDays === undefined) {
-        return normalizeMonetizationConfig(DEFAULT_MONETIZATION_CONFIG);
-    }
-    return normalizeMonetizationConfig(raw);
+    const resolved =
+        looksLegacy && raw.withdrawalFeePct === undefined && raw.settlementDays === undefined
+            ? normalizeMonetizationConfig(DEFAULT_MONETIZATION_CONFIG)
+            : normalizeMonetizationConfig(raw);
+    _monetizationCfgCache = { value: resolved, exp: now + MONETIZATION_CFG_CACHE_MS };
+    return resolved;
 }
 
 /**
@@ -313,8 +336,28 @@ export function calculateTargetProfitability(rawConfig = {}) {
  * Releases any Admin-verified ledger entries whose 30-day settlement hold has matured
  * (or force-settles specified IDs if triggered by Admin) and awards newly reached Zomato target bonuses.
  */
-export async function evaluateAndReleaseSettledEarnings({ creatorId, forceLedgerIds = [] } = {}) {
+const SETTLEMENT_CHECK_COOLDOWN_MS = 30_000;
+const _settlementCheckAt = new Map();
+
+export function invalidateSettlementCheckCooldown(creatorId) {
+    if (creatorId) _settlementCheckAt.delete(String(creatorId));
+}
+
+export async function evaluateAndReleaseSettledEarnings({ creatorId, forceLedgerIds = [], skipCooldown = false } = {}) {
     if (!creatorId) return { promotedToSettling: 0, releasedToAvailable: 0, unlockedTargets: [] };
+    const key = String(creatorId);
+    const nowMs = Date.now();
+    if (!skipCooldown && forceLedgerIds.length === 0) {
+        const last = _settlementCheckAt.get(key) || 0;
+        if (nowMs - last < SETTLEMENT_CHECK_COOLDOWN_MS) {
+            return { promotedToSettling: 0, releasedToAvailable: 0, unlockedTargets: [], cachedSkip: true };
+        }
+        if (_settlementCheckAt.size >= 500) {
+            const firstKey = _settlementCheckAt.keys().next().value;
+            if (firstKey) _settlementCheckAt.delete(firstKey);
+        }
+        _settlementCheckAt.set(key, nowMs);
+    }
     const now = new Date();
     const cfg = await getMonetizationConfig();
 
@@ -466,9 +509,15 @@ export async function evaluateAllDueSettlements() {
         $or: [{ settlementReleaseAt: null }, { settlementReleaseAt: { $lte: now } }],
     });
     let totalReleased = 0;
-    for (const cid of creatorIds) {
-        const res = await evaluateAndReleaseSettledEarnings({ creatorId: cid }).catch(() => null);
-        if (res) totalReleased += res.releasedToAvailable;
+    const CHUNK = 5;
+    for (let i = 0; i < creatorIds.length; i += CHUNK) {
+        const batch = creatorIds.slice(i, i + CHUNK);
+        const results = await Promise.all(
+            batch.map((cid) => evaluateAndReleaseSettledEarnings({ creatorId: cid, skipCooldown: true }).catch(() => null))
+        );
+        for (const res of results) {
+            if (res) totalReleased += res.releasedToAvailable;
+        }
     }
     return { creatorsChecked: creatorIds.length, totalReleased };
 }

@@ -27,6 +27,8 @@ const creatorEnrollmentSchema = new mongoose.Schema(
     { timestamps: true }
 );
 creatorEnrollmentSchema.index({ userId: 1, itemType: 1, itemId: 1 }, { unique: true });
+creatorEnrollmentSchema.index({ userId: 1, creatorId: 1 });
+creatorEnrollmentSchema.index({ creatorId: 1, itemType: 1 });
 
 const creatorOrderSchema = new mongoose.Schema(
     {
@@ -48,6 +50,8 @@ const creatorOrderSchema = new mongoose.Schema(
     },
     { timestamps: true }
 );
+creatorOrderSchema.index({ userId: 1, itemType: 1, itemId: 1, status: 1 });
+creatorOrderSchema.index({ creatorId: 1, createdAt: -1 });
 
 const creatorEarningLedgerSchema = new mongoose.Schema(
     {
@@ -96,6 +100,8 @@ const creatorEarningLedgerSchema = new mongoose.Schema(
 );
 creatorEarningLedgerSchema.index({ creatorId: 1, createdAt: -1 });
 creatorEarningLedgerSchema.index({ adminVerifyStatus: 1, dispatchedStatus: 1, settlementReleaseAt: 1 });
+creatorEarningLedgerSchema.index({ creatorId: 1, dispatchedStatus: 1, adminVerifyStatus: 1, settlementReleaseAt: 1 });
+creatorEarningLedgerSchema.index({ itemType: 1, itemId: 1, studentId: 1 });
 
 const creatorPayoutRequestSchema = new mongoose.Schema(
     {
@@ -131,6 +137,8 @@ const creatorPayoutRequestSchema = new mongoose.Schema(
     },
     { timestamps: true }
 );
+creatorPayoutRequestSchema.index({ creatorId: 1, createdAt: -1 });
+creatorPayoutRequestSchema.index({ status: 1, createdAt: -1 });
 
 const creatorActivityAlertSchema = new mongoose.Schema(
     {

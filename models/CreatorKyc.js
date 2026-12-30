@@ -60,4 +60,8 @@ const creatorKycSchema = new mongoose.Schema(
     { timestamps: true }
 );
 
+creatorKycSchema.index({ status: 1, submittedAt: -1 });
+creatorKycSchema.index({ creatorId: 1, submittedAt: -1 });
+creatorKycSchema.index({ userId: 1, submittedAt: -1 });
+
 export default mongoose.models.CreatorKyc || mongoose.model("CreatorKyc", creatorKycSchema);

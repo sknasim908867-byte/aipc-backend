@@ -53,5 +53,7 @@ const creatorClassSchema = new mongoose.Schema(
 
 creatorClassSchema.index({ creatorId: 1, status: 1, createdAt: -1 });
 creatorClassSchema.index({ creatorCode: 1, status: 1, createdAt: -1 });
+creatorClassSchema.index({ creatorId: 1, isFree: 1, status: 1 });
+creatorClassSchema.index({ status: 1, isFree: 1, priceInr: 1, enrolledCount: -1, createdAt: -1 });
 
 export default mongoose.models.CreatorClass || mongoose.model('CreatorClass', creatorClassSchema);

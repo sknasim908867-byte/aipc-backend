@@ -11,7 +11,12 @@ import CreatorReport from '../models/CreatorReport.js';
 import TeacherPlaylist from '../models/TeacherPlaylist.js';
 import CreatorClass from '../models/CreatorClass.js';
 import { CreatorEnrollment } from '../models/CreatorCommerce.js';
-import { getMonetizationConfig } from '../services/creatorMilestoneService.js';
+import {
+    bumpDiscoverCatalogVersion,
+    getDiscoverCatalogVersion,
+    getMonetizationConfig,
+} from '../services/creatorMilestoneService.js';
+import { invalidate as invalidateSuperCache } from '../middleware/superCache.js';
 import { parseQuestionsFromSpreadsheet } from '../utils/creatorSpreadsheetParser.js';
 import {
     assertCreatorCanPublish,
@@ -1257,45 +1262,64 @@ export async function getCreatorStudents(req, res) {
 // 📱 MOBILE APP APIs — STUDENT CREATOR'S HUB, LIVE EXAMS & INSTANT RANK
 // ======================================================================================
 
+const DISCOVER_CATALOG_TTL_MS = 20_000;
+let _discoverCatalogCache = null; // { ver, exp, data }
+
+async function getCachedDiscoverCatalog() {
+    const now = Date.now();
+    const ver = getDiscoverCatalogVersion();
+    if (_discoverCatalogCache && _discoverCatalogCache.ver === ver && _discoverCatalogCache.exp > now) {
+        return _discoverCatalogCache.data;
+    }
+    const [rawFeaturedCreators, priorityPlaylists, priorityClasses, priorityPaidExams] = await Promise.all([
+        Creator.find({ isActive: true, approvalStatus: { $ne: 'blocked' } })
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
+            .sort({ isVerified: -1, 'stats.totalPlaylists': -1, 'stats.totalAttempts': -1, createdAt: -1 })
+            .limit(30)
+            .lean(),
+        TeacherPlaylist.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
+            .select('title description subject examTag thumbnailUrl priceInr lessonsCount enrolledCount creatorCode creatorId')
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
+            .sort({ enrolledCount: -1, createdAt: -1 })
+            .limit(8)
+            .lean(),
+        CreatorClass.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
+            .select('title description subject examTag thumbnailUrl priceInr durationLabel enrolledCount creatorCode creatorId')
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
+            .sort({ enrolledCount: -1, createdAt: -1 })
+            .limit(6)
+            .lean(),
+        CreatorExam.find({ status: 'LIVE', isPaid: true, priceInr: { $gt: 0 } })
+            .select('title subject batchName priceInr totalQuestions durationMinutes creatorCode creatorId stats')
+            .populate('creatorId', CREATOR_BRANDING_SELECT)
+            .sort({ enrolledCount: -1, createdAt: -1 })
+            .limit(6)
+            .lean(),
+    ]);
+    const data = { rawFeaturedCreators, priorityPlaylists, priorityClasses, priorityPaidExams };
+    _discoverCatalogCache = { ver, exp: now + DISCOVER_CATALOG_TTL_MS, data };
+    return data;
+}
+
 export async function appDiscoverCreators(req, res) {
     try {
         const studentId = String(req.user.id || req.user._id);
 
-        const [memberships, rawFeaturedCreators, myResults, priorityPlaylists, priorityClasses, priorityPaidExams, myEnrollments] = await Promise.all([
+        const [memberships, catalog, myResults, myEnrollments] = await Promise.all([
             CreatorMembership.find({ studentId })
                 .sort({ joinedAt: -1 })
                 .lean(),
-            Creator.find({ isActive: true, approvalStatus: { $ne: 'blocked' } })
-                .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
-                .sort({ isVerified: -1, 'stats.totalPlaylists': -1, 'stats.totalAttempts': -1, createdAt: -1 })
-                .limit(30)
-                .lean(),
+            getCachedDiscoverCatalog(),
             CreatorExamResult.find({ studentId })
                 .select('examId creatorId creatorCode creatorBranding examTitle score totalMarks percentage rank totalParticipants submittedAt')
                 .populate('creatorId', CREATOR_BRANDING_SELECT)
                 .sort({ submittedAt: -1 })
                 .limit(15)
                 .lean(),
-            TeacherPlaylist.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
-                .select('title description subject examTag thumbnailUrl priceInr lessonsCount enrolledCount creatorCode creatorId')
-                .populate('creatorId', CREATOR_BRANDING_SELECT)
-                .sort({ enrolledCount: -1, createdAt: -1 })
-                .limit(8)
-                .lean(),
-            CreatorClass.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
-                .select('title description subject examTag thumbnailUrl priceInr durationLabel enrolledCount creatorCode creatorId')
-                .populate('creatorId', CREATOR_BRANDING_SELECT)
-                .sort({ enrolledCount: -1, createdAt: -1 })
-                .limit(6)
-                .lean(),
-            CreatorExam.find({ status: 'LIVE', isPaid: true, priceInr: { $gt: 0 } })
-                .select('title subject batchName priceInr totalQuestions durationMinutes creatorCode creatorId stats')
-                .populate('creatorId', CREATOR_BRANDING_SELECT)
-                .sort({ enrolledCount: -1, createdAt: -1 })
-                .limit(6)
-                .lean(),
             CreatorEnrollment.find({ userId: studentId }).select('itemType itemId').lean(),
         ]);
+
+        const { rawFeaturedCreators, priorityPlaylists, priorityClasses, priorityPaidExams } = catalog;
 
         const enrolledSet = new Set(myEnrollments.map((e) => `${e.itemType}:${String(e.itemId)}`));
         const paidTeacherBoostIds = new Set([
@@ -1316,12 +1340,18 @@ export async function appDiscoverCreators(req, res) {
             })
             .slice(0, 20);
 
+        const featuredById = new Map(rawFeaturedCreators.map((c) => [String(c._id), c]));
         const joinedCreatorIds = memberships.map((m) => m.creatorId);
-        const joinedCreators = joinedCreatorIds.length
-            ? await Creator.find({ _id: { $in: joinedCreatorIds }, isActive: true, approvalStatus: { $ne: 'blocked' } })
+        const missingJoinedIds = joinedCreatorIds.filter((id) => !featuredById.has(String(id)));
+        const fetchedMissing = missingJoinedIds.length
+            ? await Creator.find({ _id: { $in: missingJoinedIds }, isActive: true, approvalStatus: { $ne: 'blocked' } })
                   .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
                   .lean()
             : [];
+        const fetchedMap = new Map(fetchedMissing.map((c) => [String(c._id), c]));
+        const joinedCreators = joinedCreatorIds
+            .map((id) => featuredById.get(String(id)) || fetchedMap.get(String(id)))
+            .filter(Boolean);
 
         const enrichedRecentResults = myResults.map((r) => ({
             ...r,
@@ -1428,7 +1458,9 @@ export async function appJoinCreatorByCode(req, res) {
                 { $inc: { 'stats.totalStudents': 1 } }
             );
             void triggerWelcomeAutomation({ creator, student: req.user }).catch(() => {});
+            bumpDiscoverCatalogVersion();
         }
+        void invalidateSuperCache(`:uid:${studentId}`);
 
         const exams = await CreatorExam.find({
             creatorId: creator._id,

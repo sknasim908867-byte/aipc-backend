@@ -70,6 +70,8 @@ teacherPlaylistSchema.pre('save', function (next) {
 
 teacherPlaylistSchema.index({ creatorId: 1, status: 1, createdAt: -1 });
 teacherPlaylistSchema.index({ creatorCode: 1, status: 1, createdAt: -1 });
+teacherPlaylistSchema.index({ creatorId: 1, isFree: 1, status: 1 });
+teacherPlaylistSchema.index({ status: 1, isFree: 1, priceInr: 1, enrolledCount: -1, createdAt: -1 });
 
 export default mongoose.models.TeacherPlaylist ||
     mongoose.model('TeacherPlaylist', teacherPlaylistSchema);

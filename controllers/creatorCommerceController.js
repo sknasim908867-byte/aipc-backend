@@ -27,6 +27,7 @@ import {
 } from '../services/razorpayService.js';
 import {
     addBusinessDays,
+    bumpDiscoverCatalogVersion,
     calculateSaleSplit,
     calculateTargetProfitability,
     calculateWithdrawalSplit,
@@ -37,9 +38,12 @@ import {
     fetchYouTubePlaylistEntries,
     getMonetizationConfig,
     getTeacherMilestoneSnapshot,
+    invalidateMonetizationConfigCache,
+    invalidateSettlementCheckCooldown,
     normalizeMonetizationConfig,
     notifyTeacherActivity,
 } from '../services/creatorMilestoneService.js';
+import { invalidate as invalidateSuperCache } from '../middleware/superCache.js';
 import {
     deleteMaterialFromR2,
     fetchDecompressedMaterialFromR2,
@@ -251,6 +255,7 @@ export async function teacherCreatePlaylist(req, res) {
         });
 
         await Creator.updateOne({ _id: creatorId }, { $inc: { 'stats.totalPlaylists': 1 } }).catch(() => {});
+        bumpDiscoverCatalogVersion();
         return res.status(201).json({ success: true, item: doc });
     } catch (err) {
         console.error('[creatorCommerce] teacherCreatePlaylist:', err?.message);
@@ -1021,9 +1026,11 @@ export async function appGetCreatorContent(req, res) {
         const userId = getStudentId(req);
         const [playlists, classes, materials, enrollments] = await Promise.all([
             TeacherPlaylist.find({ creatorId: creator._id, status: 'published' })
+                .select('-lessons.youtubeUrl -lessons.youtubeVideoId')
                 .sort({ createdAt: -1 })
                 .lean(),
             CreatorClass.find({ creatorId: creator._id, status: 'published' })
+                .select('-youtubeUrl -youtubeVideoId')
                 .sort({ isLiveClass: -1, createdAt: -1 })
                 .lean(),
             CreatorMaterial.find({ creatorId: creator._id, status: 'published' })
@@ -1603,8 +1610,14 @@ export async function settlePaidCreatorOrder({ orderId, paymentId, source = 'ver
         });
     }
 
+    invalidateSettlementCheckCooldown(claimed.creatorId);
+    bumpDiscoverCatalogVersion();
+    if (claimed.userId) {
+        void invalidateSuperCache(`:uid:${String(claimed.userId)}`);
+    }
+
     if (immediateSettle) {
-        await evaluateAndReleaseSettledEarnings({ creatorId: claimed.creatorId }).catch(() => {});
+        await evaluateAndReleaseSettledEarnings({ creatorId: claimed.creatorId, skipCooldown: true }).catch(() => {});
     }
 
     return {
@@ -1798,6 +1811,7 @@ export async function adminVerifyLedgerEntry(req, res) {
             await evaluateAndReleaseSettledEarnings({
                 creatorId: prev.creatorId,
                 forceLedgerIds: forceSettleNow ? [prev._id] : [],
+                skipCooldown: true,
             });
             const after = await CreatorEarningLedger.findById(prev._id).lean();
             if (after?.dispatchedStatus === 'settling') {
@@ -1945,6 +1959,7 @@ export async function adminSaveMonetizationConfig(req, res) {
         ).select('monetization').lean();
 
         const savedCfg = normalizeMonetizationConfig(doc?.monetization || normalized);
+        invalidateMonetizationConfigCache();
         return res.json({
             success: true,
             config: savedCfg,

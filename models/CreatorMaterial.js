@@ -58,6 +58,7 @@ const creatorMaterialSchema = new mongoose.Schema(
 
 creatorMaterialSchema.index({ creatorId: 1, status: 1, createdAt: -1 });
 creatorMaterialSchema.index({ creatorCode: 1, status: 1, createdAt: -1 });
+creatorMaterialSchema.index({ creatorId: 1, isFree: 1, status: 1 });
 
 export default mongoose.models.CreatorMaterial ||
     mongoose.model('CreatorMaterial', creatorMaterialSchema);

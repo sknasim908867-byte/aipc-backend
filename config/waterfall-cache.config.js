@@ -83,20 +83,48 @@ export const NODE_SUPER_CACHE_PATHS = [
     },
     {
         path: "/api/v1/kbc/daily-bank",
-        ttl: 120,
+        ttl: 300,
         scope: "global",
-        cacheControl: "public, max-age=30, s-maxage=120, stale-while-revalidate=60",
+        cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=180",
         onlyRoot: false,
     },
     {
         path: "/api/kbc/daily-bank",
+        ttl: 300,
+        scope: "global",
+        cacheControl: "public, max-age=60, s-maxage=300, stale-while-revalidate=180",
+        onlyRoot: false,
+    },
+    {
+        path: "/api/v1/study-journey/config",
         ttl: 120,
         scope: "global",
-        cacheControl: "public, max-age=30, s-maxage=120, stale-while-revalidate=60",
+        cacheControl: "public, max-age=60, s-maxage=120, stale-while-revalidate=90",
+        onlyRoot: false,
+    },
+    {
+        path: "/api/study-journey/config",
+        ttl: 120,
+        scope: "global",
+        cacheControl: "public, max-age=60, s-maxage=120, stale-while-revalidate=90",
         onlyRoot: false,
     },
     {
         path: "/api/v1/kbc/daily-rank/leaderboard",
+        ttl: 30,
+        scope: "global",
+        cacheControl: "public, max-age=15, s-maxage=30, stale-while-revalidate=30",
+        onlyRoot: false,
+    },
+    {
+        path: "/api/v1/billing/offers",
+        ttl: 30,
+        scope: "global",
+        cacheControl: "public, max-age=15, s-maxage=30, stale-while-revalidate=30",
+        onlyRoot: false,
+    },
+    {
+        path: "/api/billing/offers",
         ttl: 30,
         scope: "global",
         cacheControl: "public, max-age=15, s-maxage=30, stale-while-revalidate=30",
@@ -132,7 +160,25 @@ export const NODE_SUPER_CACHE_PATHS = [
         },
     },
 
+    // ── Public Teacher Studio config (L0/L1/L2 ~1ms) ─────────────────────────
+    {
+        path: "/api/v1/creators/auth/config",
+        ttl: 300,
+        scope: "global",
+        cacheControl: "public, max-age=120, s-maxage=300, stale-while-revalidate=120",
+        onlyRoot: false,
+    },
+    {
+        path: "/api/creators/auth/config",
+        ttl: 300,
+        scope: "global",
+        cacheControl: "public, max-age=120, s-maxage=300, stale-while-revalidate=120",
+        onlyRoot: false,
+    },
+
     // ── Per-user hot polls (L2 + short L1; nginx bypasses when Authorization set) ─
+    { path: "/api/v1/creators/app/discover", ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
+    { path: "/api/creators/app/discover", ttl: 20, scope: "user", cacheControl: "private, max-age=10, stale-while-revalidate=30" },
     { path: "/api/v1/auth/verify-session", ttl: 45, scope: "user", cacheControl: "private, max-age=20, stale-while-revalidate=60" },
     { path: "/api/auth/verify-session", ttl: 45, scope: "user", cacheControl: "private, max-age=20, stale-while-revalidate=60" },
     { path: "/api/v1/social/notifications/count", ttl: 30, scope: "user", cacheControl: "private, max-age=15, stale-while-revalidate=45" },
