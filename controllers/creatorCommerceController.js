@@ -108,6 +108,16 @@ function parseLessonInput(raw = {}, idx = 0) {
     };
 }
 
+function redactSecretThumbnail(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return '';
+    // Redact raw YouTube thumbnail URLs in student payloads so unlisted video IDs never leak
+    if (/^https?:\/\/(img\.youtube\.com|i\.ytimg\.com)\/vi\//i.test(s)) {
+        return '';
+    }
+    return s;
+}
+
 function sanitizePlaylistForStudent(p, enrolledSet) {
     const rawLessons = Array.isArray(p.lessons) ? p.lessons : [];
     const hasAccess = Boolean(p.isFree) || enrolledSet.has(`playlist:${String(p._id)}`);
@@ -117,7 +127,7 @@ function sanitizePlaylistForStudent(p, enrolledSet) {
         creatorCode: p.creatorCode,
         title: p.title,
         description: p.description,
-        thumbnailUrl: p.thumbnailUrl,
+        thumbnailUrl: redactSecretThumbnail(p.thumbnailUrl),
         examTag: p.examTag,
         subject: p.subject,
         language: p.language,
@@ -137,7 +147,7 @@ function sanitizePlaylistForStudent(p, enrolledSet) {
             _id: l._id,
             title: l.title,
             description: l.description,
-            thumbnailUrl: l.thumbnailUrl,
+            thumbnailUrl: redactSecretThumbnail(l.thumbnailUrl),
             durationLabel: l.durationLabel,
             isPreviewFree: Boolean(l.isPreviewFree),
             sortOrder: l.sortOrder ?? idx,
@@ -1051,6 +1061,7 @@ export async function appGetCreatorContent(req, res) {
             classes: classes
                 .map((c) => ({
                     ...c,
+                    thumbnailUrl: redactSecretThumbnail(c.thumbnailUrl),
                     hasAccess: c.isFree || enrolledSet.has(`class:${String(c._id)}`),
                 }))
                 .sort((a, b) => Number(!a.isFree) === Number(!b.isFree) ? (b.enrolledCount || 0) - (a.enrolledCount || 0) : Number(!b.isFree) - Number(!a.isFree)),
@@ -1136,7 +1147,7 @@ export async function appGetPlaylistLessonAccess(req, res) {
                     _id: playlist._id,
                     title: playlist.title,
                     priceInr: playlist.priceInr,
-                    thumbnailUrl: playlist.thumbnailUrl,
+                    thumbnailUrl: redactSecretThumbnail(playlist.thumbnailUrl),
                 },
             });
         }
@@ -1234,7 +1245,7 @@ export async function appGetClassAccess(req, res) {
                     _id: cls._id,
                     title: cls.title,
                     priceInr: cls.priceInr,
-                    thumbnailUrl: cls.thumbnailUrl,
+                    thumbnailUrl: redactSecretThumbnail(cls.thumbnailUrl),
                 },
             });
         }
