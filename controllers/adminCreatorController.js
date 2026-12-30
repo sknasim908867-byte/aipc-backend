@@ -7,7 +7,10 @@ import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
 import CreatorReport from '../models/CreatorReport.js';
 import CreatorPlatformConfig, { DEFAULT_CREATOR_LIMITS } from '../models/CreatorPlatformConfig.js';
 import { CreatorEarningLedger } from '../models/CreatorCommerce.js';
-import { notifyTeacherActivity } from '../services/creatorMilestoneService.js';
+import {
+    evaluateAndReleaseSettledEarnings,
+    notifyTeacherActivity,
+} from '../services/creatorMilestoneService.js';
 import sendEmail from '../utils/sendEmail.js';
 import {
     buildCreatorQuotaSnapshot,
@@ -569,6 +572,10 @@ export async function finalizeAdminCreatorReport(req, res) {
             );
             report.fraudFlags.escrowFreezeApplied = false;
             await report.save();
+            await evaluateAndReleaseSettledEarnings({
+                creatorId: report.creatorId,
+                skipCooldown: true,
+            }).catch(() => {});
         }
 
         void notifyTeacherActivity({

@@ -572,7 +572,7 @@ export async function appSubmitCreatorReport(req, res) {
         if (hasVerifiedEnrollment && (cleanSeverity === 'high' || ['payment_fraud', 'content_mismatch'].includes(cleanCategory))) {
             const unsettled = await CreatorEarningLedger.find({
                 creatorId: creator._id,
-                userId: studentId,
+                studentId,
                 dispatchedStatus: { $in: ['locked', 'settling'] },
                 adminVerifyStatus: { $ne: 'held' },
                 ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
