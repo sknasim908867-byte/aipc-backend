@@ -1,8 +1,8 @@
 /**
  * =============================================================================
- * Teacher Monetization, Zomato-Style Targets (₹500 → ₹5,00,000),
+ * Teacher Monetization, Growth Milestone Targets (₹500 → ₹5,00,000),
  * 30-Day Settlement, 5% Withdrawal Fee, 16-20 Business Days SLA,
- * Free Tier Limits & Secret YouTube Guard Service
+ * Unlimited Free Playlists (Ad-Supported) & Secret YouTube Guard Service
  * =============================================================================
  * All monetary math uses integer PAISE (1 INR = 100 paise) — zero float drift.
  *
@@ -14,7 +14,7 @@
  *  • Minimum Withdrawal: ₹500 (after Admin KYC verification)
  *  • Withdrawal Fee: 5% on requested withdrawal amount
  *  • Payout Delivery SLA: 16–20 Business Days after Admin withdrawal verification
- *  • Zomato-Style Target Rewards (₹500 → ₹5,00,000): cumulative extra rewards = 2.00%
+ *  • Growth Milestone Bonus Rewards (₹500 → ₹5,00,000): cumulative extra rewards = 2.00%
  *    of target sales while AIPC collects 2% sale fee + 5% withdrawal fee (~6.76%),
  *    guaranteeing net company profit after all costs & rewards at every single tier!
  */
@@ -46,9 +46,9 @@ export const DEFAULT_MONETIZATION_CONFIG = Object.freeze({
     minPayoutInr: 500,
     payoutMinBusinessDays: 16,
     payoutMaxBusinessDays: 20,
-    freePlaylistLimit: 3,
-    freeVideosPerPlaylistLimit: 5,
-    freeClassLimit: 5,
+    freePlaylistLimit: 0, // 0 = Unlimited free playlists (student rewarded-ad supported)
+    freeVideosPerPlaylistLimit: 0, // 0 = Unlimited videos per free playlist
+    freeClassLimit: 0, // 0 = Unlimited free classes (ad-supported)
     freeMaterialLimit: 10,
     freeExamLimit: 10,
     autoVerifyPayments: false,
@@ -87,9 +87,9 @@ export function normalizeMonetizationConfig(raw = {}) {
         minPayoutInr: Math.max(100, Math.round(Number(raw?.minPayoutInr ?? 500))),
         payoutMinBusinessDays: minBiz,
         payoutMaxBusinessDays: maxBiz,
-        freePlaylistLimit: Math.max(0, Math.round(Number(raw?.freePlaylistLimit ?? 3))),
-        freeVideosPerPlaylistLimit: Math.max(1, Math.round(Number(raw?.freeVideosPerPlaylistLimit ?? 5))),
-        freeClassLimit: Math.max(0, Math.round(Number(raw?.freeClassLimit ?? 5))),
+        freePlaylistLimit: Math.max(0, Math.round(Number(raw?.freePlaylistLimit ?? 0))),
+        freeVideosPerPlaylistLimit: Math.max(0, Math.round(Number(raw?.freeVideosPerPlaylistLimit ?? 0))),
+        freeClassLimit: Math.max(0, Math.round(Number(raw?.freeClassLimit ?? 0))),
         freeMaterialLimit: Math.max(0, Math.round(Number(raw?.freeMaterialLimit ?? 10))),
         freeExamLimit: Math.max(0, Math.round(Number(raw?.freeExamLimit ?? 10))),
         autoVerifyPayments: Boolean(raw?.autoVerifyPayments),
@@ -281,7 +281,7 @@ export function calculateWithdrawalSplit({ amountPaise, monetizationConfig = {} 
 }
 
 /**
- * Company Profitability Audit across all Zomato Target Tiers (₹500 → ₹5,00,000).
+ * Company Profitability Audit across all Growth Milestone Tiers (₹500 → ₹5,00,000).
  * Ensures AIPC stays strictly profitable after Razorpay, GST, Target Rewards, and Ops buffer.
  */
 export function calculateTargetProfitability(rawConfig = {}) {
@@ -334,7 +334,7 @@ export function calculateTargetProfitability(rawConfig = {}) {
 
 /**
  * Releases any Admin-verified ledger entries whose 30-day settlement hold has matured
- * (or force-settles specified IDs if triggered by Admin) and awards newly reached Zomato target bonuses.
+ * (or force-settles specified IDs if triggered by Admin) and awards newly reached Milestone bonus rewards.
  */
 const SETTLEMENT_CHECK_COOLDOWN_MS = 30_000;
 const _settlementCheckAt = new Map();
@@ -453,7 +453,7 @@ export async function evaluateAndReleaseSettledEarnings({ creatorId, forceLedger
         });
     }
 
-    // 3. Evaluate Zomato-style target rewards against verified & settled gross sales
+    // 3. Evaluate Milestone bonus rewards against verified & settled gross sales
     const creator = await Creator.findById(creatorId)
         .select('wallet.settledGrossSalesPaise wallet.claimedTargetIds')
         .lean();

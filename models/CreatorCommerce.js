@@ -149,7 +149,7 @@ const creatorActivityAlertSchema = new mongoose.Schema(
         creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Creator', required: true, index: true },
         type: {
             type: String,
-            enum: ['playlist', 'new_student', 'sale', 'doubt', 'payout', 'milestone', 'kyc', 'settlement'],
+            enum: ['playlist', 'new_student', 'sale', 'doubt', 'payout', 'milestone', 'kyc', 'settlement', 'report'],
             required: true,
             index: true,
         },
@@ -161,6 +161,25 @@ const creatorActivityAlertSchema = new mongoose.Schema(
     { timestamps: true }
 );
 creatorActivityAlertSchema.index({ creatorId: 1, createdAt: -1 });
+
+const creatorContentViewSchema = new mongoose.Schema(
+    {
+        creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Creator', required: true, index: true },
+        itemType: { type: String, enum: ['playlist', 'class', 'material'], required: true },
+        itemId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
+        itemTitle: { type: String, default: '', maxlength: 180 },
+        userId: { type: String, required: true, index: true },
+        viewerName: { type: String, default: 'Student', maxlength: 60 },
+        isFree: { type: Boolean, default: true, index: true },
+        viewCount: { type: Number, default: 1, min: 1 },
+        firstViewedAt: { type: Date, default: Date.now },
+        lastViewedAt: { type: Date, default: Date.now, index: true },
+    },
+    { timestamps: true }
+);
+creatorContentViewSchema.index({ itemType: 1, itemId: 1, userId: 1 }, { unique: true });
+creatorContentViewSchema.index({ creatorId: 1, lastViewedAt: -1 });
+creatorContentViewSchema.index({ creatorId: 1, isFree: 1, lastViewedAt: -1 });
 
 export const CreatorEnrollment =
     mongoose.models.CreatorEnrollment ||
@@ -181,3 +200,7 @@ export const CreatorPayoutRequest =
 export const CreatorActivityAlert =
     mongoose.models.CreatorActivityAlert ||
     mongoose.model('CreatorActivityAlert', creatorActivityAlertSchema);
+
+export const CreatorContentView =
+    mongoose.models.CreatorContentView ||
+    mongoose.model('CreatorContentView', creatorContentViewSchema);

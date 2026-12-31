@@ -93,6 +93,7 @@ import {
     teacherDeleteMaterial,
     teacherStreamMaterial,
     teacherGetMonetizationOverview,
+    teacherGetEngagementAnalytics,
     teacherMarkAlertsRead,
     teacherUpdatePayoutSchedule,
     teacherRequestPayout,
@@ -238,7 +239,8 @@ router.post('/materials', protectCreator, handleMaterialUpload, teacherUploadMat
 router.delete('/materials/:id', protectCreator, teacherDeleteMaterial);
 router.get('/materials/:id/stream', protectCreator, teacherStreamMaterial);
 
-// ── Zomato Targets, 30-Day Settlement Wallet, Calculator & Withdrawals ────────
+// ── Growth Milestones, Analytics, 30-Day Wallet, Calculator & Withdrawals ────
+router.get('/analytics/engagement', protectCreator, teacherGetEngagementAnalytics);
 router.get('/monetization', protectCreator, teacherGetMonetizationOverview);
 router.get('/monetization/preview-split', protectCreator, teacherPreviewFeeSplit);
 router.post('/monetization/alerts/read', protectCreator, teacherMarkAlertsRead);

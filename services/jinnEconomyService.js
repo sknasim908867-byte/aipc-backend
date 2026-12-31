@@ -563,11 +563,13 @@ export function isAiMcqFreeForAll() {
     return String(process.env.AI_MCQ_FREE_FOR_ALL ?? "false").toLowerCase() === "true";
 }
 
+export const AI_MCQ_DAILY_FREE_LIMIT = Math.max(0, parseInt(process.env.AI_MCQ_DAILY_FREE_LIMIT || "5", 10) || 5);
+
 export function computeAiMcqSilverCostForUsage(requestedQuestions, freeUsedToday) {
     if (isAiMcqFreeForAll()) return 0;
     const questionCount = clampAiMcqQuestionCount(requestedQuestions);
-    const alreadyUsed = Math.max(0, Math.min(10, Number(freeUsedToday) || 0));
-    const remainingFree = Math.max(0, 10 - alreadyUsed);
+    const alreadyUsed = Math.max(0, Math.min(AI_MCQ_DAILY_FREE_LIMIT, Number(freeUsedToday) || 0));
+    const remainingFree = Math.max(0, AI_MCQ_DAILY_FREE_LIMIT - alreadyUsed);
     const freeThisRequest = Math.min(questionCount, remainingFree);
     const chargeable = questionCount - freeThisRequest;
     return Math.max(0, Math.ceil(chargeable * (10 / 15)));
@@ -593,12 +595,12 @@ export function computeMaxAffordableAiMcqQuestions(silver, gold, freeUsedToday) 
             reason: "free_for_all",
         };
     }
-    const freeUsed = Math.max(0, Math.min(10, toFiniteNumber(freeUsedToday, 0)));
+    const freeUsed = Math.max(0, Math.min(AI_MCQ_DAILY_FREE_LIMIT, toFiniteNumber(freeUsedToday, 0)));
     const goldBal = Math.max(0, toFiniteNumber(gold, 0));
     const totalSilverEquiv = computeAiMcqTotalSilverEquivalent(silver, goldBal);
 
     if (goldBal < 1) {
-        const freeRemaining = Math.max(0, 10 - freeUsed);
+        const freeRemaining = Math.max(0, AI_MCQ_DAILY_FREE_LIMIT - freeUsed);
         let maxFreeOnly = 0;
         for (let q = AI_MCQ_MAX_QUESTIONS; q >= AI_MCQ_MIN_QUESTIONS; q -= 1) {
             if (computeAiMcqSilverCostForUsage(q, freeUsed) === 0) {
@@ -637,7 +639,7 @@ export function computeMaxAffordableAiMcqQuestions(silver, gold, freeUsedToday) 
         maxQuestions: maxQ,
         minQuestions: AI_MCQ_MIN_QUESTIONS,
         totalSilverEquivalent: totalSilverEquiv,
-        freeRemainingToday: Math.max(0, 10 - freeUsed),
+        freeRemainingToday: Math.max(0, AI_MCQ_DAILY_FREE_LIMIT - freeUsed),
         reason: maxQ >= AI_MCQ_MIN_QUESTIONS ? "ok" : "insufficient_coins",
     };
 }
@@ -687,7 +689,7 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
     const freeUsedToday =
         preview?.aiMcqDaily?.ymd === day ? toFiniteNumber(preview.aiMcqDaily.freeUsed, 0) : 0;
     const serverCost = computeAiMcqSilverCostForUsage(reqCount, freeUsedToday);
-    const freeThisRequest = Math.min(reqCount, Math.max(0, 10 - freeUsedToday));
+    const freeThisRequest = Math.min(reqCount, Math.max(0, AI_MCQ_DAILY_FREE_LIMIT - freeUsedToday));
     const silverBal = getSilver(preview);
     const goldBal = getGold(preview);
     const totalSilverEquiv = computeAiMcqTotalSilverEquivalent(silverBal, goldBal);
@@ -717,7 +719,7 @@ export async function reserveAiMcqGeneration(userId, requestedQuestions, ymd) {
         goldBalance: { $gte: goldDeduct },
         $or: [
             { "aiMcqDaily.ymd": { $ne: day } },
-            { "aiMcqDaily.freeUsed": { $lte: 10 - freeThisRequest } },
+            { "aiMcqDaily.freeUsed": { $lte: AI_MCQ_DAILY_FREE_LIMIT - freeThisRequest } },
         ],
         $expr: {
             $gte: [

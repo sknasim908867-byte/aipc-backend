@@ -1,8 +1,8 @@
 /**
  * =============================================================================
  * Teacher Playlists (Secret No-Copy YouTube), Special Classes, Gzip R2 Notes,
- * Paid Mock Exams, Zomato-Style Targets (₹500 → ₹5,00,000), 30-Day Settlement,
- * 5% Withdrawal Fee, 16-20 Business Day Payouts & Admin Verification
+ * Paid Mock Exams, Growth Milestone Targets (₹500 → ₹5,00,000), 30-Day Settlement,
+ * 5% Withdrawal Fee, 16-20 Business Day Payouts, Unlimited Free Playlists & Engagement Analytics
  * =============================================================================
  */
 
@@ -16,6 +16,7 @@ import CreatorPlatformConfig from '../models/CreatorPlatformConfig.js';
 import TeacherPlaylist from '../models/TeacherPlaylist.js';
 import {
     CreatorActivityAlert,
+    CreatorContentView,
     CreatorEarningLedger,
     CreatorEnrollment,
     CreatorOrder,
@@ -820,8 +821,176 @@ export async function teacherStreamMaterial(req, res) {
 }
 
 // =============================================================================
-// 3. TEACHER PORTAL — ZOMATO TARGETS, 30-DAY SETTLEMENT, WALLET & PAYOUTS
+// 3. TEACHER PORTAL — GROWTH MILESTONES, 30-DAY SETTLEMENT, WALLET & PAYOUTS
 // =============================================================================
+
+function recordContentView({ creatorId, itemType, itemId, itemTitle, userId, viewerName, isFree }) {
+    if (!creatorId || !itemType || !itemId || !userId) return;
+    const now = new Date();
+    CreatorContentView.updateOne(
+        { itemType, itemId, userId: String(userId) },
+        {
+            $set: {
+                creatorId,
+                itemTitle: String(itemTitle || '').slice(0, 180),
+                viewerName: String(viewerName || 'Student').slice(0, 60),
+                isFree: Boolean(isFree),
+                lastViewedAt: now,
+            },
+            $inc: { viewCount: 1 },
+            $setOnInsert: { firstViewedAt: now },
+        },
+        { upsert: true }
+    ).catch(() => {});
+}
+
+export async function teacherGetEngagementAnalytics(req, res) {
+    try {
+        const creatorId = getCreatorId(req);
+        const since14d = new Date(Date.now() - 13 * 86_400_000);
+        since14d.setHours(0, 0, 0, 0);
+
+        const [
+            viewSummaryAgg,
+            dailyAgg,
+            topPlaylists,
+            topClasses,
+            topMaterials,
+            recentViewers,
+            totalStudents,
+            paidEnrollments,
+        ] = await Promise.all([
+            CreatorContentView.aggregate([
+                { $match: { creatorId } },
+                {
+                    $group: {
+                        _id: null,
+                        totalViews: { $sum: '$viewCount' },
+                        uniqueViewerIds: { $addToSet: '$userId' },
+                        repeatViewsCount: { $sum: { $cond: [{ $gt: ['$viewCount', 1] }, 1, 0] } },
+                        freeViews: { $sum: { $cond: ['$isFree', '$viewCount', 0] } },
+                        paidViews: { $sum: { $cond: ['$isFree', 0, '$viewCount'] } },
+                        contentPairs: { $sum: 1 },
+                    },
+                },
+            ]),
+            CreatorContentView.aggregate([
+                { $match: { creatorId, lastViewedAt: { $gte: since14d } } },
+                {
+                    $group: {
+                        _id: { $dateToString: { format: '%Y-%m-%d', date: '$lastViewedAt' } },
+                        views: { $sum: '$viewCount' },
+                        learners: { $addToSet: '$userId' },
+                    },
+                },
+                { $sort: { _id: 1 } },
+            ]),
+            TeacherPlaylist.find({ creatorId, status: { $ne: 'archived' } })
+                .select('title subject isFree priceInr viewsCount enrolledCount doubtCount lessonsCount')
+                .sort({ viewsCount: -1, enrolledCount: -1 })
+                .limit(8)
+                .lean(),
+            CreatorClass.find({ creatorId, status: { $ne: 'archived' } })
+                .select('title subject isFree priceInr viewsCount enrolledCount doubtCount')
+                .sort({ viewsCount: -1, enrolledCount: -1 })
+                .limit(6)
+                .lean(),
+            CreatorMaterial.find({ creatorId, status: 'published' })
+                .select('title subject isFree priceInr viewCount enrolledCount')
+                .sort({ viewCount: -1, enrolledCount: -1 })
+                .limit(6)
+                .lean(),
+            CreatorContentView.find({ creatorId })
+                .select('itemType itemTitle viewerName isFree viewCount lastViewedAt')
+                .sort({ lastViewedAt: -1 })
+                .limit(20)
+                .lean(),
+            Creator.findById(creatorId).select('stats').lean(),
+            CreatorEnrollment.countDocuments({ creatorId }),
+        ]);
+
+        const vs = viewSummaryAgg[0] || {
+            totalViews: 0,
+            uniqueViewerIds: [],
+            repeatViewsCount: 0,
+            freeViews: 0,
+            paidViews: 0,
+            contentPairs: 0,
+        };
+        const uniqueViewers = Array.isArray(vs.uniqueViewerIds) ? vs.uniqueViewerIds.length : 0;
+        const catalogViewsSum =
+            topPlaylists.reduce((a, p) => a + (p.viewsCount || 0), 0) +
+            topClasses.reduce((a, c) => a + (c.viewsCount || 0), 0) +
+            topMaterials.reduce((a, m) => a + (m.viewCount || 0), 0);
+        const totalViews = Math.max(vs.totalViews || 0, catalogViewsSum);
+        const totalDoubts =
+            topPlaylists.reduce((a, p) => a + (p.doubtCount || 0), 0) +
+            topClasses.reduce((a, c) => a + (c.doubtCount || 0), 0);
+        const avgViewsPerViewer = uniqueViewers > 0 ? Math.round((totalViews / uniqueViewers) * 10) / 10 : 0;
+        const studentBase = Math.max(totalStudents?.stats?.totalStudents || 0, uniqueViewers, 1);
+        const repeatPct = vs.contentPairs > 0 ? Math.round((vs.repeatViewsCount / vs.contentPairs) * 100) : 0;
+        const conversionRatePct = Math.round((paidEnrollments / studentBase) * 1000) / 10;
+
+        // Motivation score (0–100) combining reach, repeat engagement, doubts & conversions
+        const engagementScore = Math.min(
+            100,
+            Math.round(
+                Math.min(35, uniqueViewers * 3) +
+                Math.min(25, avgViewsPerViewer * 8) +
+                Math.min(20, totalDoubts * 2) +
+                Math.min(20, conversionRatePct * 2)
+            )
+        );
+
+        const dailyMap = new Map(
+            dailyAgg.map((d) => [d._id, { date: d._id, views: d.views || 0, uniqueViewers: d.learners?.length || 0 }])
+        );
+        const dailyTrend = [];
+        for (let i = 13; i >= 0; i--) {
+            const dt = new Date(Date.now() - i * 86_400_000);
+            const key = dt.toISOString().slice(0, 10);
+            const label = dt.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+            const hit = dailyMap.get(key);
+            dailyTrend.push({
+                date: label,
+                views: hit?.views || 0,
+                uniqueViewers: hit?.uniqueViewers || 0,
+            });
+        }
+
+        return res.json({
+            success: true,
+            totals: {
+                totalViews,
+                uniqueViewers,
+                repeatLearners: vs.repeatViewsCount || 0,
+                repeatPct,
+                avgViewsPerViewer,
+                freeViews: vs.freeViews || 0,
+                paidViews: vs.paidViews || 0,
+                totalDoubts,
+                totalEnrollments: paidEnrollments,
+                conversionRatePct,
+                engagementScore,
+            },
+            topPlaylists,
+            topClasses,
+            topMaterials,
+            dailyTrend,
+            recentViewers: recentViewers.map((v) => ({
+                itemType: v.itemType,
+                itemTitle: v.itemTitle,
+                viewerName: v.viewerName ? `${String(v.viewerName).slice(0, 2)}***` : 'Student',
+                isFree: Boolean(v.isFree),
+                viewCount: v.viewCount || 1,
+                lastViewedAt: v.lastViewedAt,
+            })),
+        });
+    } catch (err) {
+        console.error('[creatorCommerce] teacherGetEngagementAnalytics:', err?.message);
+        return res.status(500).json({ success: false, message: 'Could not load engagement analytics.' });
+    }
+}
 
 export async function teacherGetMonetizationOverview(req, res) {
     try {
@@ -1158,6 +1327,15 @@ export async function appGetPlaylistLessonAccess(req, res) {
         ).catch(() => {});
 
         const student = getStudentDisplay(req);
+        recordContentView({
+            creatorId: playlist.creatorId?._id || playlist.creatorId,
+            itemType: 'playlist',
+            itemId: playlist._id,
+            itemTitle: playlist.title,
+            userId,
+            viewerName: student.name,
+            isFree: Boolean(playlist.isFree),
+        });
         res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
         return res.json({
             success: true,
@@ -1257,6 +1435,15 @@ export async function appGetClassAccess(req, res) {
             .lean();
 
         const student = getStudentDisplay(req);
+        recordContentView({
+            creatorId: cls.creatorId?._id || cls.creatorId,
+            itemType: 'class',
+            itemId: cls._id,
+            itemTitle: cls.title,
+            userId,
+            viewerName: student.name,
+            isFree: Boolean(cls.isFree),
+        });
         res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
         return res.json({
             success: true,
@@ -1352,7 +1539,7 @@ export async function appStreamMaterialPdf(req, res) {
     try {
         if (!isValidObjectId(req.params.materialId)) return res.status(400).json({ success: false, message: 'Invalid material ID.' });
         const mat = await CreatorMaterial.findById(req.params.materialId)
-            .select('+r2Key title isFree priceInr status mimeType')
+            .select('+r2Key creatorId title isFree priceInr status mimeType')
             .lean();
         if (!mat || mat.status !== 'published') return res.status(404).json({ success: false, message: 'Note not found.' });
 
@@ -1364,6 +1551,16 @@ export async function appStreamMaterialPdf(req, res) {
 
         const { buffer, contentType } = await fetchDecompressedMaterialFromR2(mat.r2Key);
         await CreatorMaterial.updateOne({ _id: mat._id }, { $inc: { viewCount: 1 } }).catch(() => {});
+        const student = getStudentDisplay(req);
+        recordContentView({
+            creatorId: mat.creatorId,
+            itemType: 'material',
+            itemId: mat._id,
+            itemTitle: mat.title,
+            userId,
+            viewerName: student.name,
+            isFree: Boolean(mat.isFree),
+        });
 
         res.setHeader('Content-Type', mat.mimeType || contentType || 'application/pdf');
         res.setHeader('Content-Disposition', 'inline; filename="aipc-protected-note.pdf"');
