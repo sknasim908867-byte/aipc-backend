@@ -305,18 +305,17 @@ const decompressFromCache = async (str) => {
 // ========================================================================================================
 
 const invalidateBankCache = async (bankId) => {
+    invalidateSuperCache("/banks").catch(() => {});
     if (!redis || redis.status !== 'ready') {
-        invalidateSuperCache("/banks").catch(() => {});
         return;
     }
     try {
         if (bankId) {
-            // Fetch the current detail version so we can construct the exact versioned key
+            // Bump detail-version so per-user/per-scope keys (`v{ver}_{id}_{uid}_{scope}`) invalidate cleanly in O(1).
+            await redis.incr('aipc_bank_detail_version').catch(() => {});
             const detailVersion = await redis.get('aipc_bank_detail_version').catch(() => "1") || "1";
             const keys = [
-                // Versioned self-study key used by getBankById
                 getCacheKey('bank', `v${detailVersion}_${bankId}`, 'self-study'),
-                // Legacy unversioned keys (kept for backward compat during rolling deploy)
                 getCacheKey('bank', bankId, 'student'),
                 getCacheKey('bank', bankId, 'admin'),
                 getCacheKey('bank', bankId, 'self-study'),

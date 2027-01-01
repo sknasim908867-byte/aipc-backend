@@ -3,7 +3,11 @@ import CreatorExam from '../models/CreatorExam.js';
 import CreatorExamResult from '../models/CreatorExamResult.js';
 import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
 import CreatorEvent from '../models/CreatorEvent.js';
+import CreatorMessage from '../models/CreatorMessage.js';
 import CreatorAutomation, { CreatorAutomationLog } from '../models/CreatorAutomation.js';
+import { CreatorEarningLedger, CreatorEnrollment } from '../models/CreatorCommerce.js';
+import User from '../models/userModel.js';
+import mongoose from 'mongoose';
 import {
     assertCreatorCanPublish,
     consumePushQuota,
@@ -147,6 +151,38 @@ export async function triggerExamResultAutomation({ creator, exam, student, resu
             targetCount: 1,
             pushSentCount: msg?.pushSent ? 1 : 0,
         });
+
+        // Remedial low-score nudge (when student needs extra support)
+        const lowRule = auto?.autoLowScoreNudge;
+        const pct = Number(result.percentage || 0);
+        if (lowRule?.enabled && pct < Number(lowRule.thresholdPct || 45)) {
+            const nudgeMsg = await sendPersonalCreatorMessage({
+                creator,
+                studentId: String(student._id || student.id),
+                studentName: student.name || 'Student',
+                studentEmail: student.email || '',
+                subject: lowRule.subject || 'Keep practicing — we can help!',
+                body: applyTemplate(lowRule.message, {
+                    studentName: student.name || 'Student',
+                    orgName,
+                    examTitle: exam.title,
+                    score: `${result.score}/${result.totalMarks} (${pct}%)`,
+                    rank: result.rank || '-',
+                }),
+                type: 'nudge',
+                examId: exam._id,
+                senderRole: 'automation',
+                sendPush: Boolean(lowRule.sendPush),
+                sentBy: 'Automation',
+            });
+            await logAutomation({
+                creator,
+                ruleKey: 'autoLowScoreNudge',
+                triggerSummary: `Low-score nudge (${pct}%) in ${exam.title}`,
+                targetCount: 1,
+                pushSentCount: nudgeMsg?.pushSent ? 1 : 0,
+            });
+        }
     } catch (err) {
         await logAutomation({
             creator,
@@ -156,6 +192,213 @@ export async function triggerExamResultAutomation({ creator, exam, student, resu
             details: err?.message || '',
         });
     }
+}
+
+/**
+ * Computes scalable indexed segment counts for Teacher Automation targeting (safe for lakhs of students).
+ */
+export async function getCreatorAutomationSegments(creatorId) {
+    const oid = new mongoose.Types.ObjectId(creatorId);
+    const cutoff7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+
+    const [totalMembers, paidEnrollIds, paidLedgerIds, resultStats, activeIds7d] = await Promise.all([
+        CreatorMembership.countDocuments({ creatorId: oid }),
+        CreatorEnrollment.distinct('userId', { creatorId: oid }),
+        CreatorEarningLedger.distinct('userId', { creatorId: oid }),
+        CreatorExamResult.aggregate([
+            { $match: { creatorId: oid } },
+            {
+                $group: {
+                    _id: '$studentId',
+                    avgPct: { $avg: '$percentage' },
+                    attempts: { $sum: 1 },
+                },
+            },
+            {
+                $group: {
+                    _id: null,
+                    toppers: { $sum: { $cond: [{ $gte: ['$avgPct', 75] }, 1, 0] } },
+                    needsHelp: { $sum: { $cond: [{ $lt: ['$avgPct', 45] }, 1, 0] } },
+                    attemptedStudents: { $sum: 1 },
+                },
+            },
+        ]),
+        CreatorExamResult.distinct('studentId', { creatorId: oid, submittedAt: { $gte: cutoff7d } }),
+    ]);
+
+    const paidSet = new Set([...paidEnrollIds.map(String), ...paidLedgerIds.map(String)]);
+    const paidCount = paidSet.size;
+    const freeOnlyCount = Math.max(0, totalMembers - paidCount);
+    const rs = resultStats[0] || { toppers: 0, needsHelp: 0, attemptedStudents: 0 };
+    const inactive7d = Math.max(0, totalMembers - activeIds7d.length);
+
+    return {
+        all: totalMembers,
+        paid: paidCount,
+        freeOnly: freeOnlyCount,
+        toppers: rs.toppers || 0,
+        needsHelp: rs.needsHelp || 0,
+        inactive7d,
+        attemptedStudents: rs.attemptedStudents || 0,
+    };
+}
+
+/**
+ * Scale-ready Question-Set → Automation trigger.
+ * Uses chunked bulk insertMany (200 rows/batch) so large cohorts never overwhelm 1GB VPS RAM.
+ */
+export async function triggerExamAutomationAction({
+    creator,
+    exam,
+    action = 'announce_live',
+    targetSegment = 'all',
+    customMessage = '',
+    sendPush = false,
+}) {
+    const oid = new mongoose.Types.ObjectId(creator._id);
+    const orgName = creator.channelName || creator.name || 'Institute';
+    const config = await getCreatorPlatformConfig();
+
+    const defaultTemplates = {
+        announce_live: {
+            subject: `Mock Test LIVE: ${exam.title}`,
+            body: `Hi {{studentName}}, "${exam.title}" (${exam.totalQuestions || 0} Qs · ${exam.durationMinutes || 30} min) is live at ${orgName}. Attempt now to lock your rank!`,
+            type: 'exam',
+        },
+        send_reminder: {
+            subject: `Reminder: Attempt ${exam.title}`,
+            body: `Hi {{studentName}}, don't miss "${exam.title}" at ${orgName}. Open Creator's Hub and finish your test to see your detailed rank & solutions.`,
+            type: 'reminder',
+        },
+        congrats_toppers: {
+            subject: `Congrats Topper — ${exam.title}!`,
+            body: `Amazing work {{studentName}}! You are among the top performers in "${exam.title}" at ${orgName}. Keep your streak going!`,
+            type: 'result',
+        },
+        nudge_low_scorers: {
+            subject: `Improve your score in ${exam.title}`,
+            body: `Hi {{studentName}}, review the step-by-step solutions for "${exam.title}" at ${orgName} and practice weak topics to climb the leaderboard!`,
+            type: 'nudge',
+        },
+        followup_free_students: {
+            subject: `Upgrade for Full Mock Series — ${exam.title}`,
+            body: `Hi {{studentName}}, loved our free tests at ${orgName}? Unlock paid playlists, ad-free classes, and full ranked mock tests to boost your preparation!`,
+            type: 'nudge',
+        },
+    };
+    const tpl = defaultTemplates[action] || defaultTemplates.announce_live;
+    const messageBody = String(customMessage || '').trim() || tpl.body;
+
+    // Resolve audience student IDs using indexed queries
+    let targetIds = [];
+    if (targetSegment === 'toppers' || targetSegment === 'needs_help') {
+        const cond = targetSegment === 'toppers' ? { $gte: 75 } : { $lt: 45 };
+        const rows = await CreatorExamResult.aggregate([
+            { $match: { creatorId: oid, examId: exam._id } },
+            { $group: { _id: '$studentId', avgPct: { $avg: '$percentage' } } },
+            { $match: { avgPct: cond } },
+            { $limit: 5000 },
+        ]);
+        targetIds = rows.map((r) => String(r._id));
+    } else if (targetSegment === 'unattempted') {
+        const [allIds, attemptedIds] = await Promise.all([
+            CreatorMembership.find({ creatorId: oid }).select('studentId').limit(5000).lean(),
+            CreatorExamResult.distinct('studentId', { creatorId: oid, examId: exam._id }),
+        ]);
+        const done = new Set(attemptedIds.map(String));
+        targetIds = allIds.map((m) => String(m.studentId)).filter((id) => !done.has(id));
+    } else if (targetSegment === 'free_only' || targetSegment === 'paid') {
+        const [allIds, paidEnroll, paidLedger] = await Promise.all([
+            CreatorMembership.find({ creatorId: oid }).select('studentId').limit(5000).lean(),
+            CreatorEnrollment.distinct('userId', { creatorId: oid }),
+            CreatorEarningLedger.distinct('userId', { creatorId: oid }),
+        ]);
+        const paidSet = new Set([...paidEnroll.map(String), ...paidLedger.map(String)]);
+        targetIds =
+            targetSegment === 'paid'
+                ? [...paidSet].slice(0, 5000)
+                : allIds.map((m) => String(m.studentId)).filter((id) => !paidSet.has(id));
+    } else {
+        const rows = await CreatorMembership.find({ creatorId: oid }).select('studentId').limit(5000).lean();
+        targetIds = rows.map((m) => String(m.studentId));
+    }
+
+    targetIds = [...new Set(targetIds.filter(Boolean))];
+    if (!targetIds.length) {
+        await logAutomation({
+            creator,
+            ruleKey: `exam_${action}`,
+            triggerSummary: `Skipped "${exam.title}" (${targetSegment}): 0 matching students`,
+            targetCount: 0,
+            status: 'skipped',
+        });
+        return { targeted: 0, sent: 0, pushSent: 0 };
+    }
+
+    // Batch lookup basic student display names and insert CreatorMessage in chunks of 200
+    const CHUNK = 200;
+    let sent = 0;
+    for (let i = 0; i < targetIds.length; i += CHUNK) {
+        const slice = targetIds.slice(i, i + CHUNK);
+        const validOids = slice.filter((id) => mongoose.isValidObjectId(id));
+        const users = validOids.length
+            ? await User.find({ _id: { $in: validOids } }).select('name email').lean()
+            : [];
+        const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+        const docs = slice.map((sid) => {
+            const u = userMap.get(sid);
+            const name = u?.name || 'Student';
+            return {
+                creatorId: creator._id,
+                creatorCode: creator.creatorCode || '',
+                studentId: sid,
+                studentName: name,
+                studentEmail: u?.email || '',
+                senderRole: 'automation',
+                sentBy: 'Exam Automation',
+                type: tpl.type,
+                subject: tpl.subject,
+                body: applyTemplate(messageBody, {
+                    studentName: name,
+                    orgName,
+                    examTitle: exam.title,
+                }),
+                examId: exam._id,
+                isReadByStudent: false,
+                isReadByCreator: true,
+            };
+        });
+        await CreatorMessage.insertMany(docs, { ordered: false }).catch(() => {});
+        sent += docs.length;
+    }
+
+    let pushSent = 0;
+    if (sendPush) {
+        const q = await consumePushQuota(creator, config).catch(() => ({ ok: false }));
+        if (q?.ok) {
+            pushSent = await dispatchPushToStudentIds({
+                studentIds: targetIds.slice(0, 2000),
+                title: tpl.subject,
+                body: applyTemplate(messageBody, { studentName: 'Student', orgName, examTitle: exam.title }),
+                data: {
+                    type: 'creator_exam',
+                    creatorCode: creator.creatorCode || '',
+                    examId: String(exam._id),
+                },
+            }).catch(() => 0);
+        }
+    }
+
+    await logAutomation({
+        creator,
+        ruleKey: `exam_${action}`,
+        triggerSummary: `Exam automation "${action}" → ${sent} (${targetSegment}) for "${exam.title}"`,
+        targetCount: sent,
+        pushSentCount: pushSent,
+    });
+
+    return { targeted: targetIds.length, sent, pushSent };
 }
 
 /**
@@ -172,6 +415,7 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
         scheduledBroadcasts: 0,
         eventReminders: 0,
         inactiveNudges: 0,
+        freeToPaidFollowUps: 0,
     };
 
     const creatorFilter = onlyCreatorId ? { _id: onlyCreatorId } : { isActive: true, approvalStatus: { $ne: 'blocked' } };
@@ -374,7 +618,7 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
         });
     }
 
-    // 6. Inactive Student Nudge (once per IST day per creator when enabled)
+    // 6. Inactive Student Nudge — cursor-batched for lakh-scale cohorts on 1GB VPS
     const nudgeAutos = await CreatorAutomation.find({
         creatorId: { $in: creatorIds },
         'autoInactiveNudge.enabled': true,
@@ -384,40 +628,76 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
         const creator = creatorMap.get(String(auto.creatorId));
         if (!creator) continue;
         const inactiveDays = Number(auto.autoInactiveNudge?.inactiveDays || 7);
+        const cap = Math.max(10, Math.min(2000, Number(auto.autoInactiveNudge?.dailyBatchCap || 250)));
         const cutoff = new Date(now.getTime() - inactiveDays * 24 * 60 * 60 * 1000);
-        const [members, recentAttempts] = await Promise.all([
-            CreatorMembership.find({ creatorId: creator._id, joinedAt: { $lte: cutoff } }).populate('studentId', 'name email').lean(),
-            CreatorExamResult.distinct('studentId', { creatorId: creator._id, submittedAt: { $gte: cutoff } }),
-        ]);
+        const recentAttempts = await CreatorExamResult.distinct('studentId', {
+            creatorId: creator._id,
+            submittedAt: { $gte: cutoff },
+        });
         const activeSet = new Set(recentAttempts.map(String));
-        const inactiveMembers = members.filter((m) => {
-            const sid = m.studentId && typeof m.studentId === 'object' ? String(m.studentId._id) : String(m.studentId);
-            return !activeSet.has(sid);
-        }).slice(0, 50); // Cap per daily run to protect 1GB VPS & avoid spam
+
+        const cursor = CreatorMembership.find({ creatorId: creator._id, joinedAt: { $lte: cutoff } })
+            .select('studentId')
+            .sort({ joinedAt: 1 })
+            .cursor({ batchSize: 100 });
+
+        const targetIds = [];
+        for await (const m of cursor) {
+            const sid = String(m.studentId);
+            if (!activeSet.has(sid)) {
+                targetIds.push(sid);
+                if (targetIds.length >= cap) break;
+            }
+        }
 
         let sent = 0;
         let pushed = 0;
-        for (const m of inactiveMembers) {
-            const u = m.studentId && typeof m.studentId === 'object' ? m.studentId : null;
-            const sid = u ? String(u._id) : String(m.studentId);
-            const name = u?.name || 'Student';
-            const msg = await sendPersonalCreatorMessage({
-                creator,
-                studentId: sid,
-                studentName: name,
-                studentEmail: u?.email || '',
-                subject: auto.autoInactiveNudge.subject || 'We miss you in class!',
-                body: applyTemplate(auto.autoInactiveNudge.message, {
+        if (targetIds.length > 0) {
+            const validOids = targetIds.filter((id) => mongoose.isValidObjectId(id));
+            const users = validOids.length
+                ? await User.find({ _id: { $in: validOids } }).select('name email').lean()
+                : [];
+            const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+            const docs = targetIds.map((sid) => {
+                const u = userMap.get(sid);
+                const name = u?.name || 'Student';
+                return {
+                    creatorId: creator._id,
+                    creatorCode: creator.creatorCode || '',
+                    studentId: sid,
                     studentName: name,
-                    orgName: creator.channelName || creator.name || 'Institute',
-                }),
-                type: 'nudge',
-                senderRole: 'automation',
-                sendPush: Boolean(auto.autoInactiveNudge.sendPush),
-                sentBy: 'Automation',
+                    studentEmail: u?.email || '',
+                    senderRole: 'automation',
+                    sentBy: 'Automation',
+                    type: 'nudge',
+                    subject: auto.autoInactiveNudge.subject || 'We miss you in class!',
+                    body: applyTemplate(auto.autoInactiveNudge.message, {
+                        studentName: name,
+                        orgName: creator.channelName || creator.name || 'Institute',
+                    }),
+                    isReadByStudent: false,
+                    isReadByCreator: true,
+                };
             });
-            sent += 1;
-            if (msg?.pushSent) pushed += 1;
+            for (let i = 0; i < docs.length; i += 200) {
+                await CreatorMessage.insertMany(docs.slice(i, i + 200), { ordered: false }).catch(() => {});
+            }
+            sent = docs.length;
+            if (auto.autoInactiveNudge.sendPush) {
+                const q = await consumePushQuota(creator, config).catch(() => ({ ok: false }));
+                if (q?.ok) {
+                    pushed = await dispatchPushToStudentIds({
+                        studentIds: targetIds,
+                        title: auto.autoInactiveNudge.subject || 'We miss you in class!',
+                        body: applyTemplate(auto.autoInactiveNudge.message, {
+                            studentName: 'Student',
+                            orgName: creator.channelName || creator.name || 'Institute',
+                        }),
+                        data: { type: 'creator_nudge', creatorCode: creator.creatorCode || '' },
+                    }).catch(() => 0);
+                }
+            }
         }
 
         await CreatorAutomation.updateOne(
@@ -429,7 +709,91 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
             await logAutomation({
                 creator,
                 ruleKey: 'autoInactiveNudge',
-                triggerSummary: `Nudged ${sent} inactive student(s) (${inactiveDays}+ days)`,
+                triggerSummary: `Nudged ${sent} inactive student(s) (${inactiveDays}+ days, batched)`,
+                targetCount: sent,
+                pushSentCount: pushed,
+            });
+        }
+    }
+
+    // 7. Free → Paid Upgrade Follow-Up — cursor-batched once per IST day
+    const followAutos = await CreatorAutomation.find({
+        creatorId: { $in: creatorIds },
+        'autoFreeToPaidFollowUp.enabled': true,
+        'autoFreeToPaidFollowUp.lastRunDayKey': { $ne: dayKey },
+    }).lean();
+    for (const auto of followAutos) {
+        const creator = creatorMap.get(String(auto.creatorId));
+        if (!creator) continue;
+        const minDays = Number(auto.autoFreeToPaidFollowUp?.minDaysSinceJoin || 3);
+        const cap = Math.max(10, Math.min(2000, Number(auto.autoFreeToPaidFollowUp?.dailyBatchCap || 200)));
+        const cutoff = new Date(now.getTime() - minDays * 24 * 60 * 60 * 1000);
+        const [paidEnrollIds, paidLedgerIds] = await Promise.all([
+            CreatorEnrollment.distinct('userId', { creatorId: creator._id }),
+            CreatorEarningLedger.distinct('userId', { creatorId: creator._id }),
+        ]);
+        const paidSet = new Set([...paidEnrollIds.map(String), ...paidLedgerIds.map(String)]);
+
+        const cursor = CreatorMembership.find({ creatorId: creator._id, joinedAt: { $lte: cutoff } })
+            .select('studentId')
+            .sort({ joinedAt: -1 })
+            .cursor({ batchSize: 100 });
+
+        const targetIds = [];
+        for await (const m of cursor) {
+            const sid = String(m.studentId);
+            if (!paidSet.has(sid)) {
+                targetIds.push(sid);
+                if (targetIds.length >= cap) break;
+            }
+        }
+
+        let sent = 0;
+        let pushed = 0;
+        if (targetIds.length > 0) {
+            const validOids = targetIds.filter((id) => mongoose.isValidObjectId(id));
+            const users = validOids.length
+                ? await User.find({ _id: { $in: validOids } }).select('name email').lean()
+                : [];
+            const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+            const docs = targetIds.map((sid) => {
+                const u = userMap.get(sid);
+                const name = u?.name || 'Student';
+                return {
+                    creatorId: creator._id,
+                    creatorCode: creator.creatorCode || '',
+                    studentId: sid,
+                    studentName: name,
+                    studentEmail: u?.email || '',
+                    senderRole: 'automation',
+                    sentBy: 'Automation',
+                    type: 'nudge',
+                    subject: auto.autoFreeToPaidFollowUp.subject || 'Unlock Full Coaching & Mock Tests',
+                    body: applyTemplate(auto.autoFreeToPaidFollowUp.message, {
+                        studentName: name,
+                        orgName: creator.channelName || creator.name || 'Institute',
+                    }),
+                    isReadByStudent: false,
+                    isReadByCreator: true,
+                };
+            });
+            for (let i = 0; i < docs.length; i += 200) {
+                await CreatorMessage.insertMany(docs.slice(i, i + 200), { ordered: false }).catch(() => {});
+            }
+            sent = docs.length;
+        }
+
+        await CreatorAutomation.updateOne(
+            { _id: auto._id },
+            { $set: { 'autoFreeToPaidFollowUp.lastRunDayKey': dayKey } }
+        );
+        summary.freeToPaidFollowUps += sent;
+        if (sent > 0) {
+            await logAutomation({
+                creator,
+                ruleKey: 'autoFreeToPaidFollowUp',
+                triggerSummary: `Sent Free→Paid follow-up to ${sent} student(s)`,
                 targetCount: sent,
                 pushSentCount: pushed,
             });

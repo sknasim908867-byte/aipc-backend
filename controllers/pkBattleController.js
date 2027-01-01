@@ -216,6 +216,7 @@ export async function requestBattle(req, res) {
 /**
  * POST /pk-battles/:id/accept
  * Only the opponent of the pending battle may accept.
+ * Uses atomic findOneAndUpdate to eliminate TOCTOU race and extra round-trip.
  */
 export async function acceptBattle(req, res) {
     try {
@@ -226,33 +227,31 @@ export async function acceptBattle(req, res) {
             return res.status(400).json({ success: false, message: "Invalid battle ID." });
         }
 
-        const battle = await PkBattle.findById(battleOid);
-        if (!battle) {
-            return res.status(404).json({ success: false, message: "Battle not found." });
-        }
-
-        if (battle.opponent.toString() !== meId.toString()) {
-            return res.status(403).json({
-                success: false,
-                message: "Only the challenged player can accept.",
-            });
-        }
-
-        if (battle.status !== "pending") {
-            return res.status(400).json({
-                success: false,
-                message: `Cannot accept a battle with status "${battle.status}".`,
-            });
-        }
-
-        battle.status     = "active";
-        battle.acceptedAt = new Date();
-        await battle.save();
-
-        const populated = await PkBattle.findById(battle._id)
+        const populated = await PkBattle.findOneAndUpdate(
+            { _id: battleOid, opponent: meId, status: "pending" },
+            { $set: { status: "active", acceptedAt: new Date() } },
+            { new: true },
+        )
             .populate("challenger", USER_FIELDS)
             .populate("opponent", USER_FIELDS)
             .lean();
+
+        if (!populated) {
+            const existing = await PkBattle.findById(battleOid).select("opponent status").lean();
+            if (!existing) {
+                return res.status(404).json({ success: false, message: "Battle not found." });
+            }
+            if (existing.opponent.toString() !== meId.toString()) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Only the challenged player can accept.",
+                });
+            }
+            return res.status(400).json({
+                success: false,
+                message: `Cannot accept a battle with status "${existing.status}".`,
+            });
+        }
 
         return res.json({
             success: true,
@@ -278,27 +277,30 @@ export async function declineBattle(req, res) {
             return res.status(400).json({ success: false, message: "Invalid battle ID." });
         }
 
-        const battle = await PkBattle.findById(battleOid);
-        if (!battle) {
-            return res.status(404).json({ success: false, message: "Battle not found." });
-        }
+        const updated = await PkBattle.findOneAndUpdate(
+            { _id: battleOid, opponent: meId, status: "pending" },
+            { $set: { status: "declined" } },
+            { new: true },
+        )
+            .select("_id")
+            .lean();
 
-        if (battle.opponent.toString() !== meId.toString()) {
-            return res.status(403).json({
-                success: false,
-                message: "Only the challenged player can decline.",
-            });
-        }
-
-        if (battle.status !== "pending") {
+        if (!updated) {
+            const existing = await PkBattle.findById(battleOid).select("opponent status").lean();
+            if (!existing) {
+                return res.status(404).json({ success: false, message: "Battle not found." });
+            }
+            if (existing.opponent.toString() !== meId.toString()) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Only the challenged player can decline.",
+                });
+            }
             return res.status(400).json({
                 success: false,
-                message: `Cannot decline a battle with status "${battle.status}".`,
+                message: `Cannot decline a battle with status "${existing.status}".`,
             });
         }
-
-        battle.status = "declined";
-        await battle.save();
 
         return res.json({ success: true });
     } catch (err) {

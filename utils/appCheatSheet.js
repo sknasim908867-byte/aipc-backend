@@ -2,15 +2,33 @@ const ROUTE_LABELS = {
     "/home": "Home",
     "/feed": "Feed",
     "/exams": "Mocks",
-    "/wallet": "Wallet",
-    "/profile": "Profile",
-    "/live-rooms": "Live Rooms",
-    "/challenges": "Challenges",
-    "/battles": "PK Battles",
+    "/mock-test": "Create Mock Test",
+    "/probable-questions": "Probable Questions",
     "/question-bank": "Question Bank",
-    "/mock-hub": "Mock Hub",
-    "/support": "AI Support",
-    "/settings": "Settings",
+    "/mock-hub": "My Custom Banks",
+    "/ai-generator": "AI Question Generator",
+    "/creator-hub": "Creator's Hub",
+    "/study-journey": "Study Journey",
+    "/mistakes": "Revision Vault",
+    "/pomodoro": "Focus Timer",
+    "/analytics": "Growth Analytics",
+    "/results": "Past Results",
+    "/challenges": "Challenges",
+    "/battles": "Live PK Rooms",
+    "/classroom": "Live Classroom",
+    "/kbc": "Quiz Ladder (KBC)",
+    "/rapid-fire": "Rapid Fire",
+    "/ai-tutor": "AI Study Tutor",
+    "/wallet": "Wallet",
+    "/buy-gold": "Buy Gold",
+    "/referrals": "Refer & Earn",
+    "/profile": "Profile",
+    "/edit-profile": "Edit Profile",
+    "/notifications": "Notifications",
+    "/support": "Help Tickets",
+    "/ai-support": "AI Help Chat",
+    "/settings": "Voice Settings",
+    "/notification-settings": "Notification Settings",
 };
 
 function createRule(id, category, title, rule, opts = {}) {
@@ -33,10 +51,10 @@ export const APP_CHEAT_SHEET = {
         createRule(
             "guide-ai-daily-free",
             "economy_rules",
-            "Guide AI daily free limit",
-            "You get 10 free App Guide AI answers each UTC day. After that, each extra answer costs 1 Silver.",
+            "App Guide daily free limit",
+            "You get 10 free App Guide AI answers each IST day (resets at 12:00 AM IST). After that, each extra answer costs 2 Silver.",
             {
-                keywords: ["guide", "support", "ai", "jinn", "free", "daily", "silver", "cost"],
+                keywords: ["guide", "support", "ai", "free", "daily", "silver", "cost", "reset", "ist"],
                 screenHints: ["support", "guide", "wallet"],
                 actionText: "Go to Wallet",
                 route: "/wallet",
@@ -45,58 +63,144 @@ export const APP_CHEAT_SHEET = {
         createRule(
             "personal-guide-cost",
             "economy_rules",
-            "Personal insights pricing",
-            "Personalized AI answers use your free personal queries first. When those are finished, each personal answer costs 1 Silver.",
+            "Coins explained (Gold vs Silver)",
+            "Silver coins are free study coins you earn by watching short ads or daily rewards — use them for extra AI help, question generation, unlocks, and live rooms. Gold coins are premium coins (bought or earned in daily rewards) that unlock premium perks or can be swapped to Silver at 1 Gold = 10 Silver inside Wallet.",
             {
-                keywords: ["personal", "query", "insight", "silver", "cost", "limit"],
-                screenHints: ["support", "profile", "wallet"],
-                actionText: "Go to Wallet",
+                keywords: ["gold", "silver", "coin", "coins", "swap", "convert", "difference", "wallet", "free"],
+                screenHints: ["wallet", "home"],
+                actionText: "Open Wallet",
                 route: "/wallet",
             }
         ),
         createRule(
             "rewarded-ads-silver",
             "economy_rules",
-            "Rewarded ads for Silver",
-            "A completed rewarded ad gives 10 Silver, and you can earn that reward up to 10 times in a day.",
+            "Free Silver from short ads",
+            "Watch a short rewarded ad in Wallet to earn 10 Silver (up to 10 times a day). Daily Check-in and Gold ads also give bonus coins.",
             {
-                keywords: ["ad", "ads", "reward", "rewarded", "silver", "earn", "coins", "wallet"],
-                screenHints: ["wallet"],
+                keywords: ["ad", "ads", "reward", "rewarded", "silver", "earn", "daily", "check-in", "coins", "wallet"],
+                screenHints: ["wallet", "home"],
                 actionText: "Open Wallet",
                 route: "/wallet",
+            }
+        ),
+        createRule(
+            "student-ai-mcq-pricing",
+            "economy_rules",
+            "Student AI Question Generator limits",
+            "Students get 10 free AI-generated questions every IST day in Mocks → AI Generator. Extra questions cost Silver coins (rounded neatly per question batch). Educators using Creator Studio have separate studio limits.",
+            {
+                keywords: ["ai generator", "generate", "mcq", "free", "limit", "student", "questions", "cost"],
+                screenHints: ["ai-generator", "exams", "mocks"],
+                actionText: "Open AI Generator",
+                route: "/ai-generator",
             }
         ),
         createRule(
             "unlock-exam-cost",
             "economy_rules",
-            "Challenge exam unlock",
-            "If a challenge-linked exam is not already unlocked for you, opening it can cost 5 Silver.",
+            "Question bank & challenge unlock",
+            "If a premium question bank or challenge-linked test is locked, unlocking it costs 5 Silver (or 0.05 Gold) once.",
             {
-                keywords: ["unlock", "exam", "challenge", "silver", "open", "locked"],
+                keywords: ["unlock", "exam", "bank", "challenge", "silver", "gold", "open", "locked"],
                 screenHints: ["challenges", "question-bank", "exams"],
                 actionText: "Open Wallet",
                 route: "/wallet",
             }
         ),
+    ],
+    beginner_study_tools: [
         createRule(
-            "jinn-feature-costs",
-            "economy_rules",
-            "Jinn feature pricing",
-            "Most Jinn features cost 1 or 2 Silver depending on the feature, while some premium experiences are reserved for Premium or VIP users.",
+            "probable-questions",
+            "beginner_study_tools",
+            "Probable Questions for any exam",
+            "Open Mocks → Probable Questions to practice high-probability questions tailored to your exam. You can search 280+ Indian exams or choose Other to type any custom exam name, pick a subject and difficulty, read instant explanations, save weak ones to Revision Vault, or tap Ask AI Tutor.",
             {
-                keywords: ["jinn", "silver", "premium", "vip", "feature", "cost"],
-                screenHints: ["support", "wallet"],
-                actionText: "Go to Wallet",
-                route: "/wallet",
+                keywords: ["probable", "expected", "important", "predicted", "guess", "likely", "exam questions"],
+                screenHints: ["probable-questions", "exams", "mocks"],
+                actionText: "Open Probable Questions",
+                route: "/probable-questions",
+            }
+        ),
+        createRule(
+            "revision-mistake-vault",
+            "beginner_study_tools",
+            "Revision Vault & Flashcards",
+            "Open Mocks → Revision Vault (or Menu → Revision Vault) to review your saved wrong questions offline. Switch between List view and Flashcards (Cards) view to test yourself, tap Got It once mastered, or tap AI Tutor for a simple explanation.",
+            {
+                keywords: ["revision", "mistake", "vault", "flashcard", "flashcards", "wrong", "saved", "review"],
+                screenHints: ["mistakes", "exams", "study-journey"],
+                actionText: "Open Revision Vault",
+                route: "/mistakes",
+            }
+        ),
+        createRule(
+            "pomodoro-focus-timer",
+            "beginner_study_tools",
+            "Offline Focus Timer (Pomodoro)",
+            "Open Mocks → Focus Timer (or Menu → Focus Timer) for distraction-free study sessions (15m/3m, 25m/5m, or 50m/10m study & break). It works offline, keeps your screen awake, and saves your daily studied minutes into Study Journey.",
+            {
+                keywords: ["pomodoro", "focus", "timer", "study timer", "break", "offline", "minutes"],
+                screenHints: ["pomodoro", "exams", "study-journey"],
+                actionText: "Open Focus Timer",
+                route: "/pomodoro",
+            }
+        ),
+        createRule(
+            "other-custom-exam",
+            "beginner_study_tools",
+            "Choosing an Other (custom) exam",
+            "If your exam is not listed, choose Other and type your exact exam name. You can do this during Onboarding, in Menu → Profile → Edit Profile, in Probable Questions, and in the 1v1 Duel or Live PK Room creator.",
+            {
+                keywords: ["other", "custom", "exam not listed", "my exam", "add exam", "change exam", "target exam"],
+                screenHints: ["profile", "edit-profile", "probable-questions"],
+                actionText: "Edit Profile",
+                route: "/edit-profile",
+            }
+        ),
+        createRule(
+            "results-vs-analytics",
+            "beginner_study_tools",
+            "Past Results vs Growth Analytics",
+            "Past Results (inside Mocks) lists your finished tests, scores, solutions, and the Create Challenge button. Growth Analytics (inside Mocks) shows charts of your score trends, weak subjects, time spent, and detailed solution breakdowns.",
+            {
+                keywords: ["result", "results", "past results", "analytics", "charts", "score", "progress", "history"],
+                screenHints: ["results", "analytics", "exams"],
+                actionText: "Open Past Results",
+                route: "/results",
+            }
+        ),
+        createRule(
+            "creators-hub-guide",
+            "beginner_study_tools",
+            "Creator's Hub (Coaching & YouTubers)",
+            "Open Mocks → Creator's Hub and enter your teacher's or coaching centre's Creator Code to join their branded live exams, notices, events, leaderboards, and exam issue reporting.",
+            {
+                keywords: ["creator", "creators hub", "coaching", "code", "youtuber", "teacher", "institute"],
+                screenHints: ["creator-hub", "exams"],
+                actionText: "Open Creator's Hub",
+                route: "/creator-hub",
             }
         ),
     ],
     pk_battle_rules: [
         createRule(
+            "pk-modes-explained",
+            "pk_battle_rules",
+            "3 Battle modes explained simply",
+            "AIPC has three fun ways to compete: (1) Live PK Voice Rooms (Challenge → Live PK Rooms): join or host live quiz rooms with voice seats; (2) 1v1 Instant Duel (inside Live PK Rooms): play 5 rapid questions anytime for free against an AI practice rival; (3) Friend Bank Duel (Challenge → PK Battle tab): pick a question bank and challenge a friend you follow asynchronously.",
+            {
+                keywords: ["pk", "battle", "duel", "live room", "voice room", "mode", "difference", "1v1", "friend"],
+                screenHints: ["battles", "challenges"],
+                actionText: "Open Live PK Rooms",
+                route: "/battles",
+            }
+        ),
+        createRule(
             "pk-request-rules",
             "pk_battle_rules",
             "Sending a PK request",
-            "You cannot challenge yourself, and only one pending PK request can exist between the same two players at a time.",
+            "You cannot challenge yourself, and only one pending request can exist between the same two players at a time. To find someone in Friend Bank Duel, follow them from Feed first.",
             {
                 keywords: ["pk", "battle", "challenge", "pending", "request", "opponent"],
                 screenHints: ["battles", "pk", "pklobby"],
@@ -181,72 +285,72 @@ export const APP_CHEAT_SHEET = {
         createRule(
             "ai-tutor-voice",
             "ai_tutor_rules",
-            "AI Tutor voice explanations",
-            "After a mock, question bank MCQ, or PK round reveal, open AI Tutor for a step-by-step text explanation. Tap Listen and the same voice pipeline as Customer Support reads aloud in Hindi, English, Bengali, or your app language.",
+            "AI Study Tutor explanations",
+            "Open Menu → AI Study Tutor (or tap Ask AI Tutor after any mock test, Probable Question, or Revision Vault card) to get a clear, step-by-step explanation with examples and memory tricks. Tap Listen to hear it read aloud in your chosen language.",
             {
-                keywords: ["ai tutor", "tutor", "voice", "listen", "tts", "speak", "explain", "hindi", "bengali", "bangla"],
-                screenHints: ["support", "exams", "question-bank", "pk", "analytics"],
-                actionText: "Open AI Support",
-                route: "/support",
+                keywords: ["ai tutor", "tutor", "doubt", "voice", "listen", "tts", "speak", "explain", "hindi", "bengali", "bangla"],
+                screenHints: ["ai-tutor", "exams", "question-bank", "pk", "analytics", "mistakes"],
+                actionText: "Open AI Study Tutor",
+                route: "/ai-tutor",
             }
         ),
         createRule(
             "ai-tutor-languages",
             "ai_tutor_rules",
             "AI Tutor language choice",
-            "AI Tutor can reply and speak in English, Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia, Assamese, Urdu, and more — pick in voice settings or let the app detect from the question.",
+            "AI Tutor can reply and speak in English, Hindi, Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia, Assamese, Urdu, and more — pick your language inside Menu → Preferences → AI Tutor Language or Voice Settings.",
             {
                 keywords: ["language", "hindi", "bengali", "tamil", "telugu", "regional", "bangla", "marathi"],
                 screenHints: ["support", "settings", "profile"],
-                actionText: "Open Settings",
+                actionText: "Open Voice Settings",
                 route: "/settings",
             }
         ),
         createRule(
             "kbc-quiz-ladder",
             "ai_tutor_rules",
-            "Daily Quiz Ladder and KBC rules",
-            "Daily GK and Quiz Ladder offer 15 MCQs per IST day with safe zones at Q5, Q10, and Q15. Lifelines include 50:50, Gang Help, and AI Hint (optional voice clue). Daily GK hides the correct answer until you submit.",
+            "Daily Quiz Ladder (KBC) rules",
+            "Daily GK and Quiz Ladder give 15 questions per IST day with safe zones at Q5, Q10, and Q15, plus lifelines like 50:50, Audience Help, and AI Hint. Your final score and answers unlock after you submit.",
             {
                 keywords: ["kbc", "quiz ladder", "daily gk", "lifeline", "50:50", "gang help", "ai hint", "gold"],
                 screenHints: ["home", "kbc", "quiz"],
-                actionText: "Open Home",
-                route: "/home",
+                actionText: "Open Quiz Ladder",
+                route: "/kbc",
             }
         ),
         createRule(
             "study-journey-pk-unlock",
             "ai_tutor_rules",
-            "Study Journey and PK unlock",
-            "Study Journey tracks your daily MCQ target and streak. MCQs from mocks, HUB, and Study Journey count toward the 10-question PK Battle unlock for the day.",
+            "Study Journey and daily streak",
+            "Study Journey tracks your daily question goal, study minutes (from Focus Timer), timetable, reminders, Revision Vault, and 24-hour friend duels. Completing 10 practice questions in a day also unlocks live PK battles.",
             {
-                keywords: ["study journey", "streak", "daily target", "pk unlock", "10 mcq", "duel"],
-                screenHints: ["home", "studyjourney", "battles"],
-                actionText: "Open Home",
-                route: "/home",
+                keywords: ["study journey", "streak", "daily target", "pk unlock", "10 mcq", "duel", "timetable"],
+                screenHints: ["home", "study-journey", "battles"],
+                actionText: "Open Study Journey",
+                route: "/study-journey",
             }
         ),
         createRule(
             "exam-challenge-friend",
             "ai_tutor_rules",
-            "Challenge a friend after exam",
-            "After a mock result, use the challenge link to invite a friend to the same test or send a PK invite. Study Journey duels race 24-hour MCQ totals with one friend on the same exam.",
+            "Create a Challenge from a past result",
+            "To challenge friends with the same test: finish a mock test, then go to Mocks → Past Results (or Challenge → + Create), pick your result, choose Free or Paid entry, set the duration (1–30 days), and share the link!",
             {
-                keywords: ["challenge", "friend", "invite", "mock link", "pk invite", "duel", "rematch"],
-                screenHints: ["challenges", "battles", "exams"],
-                actionText: "Open Challenges",
-                route: "/challenges",
+                keywords: ["challenge", "friend", "invite", "create challenge", "mock link", "past result", "rematch"],
+                screenHints: ["challenges", "results", "exams"],
+                actionText: "Open Past Results",
+                route: "/results",
             }
         ),
         createRule(
             "ai-customer-support",
             "ai_tutor_rules",
-            "AI Customer Support in app",
-            "Open Customer Support from profile or More menu. Tap FAQ chips for mocks, wallet, PK, KBC, or type in your language. The assistant mirrors Hindi, Bengali, English, and regional languages; escalates to a human ticket when unsure.",
+            "Human help & Support Tickets",
+            "For payment issues, refunds, account access, or bugs that didn't fix themselves, open Menu → Help & Support → Help Tickets to submit a ticket (target reply within 5 days), or email support@aipcportal.in.",
             {
-                keywords: ["customer support", "support", "faq", "help", "ticket", "human", "assistant"],
-                screenHints: ["support", "profile"],
-                actionText: "Open AI Support",
+                keywords: ["customer support", "support", "faq", "help", "ticket", "human", "assistant", "refund"],
+                screenHints: ["support", "menu", "profile"],
+                actionText: "Open Help Tickets",
                 route: "/support",
             }
         ),
@@ -440,12 +544,12 @@ export const APP_CHEAT_SHEET = {
             "live-room-rejoin",
             "troubleshooting_steps",
             "Live room rejoin guidance",
-            "If a live room or live PK disconnects, re-enter quickly because long disconnects during an active battle can trigger a penalty.",
+            "If a Live Study Classroom or Live PK Room disconnects, re-enter right away — staying disconnected for more than 60 seconds during an active paid battle can trigger a penalty.",
             {
-                keywords: ["live", "room", "disconnect", "rejoin", "pk", "penalty"],
-                screenHints: ["live-rooms", "battles", "pk"],
-                actionText: "Open Live Rooms",
-                route: "/live-rooms",
+                keywords: ["live", "room", "classroom", "disconnect", "rejoin", "pk", "penalty"],
+                screenHints: ["classroom", "battles", "pk"],
+                actionText: "Open Live Classroom",
+                route: "/classroom",
             }
         ),
         createRule(

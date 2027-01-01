@@ -130,6 +130,8 @@ export async function refreshSkillBand(userId) {
 }
 
 function resolveDailyGoal(profile, config) {
+    const override = Number(profile?.dailyTargetOverride || 0);
+    if (Number.isFinite(override) && override >= 10) return Math.min(300, override);
     const goalMap = config.dailyGoals || {};
     const mode = profile?.dailyGoalMode || "target";
     const raw =
@@ -382,11 +384,11 @@ export async function getFriendsActivity(userId) {
         userId: { $in: following },
         dateKey,
     })
-        .select("userId mcqDone goalMet")
+        .select("userId mcqDone goalMet studyMinutes mcqCorrect mcqWrong")
         .lean();
 
     const friends = await User.find({ _id: { $in: following } })
-        .select("name photoUrl userId lastActive targetExams")
+        .select("name photoUrl userId lastActive targetExams feedStreak")
         .lean();
     const friendMap = new Map(friends.map((f) => [String(f._id), f]));
     const logMap = new Map(friendLogs.map((l) => [String(l.userId), l]));
@@ -397,6 +399,10 @@ export async function getFriendsActivity(userId) {
         const log = logMap.get(String(fid));
         const friendExam = examSlugFromTargetExams(f?.targetExams);
         const presence = friendPresence(f?.lastActive);
+        const mcqCorrect = Number(log?.mcqCorrect || 0);
+        const mcqWrong = Number(log?.mcqWrong || 0);
+        const attempted = mcqCorrect + mcqWrong;
+        const accuracyPct = attempted > 0 ? Math.round((mcqCorrect / attempted) * 100) : null;
         const sameExamCohort =
             myExam === friendExam ||
             myExam === "general" ||
@@ -407,6 +413,11 @@ export async function getFriendsActivity(userId) {
             photoUrl: f?.photoUrl || "",
             userId: f?.userId || "",
             mcqToday: log?.mcqDone || 0,
+            studyMinutes: Math.round(Number(log?.studyMinutes || 0)),
+            mcqCorrect,
+            mcqWrong,
+            accuracyPct,
+            streak: Number(f?.feedStreak || 0),
             goalMet: !!log?.goalMet,
             lastActive: f?.lastActive || null,
             isOnline: presence.isOnline,
@@ -415,8 +426,107 @@ export async function getFriendsActivity(userId) {
         };
     }).sort((a, b) => {
         if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
-        return b.mcqToday - a.mcqToday;
+        if (b.mcqToday !== a.mcqToday) return b.mcqToday - a.mcqToday;
+        return b.studyMinutes - a.studyMinutes;
     });
+}
+
+/**
+ * Smart study-circle suggestions: active aspirants preparing for the same exam
+ * who the student does not follow yet.
+ */
+export async function getStudyCircleSuggestions(userId, limit = 5) {
+    const safeLimit = Math.max(1, Math.min(12, Number(limit) || 5));
+    const user = await User.findById(userId)
+        .select("following blockedUsers targetExams")
+        .lean();
+    if (!user) return [];
+
+    const excludeIds = new Set([
+        String(userId),
+        ...(user.following || []).map(String),
+        ...(user.blockedUsers || []).map(String),
+    ]);
+
+    const myExamSlug = examSlugFromTargetExams(user.targetExams);
+    const primaryExamLabel = Array.isArray(user.targetExams) && user.targetExams[0]
+        ? String(user.targetExams[0]).trim()
+        : "";
+    const since = new Date(Date.now() - 30 * 86400000);
+
+    const baseFilter = {
+        _id: { $nin: Array.from(excludeIds) },
+        isBanned: { $ne: true },
+        lastActive: { $gte: since },
+    };
+
+    // Prefer same target-exam peers first, then fall back to active general learners.
+    let candidates = [];
+    if (primaryExamLabel && myExamSlug !== "general") {
+        const safeRegex = primaryExamLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        candidates = await User.find({
+            ...baseFilter,
+            targetExams: { $regex: safeRegex, $options: "i" },
+        })
+            .select("name photoUrl userId lastActive targetExams feedStreak")
+            .sort({ lastActive: -1 })
+            .limit(safeLimit * 3)
+            .lean();
+    }
+
+    if (candidates.length < safeLimit) {
+        const seen = new Set(candidates.map((c) => String(c._id)));
+        const fallbackExclude = Array.from(new Set([...excludeIds, ...seen]));
+        const more = await User.find({
+            _id: { $nin: fallbackExclude },
+            isBanned: { $ne: true },
+            lastActive: { $gte: since },
+        })
+            .select("name photoUrl userId lastActive targetExams feedStreak")
+            .sort({ feedStreak: -1, lastActive: -1 })
+            .limit(safeLimit * 2)
+            .lean();
+        candidates = candidates.concat(more);
+    }
+
+    if (!candidates.length) return [];
+
+    const dateKey = todayIST();
+    const logs = await StudyDailyLog.find({
+        userId: { $in: candidates.map((c) => c._id) },
+        dateKey,
+    })
+        .select("userId mcqDone studyMinutes goalMet")
+        .lean();
+    const logMap = new Map(logs.map((l) => [String(l.userId), l]));
+
+    return candidates
+        .map((c) => {
+            const log = logMap.get(String(c._id));
+            const examSlug = examSlugFromTargetExams(c.targetExams);
+            const presence = friendPresence(c.lastActive);
+            const sameExam = myExamSlug !== "general" && examSlug === myExamSlug;
+            return {
+                _id: c._id,
+                name: c.name || "Aspirant",
+                photoUrl: c.photoUrl || "",
+                userId: c.userId || "",
+                targetExam: Array.isArray(c.targetExams) && c.targetExams[0] ? String(c.targetExams[0]) : "General",
+                streak: Number(c.feedStreak || 0),
+                mcqToday: Number(log?.mcqDone || 0),
+                studyMinutes: Math.round(Number(log?.studyMinutes || 0)),
+                goalMet: !!log?.goalMet,
+                isOnline: presence.isOnline,
+                sameExam,
+            };
+        })
+        .sort((a, b) => {
+            if (a.sameExam !== b.sameExam) return a.sameExam ? -1 : 1;
+            if (b.mcqToday !== a.mcqToday) return b.mcqToday - a.mcqToday;
+            if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+            return b.streak - a.streak;
+        })
+        .slice(0, safeLimit);
 }
 
 export async function getLiveCohortCount(examSlug) {
@@ -602,7 +712,7 @@ export async function getDashboard(userId) {
         ? await getTodaySharePreview(userId).catch(() => null)
         : null;
 
-    const [ghostRival, hourlySprint, squad, timetable, engagementPromos, cohort] = await Promise.all([
+    const [ghostRival, hourlySprint, squad, timetable, engagementPromos, cohort, friendSuggestions] = await Promise.all([
         config.features?.ghostRival ? getGhostRival(userId).catch(() => null) : null,
         config.features?.hourlySprint ? getHourlySprint(userId, 5).catch(() => null) : null,
         config.features?.squadBattles ? getMySquad(userId).catch(() => null) : null,
@@ -611,6 +721,7 @@ export async function getDashboard(userId) {
             ? getActiveEngagementPromos(2).catch(() => [])
             : [],
         getStudyCohort(userId).catch(() => null),
+        getStudyCircleSuggestions(userId, 5).catch(() => []),
     ]);
 
     const progress = log.dailyGoal > 0 ? Math.min(1, (log.mcqDone || 0) / log.dailyGoal) : 0;
@@ -664,6 +775,7 @@ export async function getDashboard(userId) {
         },
         heatmap,
         friends,
+        friendSuggestions,
         league,
         liveCount,
         dataRetentionDays: config.dataRetentionDays || 90,

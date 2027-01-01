@@ -7,7 +7,7 @@
 import express from 'express';
 import multer from 'multer';
 import * as WalletController from '../controllers/wallet.controller.js';
-import { convertGoldToSilver } from '../controllers/billingController.js';
+import { convertGoldToSilver, createRazorpayOrder, verifyRazorpayOrder } from '../controllers/billingController.js';
 import { uploadRoomPhoto, handleUploadRoomPhoto } from '../controllers/uploadController.js';
 import * as Middleware from '../middleware/wallet.middleware.js';
 import { protect } from '../middleware/authMiddleware.js';
@@ -195,14 +195,14 @@ router.post(
 router.post(
     '/create-order',
     Middleware.throttle(10),
-    WalletController.createCashfreeOrder
+    createRazorpayOrder
 );
 
 // POST /api/v1/wallet/verify-order  — Verify Cashfree payment & credit Gold
 router.post(
     '/verify-order',
     Middleware.throttle(15),
-    WalletController.verifyCashfreeOrder
+    verifyRazorpayOrder
 );
 
 // GET /api/v1/wallet/health

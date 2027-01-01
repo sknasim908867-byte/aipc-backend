@@ -21,6 +21,7 @@
 
 import Creator from '../models/Creator.js';
 import CreatorPlatformConfig from '../models/CreatorPlatformConfig.js';
+import CreatorBonusAudit from '../models/CreatorBonusAudit.js';
 import { CreatorActivityAlert, CreatorEarningLedger } from '../models/CreatorCommerce.js';
 
 export const DEFAULT_MILESTONE_TIERS = Object.freeze([
@@ -52,6 +53,8 @@ export const DEFAULT_MONETIZATION_CONFIG = Object.freeze({
     freeMaterialLimit: 10,
     freeExamLimit: 10,
     autoVerifyPayments: false,
+    bonusesEnabled: true,
+    bonusPausedNotice: '',
     milestoneTiers: DEFAULT_MILESTONE_TIERS,
 });
 
@@ -93,6 +96,8 @@ export function normalizeMonetizationConfig(raw = {}) {
         freeMaterialLimit: Math.max(0, Math.round(Number(raw?.freeMaterialLimit ?? 10))),
         freeExamLimit: Math.max(0, Math.round(Number(raw?.freeExamLimit ?? 10))),
         autoVerifyPayments: Boolean(raw?.autoVerifyPayments),
+        bonusesEnabled: raw?.bonusesEnabled !== false,
+        bonusPausedNotice: String(raw?.bonusPausedNotice || '').trim().slice(0, 400),
         milestoneTiers: tiers,
     };
 }
@@ -453,44 +458,59 @@ export async function evaluateAndReleaseSettledEarnings({ creatorId, forceLedger
         });
     }
 
-    // 3. Evaluate Milestone bonus rewards against verified & settled gross sales
+    // 3. Evaluate Milestone bonus rewards against verified & settled gross sales (respecting Admin bonus controls)
     const creator = await Creator.findById(creatorId)
-        .select('wallet.settledGrossSalesPaise wallet.claimedTargetIds')
+        .select('creatorCode bonusPaused wallet.settledGrossSalesPaise wallet.claimedTargetIds wallet.availablePaise')
         .lean();
     const settledPaise = Number(creator?.wallet?.settledGrossSalesPaise || 0);
     const settledInr = settledPaise / 100;
     const claimedSet = new Set(creator?.wallet?.claimedTargetIds || []);
     const unlockedTargets = [];
 
-    for (const tier of cfg.milestoneTiers) {
-        if (settledInr >= tier.minGrossInr && !claimedSet.has(tier.id)) {
-            const rewardPaise = Math.max(0, Math.round((Number(tier.rewardInr) || 0) * 100));
-            const updated = await Creator.findOneAndUpdate(
-                { _id: creatorId, 'wallet.claimedTargetIds': { $ne: tier.id } },
-                {
-                    $addToSet: { 'wallet.claimedTargetIds': tier.id },
-                    $inc: {
-                        'wallet.availablePaise': rewardPaise,
-                        'wallet.totalEarnedPaise': rewardPaise,
-                        'wallet.totalRewardEarnedPaise': rewardPaise,
+    if (cfg.bonusesEnabled !== false && !creator?.bonusPaused) {
+        for (const tier of cfg.milestoneTiers) {
+            if (settledInr >= tier.minGrossInr && !claimedSet.has(tier.id)) {
+                const rewardPaise = Math.max(0, Math.round((Number(tier.rewardInr) || 0) * 100));
+                const updated = await Creator.findOneAndUpdate(
+                    { _id: creatorId, 'wallet.claimedTargetIds': { $ne: tier.id }, bonusPaused: { $ne: true } },
+                    {
+                        $addToSet: { 'wallet.claimedTargetIds': tier.id },
+                        $inc: {
+                            'wallet.availablePaise': rewardPaise,
+                            'wallet.totalEarnedPaise': rewardPaise,
+                            'wallet.totalRewardEarnedPaise': rewardPaise,
+                        },
+                        $set: { 'wallet.updatedAt': now },
                     },
-                    $set: { 'wallet.updatedAt': now },
-                },
-                { new: true }
-            ).lean();
+                    { new: true }
+                ).lean();
 
-            if (updated) {
-                unlockedTargets.push(tier);
-                void notifyTeacherActivity({
-                    creatorId,
-                    type: 'milestone',
-                    title: `Target Unlocked: ₹${tier.minGrossInr.toLocaleString('en-IN')} (${tier.name})!`,
-                    message:
-                        rewardPaise > 0
-                            ? `Extra reward ₹${tier.rewardInr} credited directly to your available wallet!`
-                            : `Congratulations on reaching ₹${tier.minGrossInr.toLocaleString('en-IN')} settled sales!`,
-                    meta: { tierId: tier.id, rewardInr: tier.rewardInr },
-                });
+                if (updated) {
+                    unlockedTargets.push(tier);
+                    const afterPaise = Number(updated?.wallet?.availablePaise || 0);
+                    void CreatorBonusAudit.create({
+                        creatorId,
+                        creatorCode: updated.creatorCode || creator?.creatorCode || '',
+                        action: 'milestone_auto',
+                        amountPaise: rewardPaise,
+                        amountInr: Number(tier.rewardInr) || 0,
+                        balanceBeforePaise: Math.max(0, afterPaise - rewardPaise),
+                        balanceAfterPaise: afterPaise,
+                        tierId: tier.id,
+                        reason: `Milestone unlocked: ${tier.name} (₹${tier.minGrossInr.toLocaleString('en-IN')})`,
+                        performedBy: 'system',
+                    }).catch(() => {});
+                    void notifyTeacherActivity({
+                        creatorId,
+                        type: 'milestone',
+                        title: `Target Unlocked: ₹${tier.minGrossInr.toLocaleString('en-IN')} (${tier.name})!`,
+                        message:
+                            rewardPaise > 0
+                                ? `Extra reward ₹${tier.rewardInr} credited directly to your available wallet!`
+                                : `Congratulations on reaching ₹${tier.minGrossInr.toLocaleString('en-IN')} settled sales!`,
+                        meta: { tierId: tier.id, rewardInr: tier.rewardInr },
+                    });
+                }
             }
         }
     }

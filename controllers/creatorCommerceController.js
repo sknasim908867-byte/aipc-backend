@@ -999,7 +999,7 @@ export async function teacherGetMonetizationOverview(req, res) {
         await evaluateAndReleaseSettledEarnings({ creatorId }).catch(() => {});
 
         const [creator, cfg, kyc, freeCounts, ledger, payouts, alerts] = await Promise.all([
-            Creator.findById(creatorId).select('wallet stats isVerified channelName creatorCode').lean(),
+            Creator.findById(creatorId).select('wallet stats isVerified channelName creatorCode bonusPaused bonusPausedReason').lean(),
             getMonetizationConfig(),
             CreatorKyc.findOne({ creatorId }).select('status aadhaarMasked panMasked bankAccountMasked bankIfsc bankName upiId').lean(),
             Promise.all([
@@ -1038,6 +1038,12 @@ export async function teacherGetMonetizationOverview(req, res) {
             success: true,
             wallet,
             milestone,
+            bonusStatus: {
+                globalEnabled: cfg.bonusesEnabled !== false,
+                globalPausedNotice: cfg.bonusPausedNotice || '',
+                teacherPaused: Boolean(creator?.bonusPaused),
+                teacherPausedReason: creator?.bonusPausedReason || '',
+            },
             config: {
                 defaultPlatformFeePct: cfg.defaultPlatformFeePct,
                 razorpayGatewayFeePct: cfg.razorpayGatewayFeePct,
@@ -1050,6 +1056,8 @@ export async function teacherGetMonetizationOverview(req, res) {
                 minPayoutInr: cfg.minPayoutInr,
                 payoutMinBusinessDays: cfg.payoutMinBusinessDays,
                 payoutMaxBusinessDays: cfg.payoutMaxBusinessDays,
+                bonusesEnabled: cfg.bonusesEnabled !== false,
+                bonusPausedNotice: cfg.bonusPausedNotice || '',
                 freePlaylistLimit: cfg.freePlaylistLimit + (milestone.bonusFreeSlots || 0),
                 freeVideosPerPlaylistLimit: cfg.freeVideosPerPlaylistLimit,
                 freeClassLimit: cfg.freeClassLimit,

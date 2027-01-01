@@ -18,11 +18,27 @@ import {
 
 const AIPC_MESSAGING_CATEGORY = "aipc_messaging";
 const AIPC_PROMO_CATEGORY = "aipc_promo";
+const AIPC_ADVENTURE_CATEGORY = "aipc_study_adventure";
 const AIPC_ANDROID_CHANNEL_DEFAULT = "aipc-default";
 const AIPC_ANDROID_CHANNEL_MESSAGING = "aipc-messaging";
 const AIPC_ANDROID_CHANNEL_PROMO = "aipc-promo";
+const AIPC_ANDROID_CHANNEL_ADVENTURE = "aipc-adventure-3d-v1";
 
 const MESSAGING_TYPES = new Set(["follow", "like", "comment", "message", "message_request", "bank_import"]);
+const ADVENTURE_TYPES = new Set([
+    "study_journey_smart_focus",
+    "study_journey_morning",
+    "study_journey_rescue",
+    "study_journey_sprint",
+    "study_journey_friend_beat",
+    "study_journey_timetable_slot",
+    "focus_guard_slot_block",
+    "focus_guard_waste",
+    "pk_battle",
+    "pk_room_live",
+    "challenge_created",
+    "challenge_result",
+]);
 const PROMO_TYPES = new Set([
     "admin_promo",
     "welcome_broadcast",
@@ -82,12 +98,25 @@ function resolveAndroidChannelId(payload) {
     if (payload?.channelId) return String(payload.channelId);
     const t = String(payload?.type ?? "").toLowerCase();
     if (MESSAGING_TYPES.has(t)) return AIPC_ANDROID_CHANNEL_MESSAGING;
+    if (ADVENTURE_TYPES.has(t)) return AIPC_ANDROID_CHANNEL_ADVENTURE;
     if (PROMO_TYPES.has(t)) return AIPC_ANDROID_CHANNEL_PROMO;
     return AIPC_ANDROID_CHANNEL_DEFAULT;
 }
 
+function resolveAccentColor(payload) {
+    const t = String(payload?.type ?? "").toLowerCase();
+    if (t.startsWith("focus_guard") || t === "warning" || t === "ban") return "#EF4444";
+    if (t.includes("pk_") || t.includes("battle") || t.includes("challenge")) return "#A855F7";
+    if (t.includes("gold") || t.includes("silver") || t.includes("reward") || t.includes("promo")) return "#F59E0B";
+    if (t.includes("friend") || t.includes("follow")) return "#10B981";
+    return "#6366F1";
+}
+
 function resolveMessagingCategory(payload) {
     const t = String(payload?.type ?? "").toLowerCase();
+    if (ADVENTURE_TYPES.has(t) || payload?.categoryId === AIPC_ADVENTURE_CATEGORY) {
+        return AIPC_ADVENTURE_CATEGORY;
+    }
     if (PROMO_TYPES.has(t) || payload?.categoryId === AIPC_PROMO_CATEGORY) {
         return AIPC_PROMO_CATEGORY;
     }
@@ -223,6 +252,7 @@ export function notificationTypeToPrefKey(type) {
         study_journey_sprint: "marketing",
         study_journey_morning: "exams",
         study_journey_rescue: "exams",
+        study_journey_smart_focus: "exams",
         study_journey_friend_beat: "friendActivity",
         study_journey_timetable_slot: "exams",
         focus_guard_waste: "exams",
@@ -438,6 +468,8 @@ function buildAndroidFcmConfig(payload, img) {
             : "";
     const displayBody = bigText.trim() || body;
     const channelId = resolveAndroidChannelId(payload);
+    const color = resolveAccentColor(payload);
+    const isAdventure = channelId === AIPC_ANDROID_CHANNEL_ADVENTURE;
 
     return {
         ...base,
@@ -445,6 +477,18 @@ function buildAndroidFcmConfig(payload, img) {
             title,
             body: displayBody,
             channelId,
+            color,
+            visibility: "public",
+            priority: isAdventure ? "max" : "high",
+            ...(isAdventure ? {
+                defaultVibrateTimings: false,
+                vibrateTimingsMillis: [0, 140, 80, 220, 80, 140],
+                lightSettings: {
+                    color: "#7C3AED",
+                    lightOnDurationMillis: 280,
+                    lightOffDurationMillis: 600,
+                },
+            } : {}),
             ...(img ? { imageUrl: img } : {}),
         },
     };

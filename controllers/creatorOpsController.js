@@ -22,7 +22,9 @@ import {
 } from '../services/creatorPlatformService.js';
 import {
     getOrCreateCreatorAutomation,
+    getCreatorAutomationSegments,
     runCreatorAutomationTick,
+    triggerExamAutomationAction,
 } from '../services/creatorAutomationService.js';
 
 // ======================================================================================
@@ -322,13 +324,14 @@ export async function getCreatorTracker(req, res) {
 export async function getCreatorStudentProgress(req, res) {
     try {
         const creatorId = req.creator._id;
+        const oid = new mongoose.Types.ObjectId(creatorId);
         const studentId = String(req.params.studentId || '').trim();
         if (!studentId) return res.status(400).json({ success: false, message: 'Invalid student ID.' });
 
-        const [membership, user, results, messages, events, reports] = await Promise.all([
+        const [membership, user, results, messages, events, reports, ledgerPurchases, enrollments] = await Promise.all([
             CreatorMembership.findOne({ creatorId, studentId }).lean(),
             mongoose.isValidObjectId(studentId)
-                ? User.findById(studentId).select('name email photoUrl targetExam').lean()
+                ? User.findById(studentId).select('name email phone photoUrl targetExam targetExams').lean()
                 : null,
             CreatorExamResult.find({ creatorId, studentId })
                 .select('examId examTitle score totalMarks percentage accuracy passed rank totalParticipants timeTakenSeconds submittedAt analytics')
@@ -348,6 +351,18 @@ export async function getCreatorStudentProgress(req, res) {
                 .sort({ createdAt: -1 })
                 .limit(15)
                 .lean(),
+            CreatorEarningLedger.find({ creatorId: oid, userId: studentId })
+                .select('orderId itemType itemTitle grossAmountPaise teacherEarningPaise adminVerifyStatus dispatchedStatus createdAt')
+                .sort({ createdAt: -1 })
+                .limit(50)
+                .lean()
+                .catch(() => []),
+            CreatorEnrollment.find({ creatorId: oid, userId: studentId })
+                .select('itemType itemId itemTitle amountPaidPaise createdAt')
+                .sort({ createdAt: -1 })
+                .limit(50)
+                .lean()
+                .catch(() => []),
         ]);
 
         const eventHistory = events.map((ev) => {
@@ -362,16 +377,50 @@ export async function getCreatorStudentProgress(req, res) {
             };
         });
 
+        const purchases = ledgerPurchases.length
+            ? ledgerPurchases.map((l) => ({
+                  id: String(l._id),
+                  orderId: l.orderId || '',
+                  itemType: l.itemType || 'course',
+                  itemTitle: l.itemTitle || 'Paid Item',
+                  amountInr: Math.round((l.grossAmountPaise || 0) / 100),
+                  status: l.dispatchedStatus || l.adminVerifyStatus || 'paid',
+                  purchasedAt: l.createdAt,
+              }))
+            : enrollments.map((e) => ({
+                  id: String(e._id),
+                  orderId: '',
+                  itemType: e.itemType || 'course',
+                  itemTitle: e.itemTitle || 'Enrolled Item',
+                  amountInr: Math.round((e.amountPaidPaise || 0) / 100),
+                  status: (e.amountPaidPaise || 0) > 0 ? 'enrolled' : 'free',
+                  purchasedAt: e.createdAt,
+              }));
+
+        const totalSpentInr = purchases.reduce((s, p) => s + (p.amountInr || 0), 0);
+        const attempts = results.length;
+        const avgPct = attempts ? Math.round((results.reduce((s, r) => s + Number(r.percentage || 0), 0) / attempts) * 10) / 10 : 0;
+        const bestPct = attempts ? Math.round(Math.max(...results.map((r) => Number(r.percentage || 0))) * 10) / 10 : 0;
+        const avgAcc = attempts ? Math.round((results.reduce((s, r) => s + Number(r.accuracy || 0), 0) / attempts) * 10) / 10 : 0;
+        const performanceBadge =
+            attempts === 0 ? 'Inactive' : avgPct >= 75 ? 'Top Performer' : avgPct >= 45 ? 'Good' : 'Needs Help';
+
         return res.json({
             success: true,
             student: {
                 studentId,
                 name: user?.name || results[0]?.studentName || 'Student',
                 email: user?.email || results[0]?.studentEmail || '',
+                phone: user?.phone || '',
                 photoUrl: user?.photoUrl || '',
-                targetExam: user?.targetExam || '',
+                targetExam: user?.targetExam || (Array.isArray(user?.targetExams) ? user.targetExams[0] : '') || '',
                 joinedAt: membership?.joinedAt || null,
+                performanceBadge,
+                totalSpentInr,
+                isPaidBuyer: totalSpentInr > 0 || purchases.length > 0,
             },
+            summary: { attempts, avgPct, bestPct, avgAcc, totalSpentInr, ordersCount: purchases.length },
+            purchases,
             results,
             messages,
             eventHistory,
@@ -545,6 +594,12 @@ export async function updateCreatorAutomation(req, res) {
             'autoEventReminder.sendPush',
             'autoInactiveNudge.enabled',
             'autoInactiveNudge.sendPush',
+            'autoLowScoreNudge.enabled',
+            'autoLowScoreNudge.sendPush',
+            'autoFreeToPaidFollowUp.enabled',
+            'autoFreeToPaidFollowUp.sendPush',
+            'autoWeeklyProgressDigest.enabled',
+            'autoWeeklyProgressDigest.sendPush',
         ];
         for (const path of boolKeys) {
             const [g, k] = path.split('.');
@@ -557,6 +612,12 @@ export async function updateCreatorAutomation(req, res) {
             ['autoWelcomeOnJoin', 'message', 1000],
             ['autoInactiveNudge', 'subject', 140],
             ['autoInactiveNudge', 'message', 1000],
+            ['autoLowScoreNudge', 'subject', 140],
+            ['autoLowScoreNudge', 'message', 1000],
+            ['autoFreeToPaidFollowUp', 'subject', 140],
+            ['autoFreeToPaidFollowUp', 'message', 1000],
+            ['autoWeeklyProgressDigest', 'subject', 140],
+            ['autoWeeklyProgressDigest', 'message', 1000],
         ];
         for (const [g, k, max] of strKeys) {
             if (body[g] && body[g][k] !== undefined) {
@@ -568,6 +629,11 @@ export async function updateCreatorAutomation(req, res) {
             ['autoResultCongrats', 'topN', 1, 20],
             ['autoEventReminder', 'defaultMinutesBefore', 5, 1440],
             ['autoInactiveNudge', 'inactiveDays', 2, 60],
+            ['autoInactiveNudge', 'dailyBatchCap', 10, 2000],
+            ['autoLowScoreNudge', 'thresholdPct', 10, 80],
+            ['autoFreeToPaidFollowUp', 'minDaysSinceJoin', 1, 30],
+            ['autoFreeToPaidFollowUp', 'dailyBatchCap', 10, 2000],
+            ['autoWeeklyProgressDigest', 'dayOfWeek', 0, 6],
         ];
         for (const [g, k, mn, mx] of numKeys) {
             if (body[g] && body[g][k] !== undefined) {
@@ -602,6 +668,48 @@ export async function runCreatorAutomationNow(req, res) {
         });
     } catch (err) {
         return res.status(500).json({ success: false, message: err?.message || 'Automation run failed.' });
+    }
+}
+
+export async function getCreatorAutomationSegmentsHandler(req, res) {
+    try {
+        const segments = await getCreatorAutomationSegments(req.creator._id);
+        return res.json({ success: true, segments });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: 'Failed to load audience segments.' });
+    }
+}
+
+export async function triggerExamAutomationHandler(req, res) {
+    try {
+        const examId = req.params.examId;
+        if (!mongoose.isValidObjectId(examId)) {
+            return res.status(400).json({ success: false, message: 'Invalid exam ID.' });
+        }
+        const exam = await CreatorExam.findOne({ _id: examId, creatorId: req.creator._id }).lean();
+        if (!exam) {
+            return res.status(404).json({ success: false, message: 'Exam not found.' });
+        }
+        const action = String(req.body?.action || 'announce_live').trim();
+        const targetSegment = String(req.body?.targetSegment || 'all').trim();
+        const customMessage = String(req.body?.customMessage || '').trim().slice(0, 1000);
+        const sendPush = Boolean(req.body?.sendPush);
+
+        const result = await triggerExamAutomationAction({
+            creator: req.creator,
+            exam,
+            action,
+            targetSegment,
+            customMessage,
+            sendPush,
+        });
+        return res.json({
+            success: true,
+            message: `Automation sent to ${result.sent} student(s)${result.pushSent ? ` (${result.pushSent} push)` : ''}!`,
+            result,
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err?.message || 'Exam automation failed.' });
     }
 }
 

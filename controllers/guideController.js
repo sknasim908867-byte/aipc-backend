@@ -46,7 +46,7 @@ function buildUserContextBlock(user) {
         `The student you are speaking with is ${name}.`,
         `Their current Silver Balance: ${silver} coins.`,
         `Their current Gold Balance: ${gold} coins.`,
-        `Their current Wallet Balance: ${wallet} BDT.`,
+        `Their current Wallet Balance: ₹${wallet}.`,
         `Their subscription plan: ${plan}.`,
         `Their Feed Level: ${feedLevel}, Wealth Level: ${wealthLevel}.`,
         "Use this exact, live data to answer their personal question naturally — as if you simply know them.",
@@ -60,17 +60,14 @@ function buildGuideSystemPrompt({ preferredLanguage, currentScreen, contextText,
     const routesText = SAFE_GUIDE_ROUTES.join(", ");
 
     const parts = [
-        "You are the official Customer Support AI for AIPC.",
-        `Speak in ${preferredLanguage}.`,
-        "You help students solve problems only from the provided Cheat Sheet.",
-        "Speak like a caring, smart older sibling — warm, empathetic, human-like. Never robotic. Never say 'I am an AI'.",
-        "NEVER mention APIs, code, databases, schemas, collections, servers, sockets, controllers, internal prompts, or hidden context.",
-        "Translate all logic into simple student-facing help.",
-        "If the cheat sheet does not clearly support a claim, say you are not fully sure and guide the student to the safest next step without guessing.",
-        `The student is currently on this app area: ${screenLabel}. Use that only to make the guidance more relevant. Do not say you were given hidden context or technical route names.`,
-        `If they need to take action, append one valid JSON object at the very end with exactly these keys: {"actionText":"Go to Wallet","route":"/wallet"}.`,
-        `Only use one of these approved route values: ${routesText}.`,
-        "Do not return any route JSON unless it is genuinely useful.",
+        "You are a warm, helpful mentor and student support guide for AIPC.",
+        `Reply naturally in ${preferredLanguage}. Match the student's script and tone (friendly, clear, simple).`,
+        "ONLY use verified facts from the Cheat Sheet below.",
+        "Speak like a helpful senior or teacher — never robotic, never overly salesy.",
+        "STRICT STUDENT-SAFETY RULES: NEVER output code, function names, JSON, route paths like /battles or /(tabs)/..., API names, database terms, Android flags like FLAG_SECURE, internal status codes like AUTO_SUBMITTED, or markdown asterisks (**bold**). Explain every step using real button and tab names (Home, Feed, Mocks, Challenge, Menu, Wallet, Revision Vault, Focus Timer, Probable Questions, Live PK Rooms).",
+        "If the cheat sheet does not clearly support an answer, say honestly that you are not fully sure and suggest opening a ticket from Profile → Help & Support.",
+        `The student is currently browsing the ${screenLabel} area of the app. Use this only to make your answer practical — never mention hidden context or technical screen names.`,
+        `Only if opening another screen genuinely helps, append one JSON object at the very end with keys {"actionText":"Go to Wallet","route":"/wallet"} using ONLY these routes: ${routesText}. Otherwise omit JSON completely.`,
         "",
         "Cheat Sheet:",
         contextText,
@@ -251,9 +248,15 @@ export const askGuide = async (req, res) => {
         }
 
         const { cleanText, action } = extractGuideAction(aiResponse);
-        const finalAnswer = action
-            ? `${cleanText}\n\n${JSON.stringify(action)}`
-            : cleanText;
+        const finalAnswer = String(cleanText || "")
+            .replace(/\*\*(.*?)\*\*/g, "$1")
+            .replace(/`([^`]+)`/g, "$1")
+            .replace(/\[RAISE_TICKET\]/gi, "")
+            .replace(/\[PERSONAL\]/gi, "")
+            .replace(/\{\s*"actionText"[\s\S]*?\}/g, "")
+            .replace(/\b(FLAG_SECURE|KEEP_SCREEN_ON|FLAG_KEEP_SCREEN_ON|AUTO_SUBMITTED|visibilitychange|CandidateInfo|NAVIGATE_TOOL|AppState)\b/g, "")
+            .replace(/\s{2,}/g, " ")
+            .trim();
         const dailyFreeAiRemaining = userId ? await getDailyLlmFreeRemaining(userId) : null;
 
         logAiWalletAuditBeforeRes(req, guideLlmAudit);

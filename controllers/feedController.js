@@ -132,6 +132,7 @@ async function loadSocialPostsAsSmartFeed({ limit, cursorRaw, categoryRaw, block
     const rows = await Post.find(postFilter)
         .sort({ _id: -1 })
         .limit(limit)
+        .select("-comments -reports")
         .populate(populateMainUser("author", "name photoUrl userId role bio targetExams accountDeletedAt"))
         .lean();
 

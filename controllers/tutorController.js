@@ -250,7 +250,13 @@ export const explainQuestion = async (req, res) => {
         resultId: onboardingResultId,
         forceRegenerate,
         studentName,
+        targetExam: rawTargetExam,
+        subject: rawSubject,
     } = req.body;
+    const targetExam = String(
+        rawTargetExam || req.user?.targetExams?.[0] || req.user?.profile?.targetExam || ''
+    ).replace(/^others:\s*/i, '').trim().slice(0, 120);
+    const subject = String(rawSubject || '').trim().slice(0, 80);
     // examMode: no free quota + 2× silver surcharge (exam review is a premium feature)
     const isExamMode = examMode === true || examMode === 'true';
     const skipCache = forceRegenerate === true || forceRegenerate === 'true';
@@ -532,6 +538,8 @@ export const explainQuestion = async (req, res) => {
                 replyLanguage: safeReplyLanguage,
                 isFreechat,
                 studentFirstName,
+                targetExam,
+                subject,
             }));
         } catch (aiErr) {
             await releaseTutorAiSlot(String(payerId));

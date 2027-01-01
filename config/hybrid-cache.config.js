@@ -14,14 +14,10 @@ dotenv.config();
 const hybridCacheConfig = {
   enabled: true, // global on/off switch
 
-  // Redis (Upstash direct rediss connection)
+  // Redis (Upstash direct rediss connection — credentials MUST come from env)
   redis: {
-    url:
-      process.env.REDIS_URL?.trim() ||
-      "rediss://normal-krill-20639.upstash.io:6379",
-    token:
-      process.env.REDIS_TOKEN?.trim() ||
-      "AVCfAAIncDI3Y2JmNGQ0MTM4NTY0ZWJmYTJiZDM5OGY1YmVhNjBlN3AyMjA2Mzk",
+    url: process.env.REDIS_URL?.trim() || "",
+    token: process.env.REDIS_TOKEN?.trim() || "",
   },
 
   // Behaviour

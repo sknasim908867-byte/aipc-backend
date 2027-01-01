@@ -77,6 +77,20 @@ const ALLOWED = new Set([
     "question-bank",
     "mock-hub",
     "hub",
+    "probable-questions",
+    "probable",
+    "expected-questions",
+    "mistakes",
+    "mistake-vault",
+    "revision-vault",
+    "flashcards",
+    "pomodoro",
+    "focus-timer",
+    "referrals",
+    "refer",
+    "edit-profile",
+    "profile-edit",
+    "classroom-lobby",
 ]);
 
 /**
@@ -100,4 +114,4 @@ export function normalizeGuideScreenName(raw) {
 
 /** Short list for omniscient system prompt (discourages hallucinated routes). */
 export const GUIDE_SCREEN_NAMES_HINT =
-    "home, feed, mocks, exams, wallet, profile, menu, notifications, live-rooms, messages, groups, challenges, battles, bank, leaderboard, classroom, hall-of-fame, result-history, assistant, settings, analytics, ai-tutor, buy-gold, ai-support-chat, question-bank";
+    "home, feed, mocks, mock-test, probable-questions, question-bank, ai-generator, creators-hub, study-journey, mistakes, pomodoro, analytics, result-history, challenges, battles, classroom, kbc, rapid-fire, ai-tutor, wallet, buy-gold, referrals, profile, edit-profile, menu, notifications, support, ai-support-chat, settings, notification-settings";

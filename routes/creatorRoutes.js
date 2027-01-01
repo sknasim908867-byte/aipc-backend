@@ -51,6 +51,8 @@ import {
     getCreatorAutomation,
     updateCreatorAutomation,
     runCreatorAutomationNow,
+    getCreatorAutomationSegmentsHandler,
+    triggerExamAutomationHandler,
     listCreatorEvents,
     createCreatorEvent,
     updateCreatorEvent,
@@ -108,6 +110,14 @@ import {
     appCreateCommerceOrder,
     appVerifyCommercePayment,
 } from '../controllers/creatorCommerceController.js';
+import {
+    appUpsertReview,
+    appGetCreatorReviews,
+    appFlagReview,
+    teacherGetReviews,
+    teacherReplyReview,
+    teacherFlagReview,
+} from '../controllers/creatorReviewController.js';
 
 const router = express.Router();
 
@@ -186,6 +196,10 @@ router.post('/messages/send', protectCreator, sendCreatorPersonalMessage);
 router.get('/automation', protectCreator, getCreatorAutomation);
 router.put('/automation', protectCreator, updateCreatorAutomation);
 router.post('/automation/run-now', protectCreator, runCreatorAutomationNow);
+router.get('/automation/segments', protectCreator, getCreatorAutomationSegmentsHandler);
+router.get('/reviews', protectCreator, teacherGetReviews);
+router.patch('/reviews/:reviewId/reply', protectCreator, teacherReplyReview);
+router.post('/reviews/:reviewId/flag', protectCreator, teacherFlagReview);
 router.get('/events', protectCreator, listCreatorEvents);
 router.post('/events', protectCreator, createCreatorEvent);
 router.patch('/events/:eventId', protectCreator, updateCreatorEvent);
@@ -211,6 +225,7 @@ router.post(
     handleSpreadsheetUpload,
     uploadSpreadsheetQuestions
 );
+router.post('/exams/:examId/automate', protectCreator, triggerExamAutomationHandler);
 router.get('/exams/:examId/leaderboard', protectCreator, getCreatorExamLeaderboard);
 
 // ── Secret Video Playlists (Free / Paid, No-Copy YouTube) ─────────────────────
@@ -262,6 +277,9 @@ router.post('/app/messages', protect, appSendStudentMessageToCreator);
 router.post('/app/messages/:creatorId/read', protect, appMarkCreatorMessagesRead);
 router.post('/app/reports', protect, appSubmitCreatorReport);
 router.get('/app/my-reports', protect, appGetMyCreatorReports);
+router.get('/app/reviews/:creatorCode', protect, appGetCreatorReviews);
+router.post('/app/reviews', protect, appUpsertReview);
+router.post('/app/reviews/:reviewId/flag', protect, appFlagReview);
 router.post('/app/join', protect, appJoinCreatorByCode);
 router.get('/app/hub/:creatorCode', protect, appGetCreatorHubDetail);
 router.get('/app/content/:creatorCode', protect, appGetCreatorContent);

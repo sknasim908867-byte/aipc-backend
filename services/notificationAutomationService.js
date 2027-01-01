@@ -37,6 +37,7 @@ export async function updateNotificationAutomationConfig(updates = {}) {
         "studyJourneyHourly",
         "studyJourneyMorning",
         "studyJourneyRescue",
+        "studyJourneySmartFocus",
         "examCountdownReminder",
         "dailyExamPersonalized",
         "placementNudges",

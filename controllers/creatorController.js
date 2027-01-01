@@ -8,9 +8,11 @@ import CreatorExam from '../models/CreatorExam.js';
 import CreatorExamResult from '../models/CreatorExamResult.js';
 import CreatorAnnouncement from '../models/CreatorAnnouncement.js';
 import CreatorReport from '../models/CreatorReport.js';
+import CreatorReview from '../models/CreatorReview.js';
 import TeacherPlaylist from '../models/TeacherPlaylist.js';
 import CreatorClass from '../models/CreatorClass.js';
 import { CreatorEnrollment } from '../models/CreatorCommerce.js';
+import User from '../models/userModel.js';
 import {
     bumpDiscoverCatalogVersion,
     getDiscoverCatalogVersion,
@@ -544,12 +546,22 @@ export async function updateCreatorProfile(req, res) {
         if (Array.isArray(req.body?.batches)) {
             updates.batches = [...new Set(req.body.batches.map((b) => String(b || '').trim()).filter(Boolean))].slice(0, 30);
         }
+        if (Array.isArray(req.body?.subjects)) {
+            updates.subjects = [...new Set(req.body.subjects.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 20);
+        }
+        if (Array.isArray(req.body?.languages)) {
+            updates.languages = [...new Set(req.body.languages.map((l) => String(l || '').trim()).filter(Boolean))].slice(0, 10);
+        }
+        if (Array.isArray(req.body?.examTags)) {
+            updates.examTags = [...new Set(req.body.examTags.map((t) => String(t || '').trim()).filter(Boolean))].slice(0, 20);
+        }
 
         const updated = await Creator.findByIdAndUpdate(
             req.creator._id,
             { $set: updates },
             { new: true, runValidators: true }
         ).lean();
+        bumpDiscoverCatalogVersion();
 
         return res.json({
             success: true,
@@ -1187,71 +1199,173 @@ export async function getCreatorExamLeaderboard(req, res) {
 export async function getCreatorStudents(req, res) {
     try {
         const creatorId = req.creator._id;
-        const memberships = await CreatorMembership.find({ creatorId })
-            .populate('studentId', 'name email photoUrl targetExam')
-            .sort({ joinedAt: -1 })
-            .limit(200)
-            .lean();
+        const oid = new mongoose.Types.ObjectId(creatorId);
+        const searchQ = String(req.query.q || '').trim().toLowerCase();
+        const filter = String(req.query.filter || 'all').trim().toLowerCase();
+        const sortBy = String(req.query.sort || 'recent').trim().toLowerCase();
+        const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+        const limit = Math.min(200, Math.max(1, Math.floor(Number(req.query.limit) || 100)));
 
-        const attemptStats = await CreatorExamResult.aggregate([
-            { $match: { creatorId: new mongoose.Types.ObjectId(creatorId) } },
-            {
-                $group: {
-                    _id: '$studentId',
-                    attempts: { $sum: 1 },
-                    bestPercentage: { $max: '$percentage' },
-                    avgAccuracy: { $avg: '$accuracy' },
-                    lastAttemptAt: { $max: '$submittedAt' },
-                    studentName: { $last: '$studentName' },
-                    studentEmail: { $last: '$studentEmail' },
+        const [memberships, attemptStats, ledgerAgg, enrollments, reportAgg] = await Promise.all([
+            CreatorMembership.find({ creatorId })
+                .populate('studentId', 'name email phone photoUrl targetExam targetExams')
+                .sort({ joinedAt: -1 })
+                .limit(1000)
+                .lean(),
+            CreatorExamResult.aggregate([
+                { $match: { creatorId: oid } },
+                {
+                    $group: {
+                        _id: '$studentId',
+                        attempts: { $sum: 1 },
+                        bestPercentage: { $max: '$percentage' },
+                        avgPercentage: { $avg: '$percentage' },
+                        avgAccuracy: { $avg: '$accuracy' },
+                        lastAttemptAt: { $max: '$submittedAt' },
+                        studentName: { $last: '$studentName' },
+                        studentEmail: { $last: '$studentEmail' },
+                    },
                 },
-            },
+            ]),
+            CreatorMembership.db
+                .collection('creatorearningledgers')
+                .aggregate([
+                    { $match: { creatorId: oid } },
+                    {
+                        $group: {
+                            _id: '$userId',
+                            paidOrdersCount: { $sum: 1 },
+                            totalSpentPaise: { $sum: '$grossAmountPaise' },
+                            items: { $addToSet: '$itemTitle' },
+                            lastPurchaseAt: { $max: '$createdAt' },
+                        },
+                    },
+                ])
+                .toArray()
+                .catch(() => []),
+            CreatorEnrollment.find({ creatorId: oid })
+                .select('userId itemType itemTitle amountPaidPaise createdAt')
+                .limit(3000)
+                .lean()
+                .catch(() => []),
+            CreatorReport.aggregate([
+                { $match: { creatorId: oid } },
+                { $group: { _id: '$studentId', reportsCount: { $sum: 1 } } },
+            ]).catch(() => []),
         ]);
 
         const statMap = new Map(attemptStats.map((s) => [String(s._id), s]));
-
-        const ledgerAgg = await CreatorMembership.db
-            .collection('creatorearningledgers')
-            .aggregate([
-                { $match: { creatorId: new mongoose.Types.ObjectId(creatorId) } },
-                {
-                    $group: {
-                        _id: '$userId',
-                        paidOrdersCount: { $sum: 1 },
-                        totalSpentPaise: { $sum: '$grossAmountPaise' },
-                        items: { $addToSet: '$itemTitle' },
-                    },
-                },
-            ])
-            .toArray()
-            .catch(() => []);
         const paidMap = new Map(ledgerAgg.map((l) => [String(l._id), l]));
+        const reportMap = new Map(reportAgg.map((r) => [String(r._id), r.reportsCount]));
+        const enrMap = new Map();
+        for (const enr of enrollments) {
+            const uid = String(enr.userId);
+            if (!enrMap.has(uid)) enrMap.set(uid, { titles: [], count: 0, spentPaise: 0, lastAt: null });
+            const bucket = enrMap.get(uid);
+            bucket.count += 1;
+            bucket.spentPaise += Number(enr.amountPaidPaise || 0);
+            if (enr.itemTitle) bucket.titles.push(enr.itemTitle);
+            if (!bucket.lastAt || new Date(enr.createdAt) > new Date(bucket.lastAt)) bucket.lastAt = enr.createdAt;
+        }
 
-        const students = memberships.map((m) => {
+        const since7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        const allStudents = memberships.map((m) => {
             const u = m.studentId && typeof m.studentId === 'object' ? m.studentId : null;
             const sid = u ? String(u._id) : String(m.studentId);
             const st = statMap.get(sid);
             const paid = paidMap.get(sid);
+            const enr = enrMap.get(sid);
+            const attempts = st?.attempts || 0;
+            const avgPercentage = Math.round((st?.avgPercentage || 0) * 10) / 10;
+            const bestPercentage = Math.round((st?.bestPercentage || 0) * 10) / 10;
+            const avgAccuracy = Math.round((st?.avgAccuracy || 0) * 10) / 10;
+            const isRecentActive = st?.lastAttemptAt && new Date(st.lastAttemptAt) >= since7d;
+            const isPaidBuyer = Boolean((paid && paid.paidOrdersCount > 0) || (enr && enr.spentPaise > 0) || (enr && enr.titles.length > 0));
+            const purchasedItems = [...new Set([...(paid?.items || []), ...(enr?.titles || [])])].filter(Boolean);
+            const performanceBadge =
+                attempts === 0
+                    ? 'Inactive'
+                    : avgPercentage >= 75
+                      ? 'Top Performer'
+                      : avgPercentage >= 45
+                        ? 'Good'
+                        : 'Needs Help';
+
             return {
                 studentId: sid,
                 name: u?.name || st?.studentName || 'Student',
                 email: u?.email || st?.studentEmail || '',
                 phone: u?.phone || '',
                 photoUrl: u?.photoUrl || '',
-                targetExam: u?.targetExam || '',
+                targetExam: u?.targetExam || (Array.isArray(u?.targetExams) ? u.targetExams[0] : '') || '',
                 joinedAt: m.joinedAt,
-                attempts: st?.attempts || 0,
-                bestPercentage: Math.round((st?.bestPercentage || 0) * 10) / 10,
-                avgAccuracy: Math.round((st?.avgAccuracy || 0) * 10) / 10,
+                attempts,
+                avgPercentage,
+                bestPercentage,
+                avgAccuracy,
                 lastAttemptAt: st?.lastAttemptAt || null,
-                isPaidBuyer: Boolean(paid && paid.paidOrdersCount > 0),
-                paidOrdersCount: paid?.paidOrdersCount || 0,
-                totalSpentInr: Math.round((paid?.totalSpentPaise || 0) / 100),
-                purchasedItems: paid?.items || [],
+                isActive7d: Boolean(isRecentActive),
+                performanceBadge,
+                reportsCount: reportMap.get(sid) || 0,
+                isPaidBuyer,
+                paidOrdersCount: Math.max(paid?.paidOrdersCount || 0, enr?.count || 0),
+                totalSpentInr: Math.round(Math.max(paid?.totalSpentPaise || 0, enr?.spentPaise || 0) / 100),
+                lastPurchaseAt: paid?.lastPurchaseAt || enr?.lastAt || null,
+                purchasedItems,
             };
         });
 
-        return res.json({ success: true, students });
+        const summary = {
+            total: allStudents.length,
+            paid: allStudents.filter((s) => s.isPaidBuyer).length,
+            free: allStudents.filter((s) => !s.isPaidBuyer).length,
+            toppers: allStudents.filter((s) => s.performanceBadge === 'Top Performer').length,
+            needsHelp: allStudents.filter((s) => s.performanceBadge === 'Needs Help').length,
+            inactive: allStudents.filter((s) => s.attempts === 0).length,
+            totalRevenueInr: allStudents.reduce((acc, s) => acc + (s.totalSpentInr || 0), 0),
+        };
+
+        let filtered = allStudents;
+        if (filter === 'paid') filtered = filtered.filter((s) => s.isPaidBuyer);
+        else if (filter === 'free') filtered = filtered.filter((s) => !s.isPaidBuyer);
+        else if (filter === 'toppers') filtered = filtered.filter((s) => s.performanceBadge === 'Top Performer');
+        else if (filter === 'good') filtered = filtered.filter((s) => s.performanceBadge === 'Good');
+        else if (filter === 'needs_help') filtered = filtered.filter((s) => s.performanceBadge === 'Needs Help');
+        else if (filter === 'inactive') filtered = filtered.filter((s) => s.attempts === 0);
+
+        if (searchQ) {
+            filtered = filtered.filter((s) =>
+                [s.name, s.email, s.phone, s.targetExam, ...s.purchasedItems]
+                    .join(' ')
+                    .toLowerCase()
+                    .includes(searchQ)
+            );
+        }
+
+        if (sortBy === 'spent') {
+            filtered.sort((a, b) => b.totalSpentInr - a.totalSpentInr || b.avgPercentage - a.avgPercentage);
+        } else if (sortBy === 'score') {
+            filtered.sort((a, b) => b.avgPercentage - a.avgPercentage || b.attempts - a.attempts);
+        } else if (sortBy === 'attempts') {
+            filtered.sort((a, b) => b.attempts - a.attempts || b.avgPercentage - a.avgPercentage);
+        } else {
+            filtered.sort((a, b) => new Date(b.joinedAt) - new Date(a.joinedAt));
+        }
+
+        const totalFiltered = filtered.length;
+        const students = filtered.slice((page - 1) * limit, page * limit);
+
+        return res.json({
+            success: true,
+            summary,
+            students,
+            pagination: {
+                page,
+                limit,
+                total: totalFiltered,
+                pages: Math.max(1, Math.ceil(totalFiltered / limit)),
+            },
+        });
     } catch (err) {
         console.error('❌ [CREATOR STUDENTS] error:', err);
         return res.status(500).json({ success: false, message: 'Failed to load students.' });
@@ -1264,6 +1378,8 @@ export async function getCreatorStudents(req, res) {
 
 const DISCOVER_CATALOG_TTL_MS = 20_000;
 let _discoverCatalogCache = null; // { ver, exp, data }
+const CREATOR_PUBLIC_SELECT =
+    'name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats subjects languages examTags ratingStats createdAt';
 
 async function getCachedDiscoverCatalog() {
     const now = Date.now();
@@ -1273,27 +1389,27 @@ async function getCachedDiscoverCatalog() {
     }
     const [rawFeaturedCreators, priorityPlaylists, priorityClasses, priorityPaidExams] = await Promise.all([
         Creator.find({ isActive: true, approvalStatus: { $ne: 'blocked' } })
-            .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
-            .sort({ isVerified: -1, 'stats.totalPlaylists': -1, 'stats.totalAttempts': -1, createdAt: -1 })
-            .limit(30)
+            .select(CREATOR_PUBLIC_SELECT)
+            .sort({ 'ratingStats.average': -1, isVerified: -1, 'stats.totalPlaylists': -1, 'stats.totalAttempts': -1, createdAt: -1 })
+            .limit(100)
             .lean(),
         TeacherPlaylist.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
             .select('title description subject examTag thumbnailUrl priceInr lessonsCount enrolledCount creatorCode creatorId')
             .populate('creatorId', CREATOR_BRANDING_SELECT)
             .sort({ enrolledCount: -1, createdAt: -1 })
-            .limit(8)
+            .limit(12)
             .lean(),
         CreatorClass.find({ status: 'published', isFree: false, priceInr: { $gt: 0 } })
             .select('title description subject examTag thumbnailUrl priceInr durationLabel enrolledCount creatorCode creatorId')
             .populate('creatorId', CREATOR_BRANDING_SELECT)
             .sort({ enrolledCount: -1, createdAt: -1 })
-            .limit(6)
+            .limit(10)
             .lean(),
         CreatorExam.find({ status: 'LIVE', isPaid: true, priceInr: { $gt: 0 } })
             .select('title subject batchName priceInr totalQuestions durationMinutes creatorCode creatorId stats')
             .populate('creatorId', CREATOR_BRANDING_SELECT)
             .sort({ enrolledCount: -1, createdAt: -1 })
-            .limit(6)
+            .limit(10)
             .lean(),
     ]);
     const data = { rawFeaturedCreators, priorityPlaylists, priorityClasses, priorityPaidExams };
@@ -1301,14 +1417,73 @@ async function getCachedDiscoverCatalog() {
     return data;
 }
 
+function buildStudentMatchScore(creator, prefs) {
+    const hay = [
+        creator.category,
+        creator.orgType,
+        creator.tagline,
+        creator.bio,
+        creator.channelName,
+        ...(creator.subjects || []),
+        ...(creator.examTags || []),
+        ...(creator.languages || []),
+    ]
+        .join(' ')
+        .toLowerCase();
+    const reasons = [];
+    let score = 0;
+
+    for (const exam of prefs.exams) {
+        const token = String(exam || '').trim().toLowerCase();
+        if (token.length >= 2 && hay.includes(token)) {
+            score += 40;
+            reasons.push(`Matches ${exam}`);
+            break;
+        }
+    }
+    for (const sub of prefs.weakSubjects) {
+        const token = String(sub || '').trim().toLowerCase();
+        if (token.length >= 2 && hay.includes(token)) {
+            score += 25;
+            reasons.push(`Covers ${sub}`);
+            break;
+        }
+    }
+    if (prefs.language) {
+        const lang = prefs.language.toLowerCase();
+        const langs = (creator.languages || []).map((l) => String(l).toLowerCase());
+        if (langs.some((l) => l.includes(lang)) || hay.includes(lang)) {
+            score += 18;
+            reasons.push(`${prefs.language} friendly`);
+        }
+    }
+    const avg = Number(creator.ratingStats?.average || 0);
+    const cnt = Number(creator.ratingStats?.count || 0);
+    if (avg >= 4.0 && cnt >= 1) {
+        score += avg * 8;
+        reasons.push(`Top rated ${avg.toFixed(1)}★`);
+    }
+    if (creator.isVerified) score += 12;
+    if (creator.hasPaidCourses) score += 10;
+    return { score, matchReasons: reasons.slice(0, 2) };
+}
+
 export async function appDiscoverCreators(req, res) {
     try {
         const studentId = String(req.user.id || req.user._id);
+        const q = String(req.query.q || '').trim().toLowerCase();
+        const orgType = String(req.query.orgType || '').trim().toLowerCase();
+        const category = String(req.query.category || '').trim().toLowerCase();
+        const subject = String(req.query.subject || '').trim().toLowerCase();
+        const language = String(req.query.language || '').trim().toLowerCase();
+        const examTag = String(req.query.examTag || '').trim().toLowerCase();
+        const priceType = String(req.query.priceType || 'all').trim().toLowerCase();
+        const minRating = Number(req.query.minRating) || 0;
+        const verifiedOnly = String(req.query.verifiedOnly || '') === 'true' || req.query.verifiedOnly === '1';
+        const sortBy = String(req.query.sort || 'recommended').trim().toLowerCase();
 
-        const [memberships, catalog, myResults, myEnrollments] = await Promise.all([
-            CreatorMembership.find({ studentId })
-                .sort({ joinedAt: -1 })
-                .lean(),
+        const [memberships, catalog, myResults, myEnrollments, studentUser] = await Promise.all([
+            CreatorMembership.find({ studentId }).sort({ joinedAt: -1 }).lean(),
             getCachedDiscoverCatalog(),
             CreatorExamResult.find({ studentId })
                 .select('examId creatorId creatorCode creatorBranding examTitle score totalMarks percentage rank totalParticipants submittedAt')
@@ -1317,35 +1492,171 @@ export async function appDiscoverCreators(req, res) {
                 .limit(15)
                 .lean(),
             CreatorEnrollment.find({ userId: studentId }).select('itemType itemId').lean(),
+            mongoose.isValidObjectId(studentId)
+                ? User.findById(studentId)
+                      .select('targetExams profile.targetExam preferredLanguage appLanguage userPsychology.weakSubjects')
+                      .lean()
+                      .catch(() => null)
+                : null,
         ]);
 
         const { rawFeaturedCreators, priorityPlaylists, priorityClasses, priorityPaidExams } = catalog;
-
         const enrolledSet = new Set(myEnrollments.map((e) => `${e.itemType}:${String(e.itemId)}`));
         const paidTeacherBoostIds = new Set([
             ...priorityPlaylists.map((p) => String(p.creatorId?._id || p.creatorId || '')),
             ...priorityClasses.map((c) => String(c.creatorId?._id || c.creatorId || '')),
             ...priorityPaidExams.map((e) => String(e.creatorId?._id || e.creatorId || '')),
         ]);
+        const lowestPriceByCreator = new Map();
+        const bumpMinPrice = (cid, price) => {
+            if (!cid || !(price > 0)) return;
+            const prev = lowestPriceByCreator.get(cid);
+            if (prev === undefined || price < prev) lowestPriceByCreator.set(cid, price);
+        };
+        priorityPlaylists.forEach((p) => bumpMinPrice(String(p.creatorId?._id || p.creatorId || ''), p.priceInr));
+        priorityClasses.forEach((c) => bumpMinPrice(String(c.creatorId?._id || c.creatorId || ''), c.priceInr));
+        priorityPaidExams.forEach((e) => bumpMinPrice(String(e.creatorId?._id || e.creatorId || ''), e.priceInr));
 
-        const featuredCreators = [...rawFeaturedCreators]
-            .map((c) => ({
+        const langCodeMap = { bn: 'Bengali', hi: 'Hindi', en: 'English' };
+        const prefs = {
+            exams: [
+                ...(Array.isArray(studentUser?.targetExams) ? studentUser.targetExams : []),
+                ...String(studentUser?.profile?.targetExam || '')
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+            ].slice(0, 8),
+            weakSubjects: Array.isArray(studentUser?.userPsychology?.weakSubjects)
+                ? studentUser.userPsychology.weakSubjects.slice(0, 5)
+                : [],
+            language:
+                studentUser?.preferredLanguage ||
+                langCodeMap[String(studentUser?.appLanguage || '').toLowerCase()] ||
+                '',
+        };
+
+        const enrichedAll = rawFeaturedCreators.map((c) => {
+            const cid = String(c._id);
+            const hasPaidCourses = paidTeacherBoostIds.has(cid);
+            const { score, matchReasons } = buildStudentMatchScore({ ...c, hasPaidCourses }, prefs);
+            return {
                 ...c,
-                hasPaidCourses: paidTeacherBoostIds.has(String(c._id)),
-            }))
-            .sort((a, b) => {
-                const scoreA = (a.hasPaidCourses ? 1000 : 0) + (a.isVerified ? 500 : 0) + (a.stats?.totalPlaylists || 0) * 15 + (a.stats?.totalStudents || 0);
-                const scoreB = (b.hasPaidCourses ? 1000 : 0) + (b.isVerified ? 500 : 0) + (b.stats?.totalPlaylists || 0) * 15 + (b.stats?.totalStudents || 0);
-                return scoreB - scoreA;
-            })
-            .slice(0, 20);
+                hasPaidCourses,
+                startingPriceInr: lowestPriceByCreator.get(cid) || 0,
+                matchScore: score,
+                matchReasons,
+            };
+        });
 
-        const featuredById = new Map(rawFeaturedCreators.map((c) => [String(c._id), c]));
+        // Build facet metadata for filter chips
+        const categorySet = new Set();
+        const orgSet = new Set();
+        const langSet = new Set();
+        const subjectSet = new Set();
+        for (const c of enrichedAll) {
+            if (c.category) categorySet.add(c.category);
+            if (c.orgType) orgSet.add(c.orgType);
+            (c.languages || []).forEach((l) => l && langSet.add(l));
+            (c.subjects || []).forEach((s) => s && subjectSet.add(s));
+        }
+
+        const recommendedCreators = [...enrichedAll]
+            .sort((a, b) => b.matchScore - a.matchScore || (b.ratingStats?.average || 0) - (a.ratingStats?.average || 0))
+            .slice(0, 6);
+
+        let filtered = enrichedAll;
+        if (q) {
+            filtered = filtered.filter((c) =>
+                [
+                    c.channelName,
+                    c.name,
+                    c.category,
+                    c.orgType,
+                    c.tagline,
+                    c.creatorCode,
+                    ...(c.subjects || []),
+                    ...(c.examTags || []),
+                    ...(c.languages || []),
+                ]
+                    .join(' ')
+                    .toLowerCase()
+                    .includes(q)
+            );
+        }
+        if (orgType && orgType !== 'all') {
+            filtered = filtered.filter((c) => String(c.orgType || '').toLowerCase() === orgType);
+        }
+        if (category && category !== 'all') {
+            filtered = filtered.filter((c) => String(c.category || '').toLowerCase().includes(category));
+        }
+        if (subject) {
+            filtered = filtered.filter((c) =>
+                [c.category, c.tagline, ...(c.subjects || []), ...(c.examTags || [])]
+                    .join(' ')
+                    .toLowerCase()
+                    .includes(subject)
+            );
+        }
+        if (language) {
+            filtered = filtered.filter((c) =>
+                [...(c.languages || []), c.tagline, c.bio].join(' ').toLowerCase().includes(language)
+            );
+        }
+        if (examTag) {
+            filtered = filtered.filter((c) =>
+                [c.category, c.tagline, c.bio, ...(c.examTags || [])].join(' ').toLowerCase().includes(examTag)
+            );
+        }
+        if (priceType === 'paid') {
+            filtered = filtered.filter((c) => c.hasPaidCourses);
+        } else if (priceType === 'free') {
+            filtered = filtered.filter((c) => !c.hasPaidCourses || (c.stats?.totalPlaylists || 0) > 0);
+        }
+        if (minRating > 0) {
+            filtered = filtered.filter((c) => Number(c.ratingStats?.average || 0) >= minRating);
+        }
+        if (verifiedOnly) {
+            filtered = filtered.filter((c) => Boolean(c.isVerified));
+        }
+
+        if (sortBy === 'top_rated') {
+            filtered.sort(
+                (a, b) =>
+                    Number(b.ratingStats?.average || 0) - Number(a.ratingStats?.average || 0) ||
+                    Number(b.ratingStats?.count || 0) - Number(a.ratingStats?.count || 0)
+            );
+        } else if (sortBy === 'popular') {
+            filtered.sort((a, b) => (b.stats?.totalStudents || 0) - (a.stats?.totalStudents || 0));
+        } else if (sortBy === 'newest') {
+            filtered.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+        } else if (sortBy === 'price_low') {
+            filtered.sort((a, b) => (a.startingPriceInr || 999999) - (b.startingPriceInr || 999999));
+        } else {
+            filtered.sort((a, b) => {
+                const scoreA =
+                    a.matchScore +
+                    (a.hasPaidCourses ? 500 : 0) +
+                    (a.isVerified ? 250 : 0) +
+                    (a.ratingStats?.average || 0) * 60 +
+                    (a.stats?.totalStudents || 0);
+                const scoreB =
+                    b.matchScore +
+                    (b.hasPaidCourses ? 500 : 0) +
+                    (b.isVerified ? 250 : 0) +
+                    (b.ratingStats?.average || 0) * 60 +
+                    (b.stats?.totalStudents || 0);
+                return scoreB - scoreA;
+            });
+        }
+
+        const featuredCreators = filtered.slice(0, 40);
+
+        const featuredById = new Map(enrichedAll.map((c) => [String(c._id), c]));
         const joinedCreatorIds = memberships.map((m) => m.creatorId);
         const missingJoinedIds = joinedCreatorIds.filter((id) => !featuredById.has(String(id)));
         const fetchedMissing = missingJoinedIds.length
             ? await Creator.find({ _id: { $in: missingJoinedIds }, isActive: true, approvalStatus: { $ne: 'blocked' } })
-                  .select('name channelName bio avatarUrl youtubeUrl telegramUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
+                  .select(CREATOR_PUBLIC_SELECT)
                   .lean()
             : [];
         const fetchedMap = new Map(fetchedMissing.map((c) => [String(c._id), c]));
@@ -1403,9 +1714,17 @@ export async function appDiscoverCreators(req, res) {
         return res.json({
             success: true,
             joinedCreators,
+            recommendedCreators,
             featuredCreators,
             priorityPaidCourses,
             recentResults: enrichedRecentResults,
+            studentPrefs: prefs,
+            availableFilters: {
+                orgTypes: [...orgSet],
+                categories: [...categorySet].slice(0, 16),
+                languages: [...langSet].slice(0, 10),
+                subjects: [...subjectSet].slice(0, 16),
+            },
         });
     } catch (err) {
         console.error('❌ [APP CREATOR DISCOVER] error:', err);
@@ -1491,14 +1810,14 @@ export async function appGetCreatorHubDetail(req, res) {
             .trim();
 
         const creator = await Creator.findOne({ creatorCode: code, isActive: true })
-            .select('name channelName bio avatarUrl youtubeUrl telegramUrl whatsappNumber whatsappGroupUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats')
+            .select('name channelName bio avatarUrl youtubeUrl telegramUrl whatsappNumber whatsappGroupUrl category orgType tagline brandColor address websiteUrl creatorCode isVerified approvalStatus stats subjects languages examTags ratingStats')
             .lean();
 
         if (!creator) {
             return res.status(404).json({ success: false, message: 'Creator not found.' });
         }
 
-        const [exams, myResults, membership, announcements, examEnrollments] = await Promise.all([
+        const [exams, myResults, membership, announcements, examEnrollments, topReviews, myReview] = await Promise.all([
             CreatorExam.find({
                 creatorId: creator._id,
                 status: { $in: ['LIVE', 'ENDED'] },
@@ -1518,6 +1837,12 @@ export async function appGetCreatorHubDetail(req, res) {
             CreatorEnrollment.find({ userId: studentId, creatorId: creator._id, itemType: 'exam' })
                 .select('itemId')
                 .lean(),
+            CreatorReview.find({ creatorId: creator._id, status: { $in: ['visible', 'flagged'] } })
+                .select('-flagRequests.reporterId')
+                .sort({ createdAt: -1 })
+                .limit(3)
+                .lean(),
+            CreatorReview.findOne({ creatorId: creator._id, userId: studentId, targetType: 'creator', targetId: null }).lean(),
         ]);
 
         const enrolledExamIds = new Set(examEnrollments.map((e) => String(e.itemId)));
@@ -1547,6 +1872,10 @@ export async function appGetCreatorHubDetail(req, res) {
             creator,
             creatorBranding,
             isJoined: Boolean(membership),
+            canReview: Boolean(membership || myResults.length > 0 || examEnrollments.length > 0),
+            ratingStats: creator.ratingStats || { average: 0, count: 0, distribution: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
+            topReviews: topReviews.map((r) => ({ ...r, flagRequests: undefined, isMine: String(r.userId) === studentId })),
+            myReview,
             exams: enrichedExams,
             announcements,
         });

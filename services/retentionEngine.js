@@ -24,6 +24,7 @@ import {
     runHourlyEngagementPush,
     runTimetableSlotPush,
     runFocusGuardMidSlotCheck,
+    runSmartStudyFocusPush,
 } from "./studyJourney/studyJourneyPushService.js";
 import mongoose    from "mongoose";
 import User             from "../models/userModel.js";
@@ -857,6 +858,14 @@ export const startRetentionEngine = () => {
         cron.schedule("0 23 * * *", () => runRescuePush().catch(() => {}), {
             timezone: "Asia/Kolkata",
             name: "study-journey:rescue",
+        })
+    );
+
+    // Study Journey — 5:30 PM IST smart focus nudge (Revision Vault / Friend Circle / Pomodoro)
+    _retentionCronTasks.push(
+        cron.schedule("30 17 * * *", () => runSmartStudyFocusPush().catch(() => {}), {
+            timezone: "Asia/Kolkata",
+            name: "study-journey:smart-focus",
         })
     );
 

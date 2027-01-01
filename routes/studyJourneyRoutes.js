@@ -38,6 +38,14 @@ import {
     postFocusGuardRevoke,
     postFocusGuardSync,
 } from "../controllers/focusGuardController.js";
+import {
+    getPracticeAccessHandler,
+    postPracticeAdUnlockHandler,
+    postPracticeStartHandler,
+    postPracticeSave,
+    getPracticeSummaryHandler,
+    getPracticeDetailHandler,
+} from "../controllers/practiceArchiveController.js";
 
 const router = express.Router();
 
@@ -75,5 +83,11 @@ router.get("/timetable", protect, getStudyJourneyTimetable);
 router.get("/timetable/hub", protect, getStudyJourneyTimetableHub);
 router.put("/timetable", protect, putStudyJourneyTimetable);
 router.post("/timetable/personal-group", protect, postStudyJourneyPersonalGroup);
+router.get("/practice/access", protect, getPracticeAccessHandler);
+router.post("/practice/ad-unlock", protect, postPracticeAdUnlockHandler);
+router.post("/practice/start", protect, postPracticeStartHandler);
+router.post("/practice/save", protect, postPracticeSave);
+router.get("/practice/summary", protect, getPracticeSummaryHandler);
+router.get("/practice/:sessionId", protect, getPracticeDetailHandler);
 
 export default router;

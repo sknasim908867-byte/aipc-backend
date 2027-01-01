@@ -70,6 +70,8 @@ const creatorPlatformConfigSchema = new mongoose.Schema(
             freeMaterialLimit: { type: Number, default: 10, min: 0 },
             freeExamLimit: { type: Number, default: 10, min: 0 },
             autoVerifyPayments: { type: Boolean, default: false },
+            bonusesEnabled: { type: Boolean, default: true },
+            bonusPausedNotice: { type: String, default: '', trim: true, maxlength: 400 },
             milestoneTiers: {
                 type: [
                     {

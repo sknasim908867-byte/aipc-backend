@@ -17,33 +17,53 @@ import UserActivity from "../models/UserActivity.js"; // Ensure this model exist
 const getTodayDate = () => new Date().toISOString().split("T")[0];
 
 // ======================================================
-// 1. 🔥 MISTAKE VAULT (Save Errors for Review)
+// 1. 🔥 MISTAKE VAULT (Save Errors for Review & Spaced Recall)
 // ======================================================
 export const saveMistake = async (req, res) => {
     try {
-        const { questionId, examId, userAnswer, correctAnswer, subject, questionText } = req.body;
+        const {
+            questionId,
+            examId,
+            userAnswer,
+            correctAnswer,
+            subject,
+            questionText,
+            explanation,
+            options,
+        } = req.body || {};
         const userId = req.user._id;
+        const safeQId = String(questionId || "").trim().slice(0, 200);
+        if (!safeQId) {
+            return res.status(400).json({ success: false, message: "questionId is required" });
+        }
 
-        // Upsert: If mistake exists, update it. If not, create new.
-        await Mistake.findOneAndUpdate(
-            { userId, questionId },
+        const safeOptions = Array.isArray(options)
+            ? options.slice(0, 6).map((o) => (typeof o === "string" ? o : String(o?.text ?? "")).slice(0, 300))
+            : [];
+
+        // Upsert: If mistake exists, update it & bump reviewCount.
+        const doc = await Mistake.findOneAndUpdate(
+            { userId, questionId: safeQId },
             {
                 $set: {
                     userId,
-                    examId,
-                    questionId,
-                    questionText, // Optional: Store text for quick review
-                    userAnswer,
-                    correctAnswer,
-                    subject,
-                    savedAt: new Date()
+                    examId: examId ? String(examId).slice(0, 120) : undefined,
+                    questionId: safeQId,
+                    questionText: String(questionText || "").slice(0, 1200),
+                    userAnswer: String(userAnswer || "").slice(0, 400),
+                    correctAnswer: String(correctAnswer || "").slice(0, 400),
+                    subject: String(subject || "General").slice(0, 120),
+                    explanation: String(explanation || "").slice(0, 1500),
+                    ...(safeOptions.length ? { options: safeOptions } : {}),
+                    mastered: false,
+                    savedAt: new Date(),
                 },
-                $inc: { reviewCount: 1 } // Track how many times user got this wrong
+                $inc: { reviewCount: 1 },
             },
-            { upsert: true, new: true }
-        );
+            { upsert: true, new: true },
+        ).lean();
 
-        res.status(201).json({ success: true, message: "Saved to Revision Vault 📚" });
+        res.status(201).json({ success: true, message: "Saved to Revision Vault 📚", data: doc });
     } catch (error) {
         console.error("Mistake Save Error:", error);
         res.status(500).json({ success: false, message: "Save failed" });
@@ -52,19 +72,64 @@ export const saveMistake = async (req, res) => {
 
 export const getMistakes = async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = 20;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 30));
         const skip = (page - 1) * limit;
+        const subject = req.query.subject ? String(req.query.subject).trim() : "";
+        const includeMastered = req.query.includeMastered === "1" || req.query.includeMastered === "true";
 
-        const mistakes = await Mistake.find({ userId: req.user._id })
-            .sort({ savedAt: -1 })
-            .skip(skip)
-            .limit(limit)
-            .lean();
+        const filter = { userId: req.user._id };
+        if (!includeMastered) filter.mastered = { $ne: true };
+        if (subject && subject.toLowerCase() !== "all") filter.subject = subject;
 
-        res.json({ success: true, count: mistakes.length, data: mistakes });
+        const [mistakes, total, subjects] = await Promise.all([
+            Mistake.find(filter)
+                .sort({ savedAt: -1, createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            Mistake.countDocuments(filter),
+            Mistake.distinct("subject", { userId: req.user._id, mastered: { $ne: true } }),
+        ]);
+
+        res.json({
+            success: true,
+            count: mistakes.length,
+            total,
+            hasMore: skip + mistakes.length < total,
+            subjects: (subjects || []).filter(Boolean),
+            data: mistakes,
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: "Fetch failed" });
+    }
+};
+
+export const toggleMistakeMastered = async (req, res) => {
+    try {
+        const questionId = String(req.params.questionId || "").trim();
+        if (!questionId) return res.status(400).json({ success: false, message: "questionId required" });
+        const mastered = req.body?.mastered !== false;
+        const doc = await Mistake.findOneAndUpdate(
+            { userId: req.user._id, questionId },
+            { $set: { mastered, masteredAt: mastered ? new Date() : null } },
+            { new: true },
+        ).lean();
+        if (!doc) return res.status(404).json({ success: false, message: "Mistake not found" });
+        res.json({ success: true, data: doc });
+    } catch {
+        res.status(500).json({ success: false, message: "Update failed" });
+    }
+};
+
+export const deleteMistake = async (req, res) => {
+    try {
+        const questionId = String(req.params.questionId || "").trim();
+        if (!questionId) return res.status(400).json({ success: false, message: "questionId required" });
+        await Mistake.deleteOne({ userId: req.user._id, questionId });
+        res.json({ success: true, message: "Removed from Revision Vault" });
+    } catch {
+        res.status(500).json({ success: false, message: "Delete failed" });
     }
 };
 

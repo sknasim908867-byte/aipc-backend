@@ -120,6 +120,40 @@ const creatorSchema = new mongoose.Schema(
             type: [String],
             default: [],
         },
+        subjects: {
+            type: [String],
+            default: [],
+        },
+        languages: {
+            type: [String],
+            default: [],
+        },
+        examTags: {
+            type: [String],
+            default: [],
+        },
+        bonusPaused: {
+            type: Boolean,
+            default: false,
+        },
+        bonusPausedReason: {
+            type: String,
+            default: '',
+            trim: true,
+            maxlength: [400, 'Bonus pause reason cannot exceed 400 characters'],
+        },
+        ratingStats: {
+            average: { type: Number, default: 0, min: 0, max: 5 },
+            count: { type: Number, default: 0, min: 0 },
+            distribution: {
+                1: { type: Number, default: 0 },
+                2: { type: Number, default: 0 },
+                3: { type: Number, default: 0 },
+                4: { type: Number, default: 0 },
+                5: { type: Number, default: 0 },
+            },
+            updatedAt: { type: Date, default: null },
+        },
         creatorCode: {
             type: String,
             unique: true,

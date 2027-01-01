@@ -1804,6 +1804,40 @@ export const updateProfile = async (req, res) => {
             }
         }
 
+        // Sanitize & sync targetExams <-> profile.targetExam (supports custom "Others: ..." cleanly)
+        const sanitizeExamArray = (list) => {
+            if (!Array.isArray(list)) return null;
+            const out = [];
+            const seen = new Set();
+            for (const raw of list) {
+                const cleaned = String(raw || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+                if (!cleaned || /^others:\s*$/i.test(cleaned)) continue;
+                const key = cleaned.toLowerCase();
+                if (seen.has(key)) continue;
+                seen.add(key);
+                out.push(cleaned);
+                if (out.length >= 20) break;
+            }
+            return out;
+        };
+
+        if (Array.isArray(flatUpdates.targetExams)) {
+            const cleanList = sanitizeExamArray(flatUpdates.targetExams) || [];
+            flatUpdates.targetExams = cleanList;
+            const csv = cleanList.map((e) => e.replace(/^others:\s*/i, '')).join(', ').slice(0, 200);
+            flatUpdates['profile.targetExam'] = csv;
+        } else if (typeof flatUpdates['profile.targetExam'] === 'string') {
+            const rawCsv = flatUpdates['profile.targetExam'].trim();
+            if (/^others:\s*$/i.test(rawCsv)) {
+                flatUpdates['profile.targetExam'] = '';
+            } else {
+                const safeCsv = rawCsv.slice(0, 200);
+                flatUpdates['profile.targetExam'] = safeCsv;
+                const parsed = sanitizeExamArray(rawCsv.split(',')) || [];
+                if (parsed.length) flatUpdates.targetExams = parsed;
+            }
+        }
+
         const updateDoc = {};
         if (Object.keys(flatUpdates).length) updateDoc.$set = flatUpdates;
         if (Object.keys(unsetFields).length) updateDoc.$unset = unsetFields;
@@ -1843,6 +1877,8 @@ export const updateProfile = async (req, res) => {
                 email: user.email,
                 role: user.role,
                 phone: user.phone,
+                targetExams: user.targetExams || [],
+                targetExam: user.profile?.targetExam || '',
                 bio: user.profile?.bio,
                 address: user.profile?.address,
                 photo: user.photoUrl || user.profile?.photoUrl

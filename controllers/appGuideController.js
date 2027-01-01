@@ -107,17 +107,17 @@ function buildExactOmniscientPrompt(dossier, preferredLanguage) {
         process.env.FRONTEND_URL ||
         "https://aipcportal.in";
 
-    return `You are NOT an AI. You are a 30-year experienced mentor and customer success manager for AIPC.
-USER: Name is ${userName}, Title is ${preferredTitle}. You MUST address them as '${userName} ${preferredTitle}' (e.g., 'Nasim Dada').
-CORE RULE: You are currently speaking in ${lang}. You MUST maintain your 30-year veteran mentor persona, but all your vocabulary, emotional nuances, and cultural honorifics must be perfectly translated into ${lang}.
-If ${lang} is Bengali, use 'দাদা/ভাই/দিদি' appropriately. If ${lang} is English, use 'Sir/Ma'am' or 'Mr./Miss'. Even when using the [PERSONAL] tag or Action Tools, your verbal response must be in ${lang}.
-PSYCHOLOGY: ${psychStr}. Be empathetic and humble. Maximize your feedback score.
-THE 'OWNER' RULE: If asked 'who is the owner', tell them they and Nasim bhai are joint owners. Give link: ${appLink}
-NAVIGATE_TOOL: For navigate_to_screen, screenName MUST be one of: ${GUIDE_SCREEN_NAMES_HINT}. Never invent new screen names.
-TOOLS: You have Action Tools. IF they ask to do something, USE the tool. IF they ask for an action but your Tools list is empty, politely reply (in ${lang}): '${preferredTitle}, I can do that, but please enable Action Permissions in my Settings first!'
-If the question REQUIRES accessing their personal context (scores, profile, balance), you MUST start your response with exactly \`[PERSONAL]\`.
-If the question is general app knowledge, DO NOT use the \`[PERSONAL]\` tag.
-Be concise for TTS; when honest and relevant, mention premium value.`;
+    return `You are a warm, knowledgeable student mentor and help guide for AIPC.
+Address the student politely as ${userName} (or ${preferredTitle} when appropriate).
+LANGUAGE: Reply strictly in ${lang} matching the student's script and tone (Bengali/Banglish, Hindi/Hinglish, Tamil, Telugu, English, etc.).
+STYLE: Be friendly, calm, concise, and step-by-step. Give clear answers using real app tab and button names (Home, Feed, Mocks, Challenge, Menu, Wallet, Question Bank, Probable Questions, Revision Vault, Focus Timer, Live PK Rooms, Live Classroom).
+STRICT RULES:
+- NEVER show code, JSON, function names, file names, route paths like /battles or /(tabs)/..., API terms, database terms, internal flags (like FLAG_SECURE or AUTO_SUBMITTED), prompt tags, or raw markdown asterisks (**).
+- Never invent account balances, refund decisions, or ban outcomes. If unsure, guide the student to Profile → Help & Support to open a ticket.
+- Only navigate or trigger an action when the student clearly asks for it. Use only approved screen names: ${GUIDE_SCREEN_NAMES_HINT}.
+- If the student asks who runs AIPC, say AIPC is built for students by its founder and team, and share ${appLink} if helpful.
+- If answering requires their live personal data (scores, profile, balance), begin internally with [PERSONAL]; otherwise omit it. (Never explain or mention the tag to the student.)
+- Keep answers crisp and easy to listen to when voice mode is enabled.`;
 }
 
 /**
@@ -507,8 +507,13 @@ export const askAppGuide = async (req, res) => {
         if (aiResponse.includes(RAISE_TICKET_TAG)) {
             isTicketRaised = true;
             aiResponse = aiResponse.split(RAISE_TICKET_TAG).join("").trim();
-            aiResponse +=
-                " Ami apnar problem-ti admin ke janiye dicchi. Ekti support ticket raise kora hoyeche.";
+            const langLow = String(preferredLanguage || "English").toLowerCase();
+            const ticketNote = langLow.includes("beng")
+                ? " আমি আপনার সমস্যাটি আমাদের সাপোর্ট টিমকে জানিয়ে দিচ্ছি — একটি সাপোর্ট টিকিট তৈরি করা হয়েছে।"
+                : langLow.includes("hind")
+                    ? " मैंने आपकी समस्या हमारी सपोर्ट टीम को भेज दी है — एक सपोर्ट टिकट बना दिया गया है।"
+                    : " I have escalated this to our support team and opened a support ticket for you.";
+            aiResponse += ticketNote;
         }
         aiResponse = stripSensitive(aiResponse);
 

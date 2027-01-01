@@ -314,33 +314,35 @@ async function buildConversationsInboxList(myId) {
   const userMap = new Map(peerUsers.map((u) => [asIdString(u._id), u]));
   const redisOnlineSet = await batchRedisOnline(peerIds);
 
-  const data = [];
-  for (const row of convoRows) {
+  const visibleRows = convoRows.filter((row) => {
     const peerId = asIdString(row?._id);
-    if (hiddenSet.has(peerId)) continue;
+    return peerId && !hiddenSet.has(peerId) && userMap.has(peerId);
+  });
 
-    const user = userMap.get(peerId);
-    if (!user) continue;
-
-    const lastMessage = await toClientMessage(row.lastMessageDoc);
-    const peer = mapPeerForClient(user, redisOnlineSet.has(peerId));
-    if (!peer) continue;
-    data.push({
-      user: peer,
-      lastMessage,
-      unreadCount: Number(row.unreadCount || 0),
-      updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : new Date().toISOString(),
-      iFollow: followingSet.has(peerId),
-      theyFollowMe: followersSet.has(peerId),
-      isMutual: followingSet.has(peerId) && followersSet.has(peerId),
-      isMessageRequest: !followingSet.has(peerId),
-      presence: {
-        isOnline: peer.isOnline,
-        label: peer.presenceLabel,
-        showLastSeen: peer.showLastSeen,
-      },
-    });
-  }
+  const data = (await Promise.all(
+    visibleRows.map(async (row) => {
+      const peerId = asIdString(row?._id);
+      const user = userMap.get(peerId);
+      const lastMessage = await toClientMessage(row.lastMessageDoc);
+      const peer = mapPeerForClient(user, redisOnlineSet.has(peerId));
+      if (!peer) return null;
+      return {
+        user: peer,
+        lastMessage,
+        unreadCount: Number(row.unreadCount || 0),
+        updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : new Date().toISOString(),
+        iFollow: followingSet.has(peerId),
+        theyFollowMe: followersSet.has(peerId),
+        isMutual: followingSet.has(peerId) && followersSet.has(peerId),
+        isMessageRequest: !followingSet.has(peerId),
+        presence: {
+          isOnline: peer.isOnline,
+          label: peer.presenceLabel,
+          showLastSeen: peer.showLastSeen,
+        },
+      };
+    }),
+  )).filter(Boolean);
 
   return data;
 }

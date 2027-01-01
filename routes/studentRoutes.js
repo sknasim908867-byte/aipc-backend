@@ -16,7 +16,7 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import sharp from "sharp";
 
-import redis from "../config/redis.js";
+import redis, { isRedisReady } from "../config/redis.js";
 import UserActivity from "../models/UserActivity.js";
 import User from "../models/userModel.js";
 import { protect } from "../middleware/authMiddleware.js";
@@ -550,27 +550,28 @@ router.post("/upload-photo", protect, photoUploadMiddleware.single("photo"), asy
         let sizeKB;
 
         if (clientCompressed) {
-            // App already resized/compressed — gzip for R2 storage only (no sharp quality pass)
+            // Store native image directly on R2 CDN (instant expo-image / Web / PDF load — no client ungzip lag!)
             const rawBuffer = await fs.promises.readFile(tempPath);
             cleanTemp(tempPath);
             const isPng = String(req.file.mimetype || "").includes("png");
-            const innerExt = isPng ? "png" : "jpg";
-            const innerMime = isPng ? "image/png" : "image/jpeg";
-            const key = `avatars/${req.user.id}_${Date.now()}.${innerExt}.gz`;
+            const isWebp = String(req.file.mimetype || "").includes("webp");
+            const innerExt = isWebp ? "webp" : isPng ? "png" : "jpg";
+            const innerMime = isWebp ? "image/webp" : isPng ? "image/png" : "image/jpeg";
+            const key = `avatars/${req.user.id}_${Date.now()}.${innerExt}`;
             sizeKB = Math.round(rawBuffer.length / 1024);
-            photoUrl = await uploadGzippedToR2(key, rawBuffer, innerMime);
+            photoUrl = await uploadToR2(key, rawBuffer, innerMime);
         } else {
-            // Legacy app versions — sharp WebP crop
+            // Legacy app versions — sharp WebP crop (stored uncompressed for universal fast load)
             let webpBuffer = await sharp(tempPath)
                 .resize({ width: 512, height: 512, fit: "cover", position: "attention" })
-                .webp({ quality: 80, effort: 4 })
+                .webp({ quality: 82, effort: 4 })
                 .toBuffer();
 
             cleanTemp(tempPath);
 
-            const key = `avatars/${req.user.id}_${Date.now()}.webp.gz`;
+            const key = `avatars/${req.user.id}_${Date.now()}.webp`;
             sizeKB = Math.round(webpBuffer.length / 1024);
-            photoUrl = await uploadGzippedToR2(key, webpBuffer, "image/webp");
+            photoUrl = await uploadToR2(key, webpBuffer, "image/webp");
             webpBuffer = null;
         }
 
@@ -689,7 +690,7 @@ router.post("/submit-score", protect, async (req, res) => {
             console.warn(`⚠️ [LEADERBOARD] Score clamped for user ${userId}: submitted ${rawScore}, capped to ${MAX_SCORE_PER_SESSION}`);
         }
 
-        if (redis) {
+        if (isRedisReady()) {
             _scoreQueue.push({ userId, userName, score, subject });
             _scheduleFlush();
         }
@@ -709,26 +710,26 @@ router.get("/leaderboard", async (req, res) => {
             return res.json({ success: true, data: _leaderboardCache.data });
         }
 
-        if (!redis) return res.json({ success: true, data: _leaderboardCache.data.length ? _leaderboardCache.data : [] });
+        if (!isRedisReady()) return res.json({ success: true, data: _leaderboardCache.data.length ? _leaderboardCache.data : [] });
 
         const week = getWeekNumber(new Date());
         const key = `leaderboard_week_${week}`;
 
         const topIds = await redis.zrevrange(key, 0, 9, "WITHSCORES");
-        const leaderboard = [];
-
+        const pairs = [];
         for (let i = 0; i < topIds.length; i += 2) {
-            const id = topIds[i];
-            const score = topIds[i + 1];
-            const details = await redis.hgetall(`users:${id}`);
-
-            leaderboard.push({
-                rank: (i / 2) + 1,
-                name: details?.name || "Anonymous",
-                score: parseInt(score),
-                subject: details?.subject || "General"
-            });
+            pairs.push({ rank: (i / 2) + 1, id: topIds[i], score: parseInt(topIds[i + 1], 10) || 0 });
         }
+
+        const detailsList = await Promise.all(
+            pairs.map((p) => redis.hgetall(`users:${p.id}`).catch(() => ({}))),
+        );
+        const leaderboard = pairs.map((p, idx) => ({
+            rank: p.rank,
+            name: detailsList[idx]?.name || "Anonymous",
+            score: p.score,
+            subject: detailsList[idx]?.subject || "General",
+        }));
 
         _leaderboardCache = { data: leaderboard, ts: Date.now() };
         res.json({ success: true, data: leaderboard });
@@ -747,7 +748,7 @@ router.get("/leaderboard", async (req, res) => {
 router.post("/check-in", async (req, res) => {
     try {
         const { userId } = req.body;
-        if (!redis) return res.json({ success: false });
+        if (!isRedisReady()) return res.json({ success: false });
 
         const key = `streak:${userId}`;
         const lastCheckIn = await redis.get(`${key}:date`);
@@ -787,7 +788,7 @@ router.post("/check-in", async (req, res) => {
 // ==========================================
 router.get("/get-challenger", async (req, res) => {
     try {
-        if (!redis) {
+        if (!isRedisReady()) {
             return res.json({ success: true, rival: { name: "AI Bot", score: 75 } });
         }
 
@@ -834,7 +835,7 @@ router.post("/track-activity", async (req, res) => {
         if (!userId || !action) return res.status(400).json({ success: false });
 
         // Lightweight: store in Redis with 7-day TTL
-        if (redis) {
+        if (isRedisReady()) {
             const key = `activity:${userId}`;
             const entry = JSON.stringify({ action, details, time: time || Date.now() });
             await redis.lpush(key, entry);

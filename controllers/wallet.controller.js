@@ -1833,7 +1833,18 @@ export const spendAdFallback = async (req, res) => {
  */
 const SPEND_SILVER_REASON_AMOUNTS = Object.freeze({
     kbc_replay_entry:  10,
-    kbc_second_chance: 10,
+    kbc_second_chance: 5,
+    kbc_lifeline_5050: 5,
+    kbc_lifeline_gang: 5,
+    kbc_lifeline_ai:   5,
+});
+
+const SPEND_SILVER_DESCRIPTIONS = Object.freeze({
+    kbc_replay_entry:  'KBC Quiz Ladder — replay entry',
+    kbc_second_chance: 'KBC Quiz Ladder — second chance',
+    kbc_lifeline_5050: 'KBC Quiz Ladder — 50:50 lifeline',
+    kbc_lifeline_gang: 'KBC Quiz Ladder — Gang Help lifeline',
+    kbc_lifeline_ai:   'KBC Quiz Ladder — AI Hint lifeline',
 });
 
 /**
@@ -1883,9 +1894,7 @@ export const spendSilver = async (req, res) => {
         }
 
         const newSilverBalance = Number(updatedUser.silverBalance) ?? 0;
-        const description = reason === 'kbc_replay_entry'
-            ? 'KBC Quiz Ladder — replay entry'
-            : 'KBC Quiz Ladder — second chance';
+        const description = SPEND_SILVER_DESCRIPTIONS[reason] || 'KBC Quiz Ladder — Silver spend';
 
         Promise.allSettled([
             cacheWallet(userId, updatedUser),
@@ -3390,7 +3399,7 @@ export const createCoinOffer = async (req, res) => {
     try {
         const {
             title, description, sku, goldCoins, priceInr, originalPriceInr,
-            bonusCoins, sortOrder, isActive,
+            bonusCoins, bonusSilver, sortOrder, isActive,
             offerBannerUrl, isLimitedTime, expiresAt, urgencyText, themeStyle, badgeLabel,
         } = req.body;
 
@@ -3403,7 +3412,9 @@ export const createCoinOffer = async (req, res) => {
 
         const offer = await CoinOffer.create({
             title, description, sku, goldCoins, priceInr, originalPriceInr,
-            bonusCoins, sortOrder, isActive,
+            bonusCoins: Math.max(0, Number(bonusCoins) || 0),
+            bonusSilver: Math.max(0, Number(bonusSilver) || 0),
+            sortOrder, isActive,
             offerBannerUrl, isLimitedTime, expiresAt: expiresAt ? new Date(expiresAt) : null,
             urgencyText, themeStyle, badgeLabel,
             createdBy: req.admin?._id ?? null,
@@ -3426,6 +3437,8 @@ export const updateCoinOffer = async (req, res) => {
         const { id } = req.params;
         const updates = { ...req.body };
         if (updates.expiresAt) updates.expiresAt = new Date(updates.expiresAt);
+        if (updates.bonusCoins != null) updates.bonusCoins = Math.max(0, Number(updates.bonusCoins) || 0);
+        if (updates.bonusSilver != null) updates.bonusSilver = Math.max(0, Number(updates.bonusSilver) || 0);
 
         const offer = await CoinOffer.findByIdAndUpdate(id, updates, { new: true, runValidators: true });
         if (!offer) return res.status(404).json({ success: false, message: 'Offer not found' });

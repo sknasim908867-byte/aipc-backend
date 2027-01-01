@@ -456,7 +456,8 @@ export const createSelfMock = async (req, res) => {
         const processed = selected.map(q => ({
             _id: q._id,
             text: q.text || q.question,
-            options: shuffleArray(q.options || []).map(o => ({ id: o.id, text: o.text })),
+            // Never expose isCorrect in self-mock payload before submission.
+            options: shuffleArray(q.options || []).map(({ id: oid, text, image }) => ({ id: oid, text, ...(image ? { image } : {}) })),
             marks: q.marks || 4
         }));
 
@@ -1332,20 +1333,19 @@ export const deleteAllMyResults = async (req, res) => {
 
         // Batch-fetch results in pages to avoid loading all documents into RAM at once
         const BATCH = 100;
-        let skip = 0;
         let totalDeleted = 0;
         let batchResults;
 
         do {
+            // Always fetch from offset 0 since we delete the previous batch immediately.
             batchResults = await Result.find({ studentId })
-                .skip(skip)
                 .limit(BATCH)
                 .select('_id fullReportUrl')
                 .lean();
 
             if (!batchResults.length) break;
 
-            debug.db(`Processing batch of ${batchResults.length} results (skip=${skip})`);
+            debug.db(`Processing batch of ${batchResults.length} results`);
 
             // Delete R2 cloud files for this batch (fire-and-forget style — errors are non-fatal)
             if (isCloudEnabled && r2) {
@@ -1374,7 +1374,6 @@ export const deleteAllMyResults = async (req, res) => {
             const batchIds = batchResults.map(r => r._id);
             const batchDelete = await Result.deleteMany({ _id: { $in: batchIds } });
             totalDeleted += batchDelete.deletedCount;
-            skip += BATCH;
         } while (batchResults.length === BATCH);
 
         if (totalDeleted === 0) {

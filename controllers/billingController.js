@@ -16,9 +16,122 @@ import {
     logActivity, cacheWallet, ACT,
 } from '../services/activityTracker.js';
 import { processGooglePlayPurchaseVerification, processGooglePlayRecoverPurchases } from './wallet.controller.js';
+import {
+    getActiveRechargeOffers,
+    createRazorpayRechargeOrder,
+    verifyAndCreditRazorpayOrder,
+    processRazorpayWebhook,
+} from '../services/razorpayService.js';
+import { activateProPassWithGold } from '../services/studyJourney/practiceAccessService.js';
 
 const CONVERT_MAX_PER_REQUEST = 1_000_000;
 const SILVER_PER_GOLD = 10;
+
+/** POST /api/v1/billing/pro-pass/activate — atomic Gold → Pro Pass activation. */
+export const activateProPass = async (req, res) => {
+    try {
+        const planId = String(req.body?.planId || '').trim();
+        const result = await activateProPassWithGold(req.user.id, planId);
+        return res.status(200).json({ success: true, ...result });
+    } catch (error) {
+        const code = Number(error?.statusCode) || 500;
+        if (code >= 500) {
+            serror('billingController', 'activateProPass', error, { userId: req.user?.id });
+        }
+        return res.status(code).json({
+            success: false,
+            code: error?.code || null,
+            message: error?.message || 'Could not activate Pro Pass.',
+            details: error?.details || null,
+        });
+    }
+};
+
+/** GET /api/v1/billing/offers — public active recharge offers (Admin-managed CoinOffer rows). */
+export const getRechargeOffers = async (_req, res) => {
+    try {
+        const data = await getActiveRechargeOffers();
+        return res.status(200).json({ success: true, ...data });
+    } catch (error) {
+        serror('billingController', 'getRechargeOffers', error, {});
+        Logger.push('error', 'getRechargeOffers failed', { err: error.message });
+        return res.status(500).json({ success: false, message: 'Could not load offers right now.' });
+    }
+};
+
+/** POST /api/v1/billing/razorpay/create-order — server-authoritative order creation. */
+export const createRazorpayOrder = async (req, res) => {
+    try {
+        const offerId = req.body?.offerId ?? req.body?.sku ?? '';
+        if (!offerId) {
+            return res.status(400).json({ success: false, message: 'Please choose a recharge pack.' });
+        }
+        const order = await createRazorpayRechargeOrder({
+            userId: req.user.id,
+            offerId,
+        });
+        return res.status(200).json({ success: true, ...order });
+    } catch (error) {
+        const code = Number(error?.statusCode) || 500;
+        if (code >= 500 && code !== 503) {
+            serror('billingController', 'createRazorpayOrder', error, { userId: req.user?.id });
+        }
+        Logger.push(code >= 500 ? 'error' : 'warn', 'createRazorpayOrder', { err: error.message, code });
+        return res.status(code).json({
+            success: false,
+            message: error?.message || 'Could not start payment. Please try again.',
+        });
+    }
+};
+
+/** POST /api/v1/billing/razorpay/verify — constant-time HMAC signature check + atomic credit. */
+export const verifyRazorpayOrder = async (req, res) => {
+    try {
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            orderId,
+            paymentId,
+            signature,
+        } = req.body || {};
+        const result = await verifyAndCreditRazorpayOrder({
+            userId: req.user.id,
+            orderId: razorpay_order_id || orderId,
+            paymentId: razorpay_payment_id || paymentId,
+            signature: razorpay_signature || signature,
+            ip: req.ip,
+        });
+        return res.status(200).json({ success: true, ...result });
+    } catch (error) {
+        const code = Number(error?.statusCode) || 500;
+        if (code >= 500 && code !== 503) {
+            serror('billingController', 'verifyRazorpayOrder', error, { userId: req.user?.id });
+        }
+        Logger.push(code >= 500 ? 'error' : 'warn', 'verifyRazorpayOrder', { err: error.message, code });
+        return res.status(code).json({
+            success: false,
+            message: error?.message || 'Payment verification failed.',
+        });
+    }
+};
+
+/** POST /api/v1/billing/razorpay/webhook — mounted with express.raw BEFORE express.json(). */
+export const razorpayWebhookHandler = async (req, res) => {
+    try {
+        const signature = req.headers['x-razorpay-signature'] || '';
+        const rawBody = req.body;
+        const result = await processRazorpayWebhook({ rawBody, signature });
+        return res.status(200).json({ success: true, ...result });
+    } catch (error) {
+        const code = Number(error?.statusCode) || 500;
+        if (code >= 500 && code !== 503) {
+            serror('billingController', 'razorpayWebhookHandler', error, {});
+        }
+        Logger.push(code >= 500 ? 'error' : 'warn', 'razorpayWebhookHandler', { err: error.message, code });
+        return res.status(code).json({ success: false, message: error?.message || 'Webhook error.' });
+    }
+};
 
 /**
  * POST /api/v1/billing/verify

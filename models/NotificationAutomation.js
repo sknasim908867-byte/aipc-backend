@@ -37,6 +37,7 @@ const notificationAutomationSchema = new mongoose.Schema(
         studyJourneyHourly: { enabled: { type: Boolean, default: true } },
         studyJourneyMorning: { enabled: { type: Boolean, default: true } },
         studyJourneyRescue: { enabled: { type: Boolean, default: true } },
+        studyJourneySmartFocus: { enabled: { type: Boolean, default: true } },
         examCountdownReminder: { enabled: { type: Boolean, default: true } },
         dailyExamPersonalized: {
             enabled: { type: Boolean, default: true },

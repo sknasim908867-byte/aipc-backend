@@ -482,7 +482,7 @@ export const getAdConfig = async (req, res) => {
         const cacheKey = `titan:adconf:v2:${platform}:${env}`;
 
         // 1. RAM Cache Hit
-        if (redis) {
+        if (isRedisReady()) {
             const cached = await redis.get(cacheKey);
             if (cached) return res.json({ success: true, s: 'cache', config: JSON.parse(cached) });
         }
@@ -500,7 +500,7 @@ export const getAdConfig = async (req, res) => {
         }
 
         // 3. Cache Set (10 Mins)
-        if (redis) await redis.set(cacheKey, JSON.stringify(config), "EX", 600);
+        if (isRedisReady()) await redis.set(cacheKey, JSON.stringify(config), "EX", 600);
 
         res.json({ success: true, s: 'db', config });
     } catch (e) {
@@ -541,7 +541,7 @@ export const updateAdConfig = async (req, res) => {
         );
 
         // 3. Invalidate Cache
-        if (redis) await redis.del(`titan:adconf:v2:${platform}:${environment}`);
+        if (isRedisReady()) await redis.del(`titan:adconf:v2:${platform}:${environment}`);
 
         res.json({ success: true, config: updated });
 

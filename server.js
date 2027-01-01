@@ -464,16 +464,12 @@ const corsOptions = {
 };
 app.use(cors(corsOptions));
 
-// ⚡ WATERFALL L1+L2 — before compression/helmet/rate-limit so hot GETs exit in ~1ms
-mountWaterfallCache(app);
-
-// EMERGENCY DISABLED: scanner probe + [INCOMING REQUEST] middleware (was interacting badly with req lifecycle).
-
-// 🔥 GZIP COMPRESSION — skip when nginx already gzips (BEHIND_NGINX=1 saves ~15–30% CPU)
+// 🔥 GZIP COMPRESSION — mount ABOVE superCache so L1/L2 hits are also compressed!
+// Skip only when nginx already gzips (BEHIND_NGINX=1 saves ~15–30% CPU).
 if (process.env.COMPRESSION_ENABLED === "true" || (process.env.BEHIND_NGINX !== "1" && process.env.NODE_ENV !== "production")) {
     app.use(compression({
-        level: 1,
-        threshold: 1024,
+        level: 4,
+        threshold: 512,
         filter: (req, res) => {
             if (isHealthProbe(req)) return false;
             if (req.headers['x-no-compression']) return false;
@@ -481,6 +477,9 @@ if (process.env.COMPRESSION_ENABLED === "true" || (process.env.BEHIND_NGINX !== 
         }
     }));
 }
+
+// ⚡ WATERFALL L1+L2 — before helmet/rate-limit so hot GETs exit in ~1ms (still compressed + ETag 304)
+mountWaterfallCache(app);
 
 app.use(hlsSegmentCacheHeaders);
 
@@ -784,6 +783,13 @@ app.use((req, res, next) => {
     return helmetSpa(req, res, next);
 });
 
+// ── PUBLIC: Razorpay Webhook (raw body required for HMAC-SHA256 verification)
+app.post(
+    ['/api/v1/billing/razorpay/webhook', '/api/billing/razorpay/webhook'],
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    razorpayWebhookHandler
+);
+
 // 🚨 CRITICAL ORDERING: PARSERS MUST BE BEFORE SANITIZERS
 // ✅ FIXED: Reduced from 50mb to 2mb to comply with memory budget (1GB VPS)
 // Multipart/File uploads use Multer which bypasses this limit correctly.
@@ -1064,7 +1070,8 @@ import walletRoutes from "./routes/wallet.routes.js";
 import * as WalletController from "./controllers/wallet.controller.js";
 import * as WalletMiddleware from "./middleware/wallet.middleware.js";
 import billingRoutes from "./routes/billing.routes.js";
-import featureRoutes from "./routes/featureRoutes.js"; 
+import { razorpayWebhookHandler } from "./controllers/billingController.js";
+import featureRoutes from "./routes/featureRoutes.js";
 import scrapRoutes from "./routes/scrapRoutes.js"; 
 
 // ✅ NEWLY MOUNTED ROUTES (Critical Missing Links Fixed)
@@ -1146,6 +1153,7 @@ import { startScheduledPushCron, stopScheduledPushCron } from "./cron/scheduledP
 import { startWeeklyTopperResetCron, stopWeeklyTopperResetCron } from "./cron/weeklyTopperResetCron.js";
 import { startKbcDailyCaResetCron, stopKbcDailyCaResetCron } from "./cron/kbcDailyCaResetCron.js";
 import { startCreatorAutomationCron, stopCreatorAutomationCron } from "./cron/creatorAutomationCron.js";
+import { startPracticeArchiveCleanupCron, stopPracticeArchiveCleanupCron } from "./cron/practiceArchiveCleanupCron.js";
 
 // ========================================================================================================
 // ⚡ PHASE 14-A: ROUTES (superCache mounted early — see mountWaterfallCache after CORS)
@@ -1697,6 +1705,12 @@ const startServer = async () => {
         } catch (creatorAutoErr) {
             console.warn("⚠️ [Server] Creator automation cron failed (non-fatal):", creatorAutoErr.message);
         }
+
+        try {
+            startPracticeArchiveCleanupCron();
+        } catch (paErr) {
+            console.warn("⚠️ [Server] Practice archive cleanup cron failed (non-fatal):", paErr.message);
+        }
     }, 45_000);
 
     console.log("⚡ [BOOT] Deferred services online (sockets, workers, crons)");
@@ -1771,6 +1785,7 @@ const startServer = async () => {
             stopWeeklyTopperResetCron();
             stopKbcDailyCaResetCron();
             stopCreatorAutomationCron();
+            stopPracticeArchiveCleanupCron();
             stopScheduledPushCron();
             stopRetentionEngine();
             stopAutoPilotFomoCron();

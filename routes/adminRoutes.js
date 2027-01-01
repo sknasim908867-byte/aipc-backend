@@ -143,6 +143,15 @@ import {
     adminSaveMonetizationConfig,
 } from '../controllers/creatorCommerceController.js';
 import {
+    adminListCreatorReviews,
+    adminModerateCreatorReview,
+} from '../controllers/creatorReviewController.js';
+import {
+    adminGetBonusOverview,
+    adminToggleGlobalBonuses,
+    adminAdjustCreatorBonus,
+} from '../controllers/creatorBonusController.js';
+import {
   listAppCrashes,
   listAppCrashUserSummary,
   deleteAppCrash,
@@ -355,6 +364,8 @@ router.get('/creators/config', requireAdminPermission('settings'), getAdminCreat
 router.put('/creators/config', requireAdminPermission('settings'), putAdminCreatorConfig);
 router.get('/creators/reports', requireAdminPermission('moderation'), listAdminCreatorReports);
 router.patch('/creators/reports/:reportId/finalize', requireAdminPermission('moderation'), finalizeAdminCreatorReport);
+router.get('/creators/reviews', requireAdminPermission('moderation'), adminListCreatorReviews);
+router.patch('/creators/reviews/:reviewId/moderate', requireAdminPermission('moderation'), adminModerateCreatorReview);
 router.get('/creators/kyc', requireAdminPermission('users'), adminListCreatorKyc);
 router.patch('/creators/kyc/:id/review', requireAdminPermission('users'), adminReviewCreatorKyc);
 router.get('/creators/commerce/overview', requireAdminPermission('analytics'), adminCommerceOverview);
@@ -365,10 +376,13 @@ router.get('/creators/commerce/payouts', requireAdminPermission('analytics'), ad
 router.patch('/creators/commerce/payouts/:id', requireAdminPermission('settings'), adminProcessPayout);
 router.get('/creators/commerce/config', requireAdminPermission('settings'), adminGetMonetizationConfig);
 router.put('/creators/commerce/config', requireAdminPermission('settings'), adminSaveMonetizationConfig);
+router.get('/creators/commerce/bonuses', requireAdminPermission('settings'), adminGetBonusOverview);
+router.patch('/creators/commerce/bonuses/toggle', requireAdminPermission('settings'), adminToggleGlobalBonuses);
 router.get('/creators', requireAdminPermission('users'), listAdminCreators);
 router.get('/creators/:id', requireAdminPermission('users'), getAdminCreatorDetail);
 router.patch('/creators/:id/status', requireAdminPermission('users'), updateAdminCreatorStatus);
 router.put('/creators/:id/limits', requireAdminPermission('users'), updateAdminCreatorLimits);
+router.post('/creators/:id/bonus', requireAdminPermission('settings'), adminAdjustCreatorBonus);
 router.post('/creators/:id/reset-password', requireAdminPermission('users'), resetAdminCreatorPassword);
 
 // ── Results ───────────────────────────────────────────────────────────────────

@@ -86,6 +86,7 @@ export function minutesUntilSlotEnd(subject) {
 export function examSlugFromTargetExams(targetExams = []) {
     const raw = (targetExams || []).find(Boolean) || "general";
     return String(raw)
+        .replace(/^others:\s*/i, "")
         .trim()
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "_")

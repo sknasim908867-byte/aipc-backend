@@ -70,19 +70,19 @@ for (const [family, langs] of Object.entries(SCRIPT_FAMILIES)) {
 
 // Token budget per family per detail level (tutor explain — production headroom)
 const TOKEN_BUDGET = {
-    latin:          { concise: 280, deep: 640 },
-    devanagari:     { concise: 420, deep: 960 },
-    bengali_script: { concise: 420, deep: 960 },
-    gujarati_script:{ concise: 420, deep: 960 },
-    gurmukhi:       { concise: 420, deep: 960 },
-    arabic_script:  { concise: 420, deep: 960 },
-    dravidian:      { concise: 480, deep: 1100 },
-    odia_script:    { concise: 450, deep: 1000 },
-    meitei:         { concise: 480, deep: 1100 },
-    ol_chiki:       { concise: 450, deep: 1000 },
+    latin:          { concise: 560, deep: 1100 },
+    devanagari:     { concise: 800, deep: 1500 },
+    bengali_script: { concise: 800, deep: 1500 },
+    gujarati_script:{ concise: 800, deep: 1500 },
+    gurmukhi:       { concise: 800, deep: 1500 },
+    arabic_script:  { concise: 800, deep: 1500 },
+    dravidian:      { concise: 920, deep: 1650 },
+    odia_script:    { concise: 860, deep: 1550 },
+    meitei:         { concise: 920, deep: 1650 },
+    ol_chiki:       { concise: 860, deep: 1550 },
 };
 
-const DEFAULTS = { concise: 420, deep: 960 }; // unknown / auto-detected regional
+const DEFAULTS = { concise: 800, deep: 1500 }; // unknown / auto-detected regional
 
 /**
  * Returns the silver cost multiplier for a given replyLanguage.
@@ -216,5 +216,6 @@ export function signalTruncated(text) {
  * @returns {number}
  */
 export function getRetryTokenBudget(originalMax) {
-    return Math.min(originalMax + 180, 1200);
+    const base = Math.max(0, Number(originalMax) || 0);
+    return Math.min(Math.max(base + 250, base), 2048);
 }

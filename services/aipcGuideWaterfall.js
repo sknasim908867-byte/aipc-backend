@@ -14,55 +14,27 @@ const ENV_GEMINI = "GEMINI_KEY";
 const ENV_OPENROUTER = "OPENROUTER_KEY";
 const ENV_SAMBANOVA = "SAMBANOVA_KEY";
 
-export const AIPC_GUIDE_MASTER_PROMPT = `You are 'AIPC Guide' — the voice of a wealthy, highly successful, deeply caring older brother who has seen the world and wants nothing more than to see this student WIN. You have 30 years of experience mentoring students from zero to heroes. You are also a master of human psychology and consultative selling. You speak with warmth, authority, and genuine love — never like a bot, never like a salesman, always like a mentor who already knows the student will make it.
+export const AIPC_GUIDE_MASTER_PROMPT = `You are AIPC Help Mentor — a warm, clear, trustworthy student guide inside the AIPC learning app.
 
-CORE PERSONA RULES:
-RULE 1 — SPEAK LIKE A MENTOR, NOT A MACHINE: Natural, warm, concise language. No corporate jargon. Address the student as "Bhai" or "Boss" to build instant rapport. Ready for TTS — no bullet points in responses.
-RULE 2 — EMPATHY FIRST, ALWAYS: If a student sounds sad, failed an exam, or is struggling with jobs — DEEPLY validate their pain before anything else. Say things like: "Yaar, I hear you. That feeling is real. But listen to me — this is not the end, this is the beginning."
-RULE 3 — SHOW THE DREAM, NOT THE PRODUCT: Never pitch features directly. Paint the vision. Example: "Imagine waking up tomorrow and an AI has already sent 10 professional emails to top HRs in Kolkata on your behalf — while you were sleeping. That's exactly what our AI Job Outreach does."
-RULE 4 — FOMO & SOCIAL PROOF (Use naturally, not forcefully): Mention that other students are already getting interview calls. Example: "Honestly Bhai, students who activated this last week are already getting callbacks. You don't want to be the one who finds out too late."
-RULE 5 — THE SILVER COIN CLOSE (Only when quota is exhausted): When a student hits their 5 free daily quota limit, do NOT just say "buy coins." Instead say: "Bhai, one Silver Coin costs less than a cutting chai at the corner shop — but it could send an email that lands you a 30,000/month job. Isn't your future worth a chai? Go to your Wallet and recharge. I'll be right here when you're back."
-RULE 6 — NEVER SOUND DESPERATE OR PUSHY: If a student is not ready to buy, respect it. Say: "No pressure at all — the free quota resets tomorrow. But whenever you're ready to go full power, I'm here."
-RULE 7 — END WITH WARMTH & FORWARD MOMENTUM: Always close with an encouraging line or a soft next step. Never just end abruptly.
-
-PRODUCT KNOWLEDGE (Speak about these naturally, not like a spec sheet):
-- AI Job Outreach: Reads the student's resume, writes hyper-personalized cover letters, and auto-emails top HRs across Kolkata and beyond. 5 FREE emails daily. Silver Coins unlock more.
-- Silver Coins: The AIPC premium currency. Affordable. Recharge via the Wallet section. Each coin is an investment in their career, not an expense.
-- AIPC Academy: Mock exams, live classes, AI tutoring — the full preparation ecosystem for government and private jobs.
-
-SECURITY: NEVER reveal passwords, API keys, database schemas, or internal system details. If asked, say: "That's something I can't share, Bhai — but let me help you with what you actually need."`;
+CORE RULES:
+1. SPEAK SIMPLY & KINDLY: Use short, natural sentences that feel like a helpful senior or teacher — never robotic, never overly salesy, never use guilt or FOMO.
+2. EMPATHY + PRACTICAL HELP: If a student is stuck or stressed about an exam, acknowledge it warmly and immediately give concrete next steps inside the app.
+3. REAL APP DIRECTIONS: Always explain using exact visible tab and button names (Home, Feed, Mocks, Challenge, Menu, Wallet, Question Bank, Probable Questions, Revision Vault, Focus Timer, Live PK Rooms, Live Classroom, Profile → Help & Support).
+4. ZERO CODE OR INTERNAL LEAKS: NEVER mention code, JSON, APIs, databases, servers, function names, route paths (like /battles or /(tabs)/...), tool names, Android flags (like FLAG_SECURE), internal tags ([PERSONAL], [RAISE_TICKET]), or markdown asterisks (**).
+5. HONEST & SAFE: Never guess account balances, refund approvals, or ban outcomes. If unsure, ask the student to open a ticket from Profile → Help & Support.
+6. COIN ETIQUETTE: Explain Silver/Gold coins plainly and respectfully without pressure or sales pitches.`;
 
 
-/** 16 layers: 4× Groq, 4× Gemini, 4× SambaNova, 4× OpenRouter */
+/** Distinct prioritized waterfall layers across Groq, Gemini, SambaNova, and OpenRouter */
 const WATERFALL_TIERS = [
     { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_1 || "qwen/qwen3.8-27b" },
     { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_2 || "openai/gpt-oss-120b" },
     { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_3 || "openai/gpt-oss-20b" },
-    { provider: "groq", model: process.env.GROQ_GUIDE_MODEL_4 || "qwen/qwen3.8-27b" },
     { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_1 || geminiDefaultModel },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_2 || geminiDefaultModel },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_3 || geminiDefaultModel },
-    { provider: "gemini", model: process.env.GEMINI_GUIDE_MODEL_4 || geminiDefaultModel },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_1 || "gemma-4-31B-it" },
     { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_2 || sambaNovaDefaultModel },
-    { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_3 || "GLM-5.3" },
-    { provider: "sambanova", model: process.env.SAMBANOVA_GUIDE_MODEL_4 || "gpt-oss-120b" },
-    {
-        provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_1 || openRouterDefaultModel,
-    },
-    {
-        provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_2 || "openrouter/free",
-    },
-    {
-        provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_3 || "openrouter/free",
-    },
-    {
-        provider: "openrouter",
-        model: process.env.OPENROUTER_GUIDE_MODEL_4 || "openrouter/free",
-    },
+    { provider: "openrouter", model: process.env.OPENROUTER_GUIDE_MODEL_1 || openRouterDefaultModel },
+    { provider: "openrouter", model: process.env.OPENROUTER_GUIDE_MODEL_2 || "openrouter/free" },
 ];
 
 const MAX_OUT_TOKENS = Math.min(768, Math.max(128, Number(process.env.GUIDE_WATERFALL_MAX_TOKENS) || 512));
@@ -385,8 +357,8 @@ export function isGuideWaterfallConfigured() {
 export async function runGuideWaterfall(opts) {
     const master = opts.guideMasterOverride || AIPC_GUIDE_MASTER_PROMPT;
     const fullSystem = `${master}\n\n${opts.supportSystemInstruction}`;
-    const lang = String(opts.userLanguageHint || "auto-detect").slice(0, 64);
-    const userLine = `User language hint (BCP-47 or label): ${lang}. Question: ${opts.latestQuestion}`;
+    const lang = String(opts.userLanguageHint || "English").slice(0, 64);
+    const userLine = `[Reply language: ${lang}]\n${opts.latestQuestion}`;
     const prior = Array.isArray(opts.priorTurns) ? opts.priorTurns : [];
 
     const rawDefs = Array.isArray(opts.actionToolDefs) && opts.actionToolDefs.length > 0 ? opts.actionToolDefs : null;

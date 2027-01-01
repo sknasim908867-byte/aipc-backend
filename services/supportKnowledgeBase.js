@@ -19,11 +19,11 @@ export const SUPPORT_KNOWLEDGE_ARTICLES = [
       "exam dichi", "lock system", "kaj korche na", "kaj hocha na", "back button",
     ],
     body:
-      "AIPC exams (web aipcportal.in & Android app) use a TCS iON Digital Zone–style locked CBT interface.\n" +
-      "• Web Lock: Fullscreen lock, tab-switch & blur detection, copy/paste/right-click/DevTools/PrintScreen blocking, browser Back lock, reload warning.\n" +
-      "• Android Lock: Native FLAG_SECURE (blocks screenshots/recording), KEEP_SCREEN_ON, sticky immersive bars, optional Screen Pinning, split-screen/blur detection, hardware Back lock.\n" +
-      "• 3-Violation Auto-Submit: Warnings at 1/3 and 2/3; reaching 3/3 auto-submits with status AUTO_SUBMITTED.\n" +
-      "• Features: Candidate verification → scroll-gated Instructions → 5 status shapes (with numeric Answered & Marked for Review), Section-Lock confirmation, Scientific Calculator, Question Paper viewer, A-/A/A+ font size, EN/HI toggle.",
+      "AIPC exams (on the website and Android app) run in a distraction-free, full-screen CBT mode.\n" +
+      "• Web: Fullscreen opens when the exam starts, and switching tabs or leaving fullscreen triggers a warning.\n" +
+      "• Android App: Screenshots and recording are blocked, the screen stays awake, and leaving the app triggers a warning.\n" +
+      "• 3-Warning Auto-Submit: Leaving the exam screen 3 times automatically submits your test to keep exams fair.\n" +
+      "• Exam tools: Built-in Calculator, Question Paper view, Section Timer, font-size toggle (A-/A/A+), EN/HI toggle, and colour-coded question status palette.",
   },
   {
     id: "kb-creator-hub-branding",
@@ -34,22 +34,22 @@ export const SUPPORT_KNOWLEDGE_ARTICLES = [
       "hub", "live exam", "creator portal", "studio", "excel", "csv", "smart text", "pdf",
     ],
     body:
-      "• Students: Open Creator's Hub (/creators-hub or app tab) → enter Creator Code to join → view notices, events, messages, take TCS-locked live exams, see results & leaderboard, report issues.\n" +
-      "• Branding: Coaching/school/YouTube channel Name & Logo appear on Candidate Info, Instructions, Exam Header, Submit Modal, Result Scorecard, Leaderboard, and PDF reports.\n" +
-      "• Creators (aipc-creator.aipcportal.in): Upload Logo (auto-compressed WebP) or paste URL in Settings, build exams via Manual/CSV/Excel/Smart Text/PDF/AI Generator, publish LIVE, send branded pushes.",
+      "• Students: Open Mocks → Creator's Hub → enter your teacher's Creator Code to join, view notices/events, take live exams, and check leaderboards.\n" +
+      "• Branding: Coaching/school/YouTube channel name and logo appear automatically on exam screens, scorecards, leaderboards, and PDF reports.\n" +
+      "• Educators (aipc-creator.aipcportal.in): Upload your logo in Settings, create exams manually or via CSV/Excel/PDF/text/AI Generator, publish live, and send updates.",
   },
   {
     id: "kb-creator-ai-limits",
     title: "Creator AI Question Generator Limits & Quotas",
     keywords: [
       "limit", "quota", "ai limit", "ai question", "ai generator", "creator limit",
-      "daily limit", "monthly limit", "per request", "cooldown", "429", "blocked",
+      "daily limit", "monthly limit", "per request", "cooldown", "blocked",
       "disabled", "reset", "ist", "increase limit", "push limit", "lagau", "koto",
     ],
     body:
-      "• Default AI Quotas (reset 12 AM IST): 40 AI Qs/day, 400 AI Qs/month, max 15 Qs per request, 8 AI calls/day, 8-second cooldown.\n" +
-      "• Atomic enforcement prevents parallel tabs from bypassing limits; failed calls refund quota automatically; partial responses refund unused question slots.\n" +
-      "• Other defaults: 50 exams, 10 live exams, 200 Qs/exam, 5,000 students, 5 push/day, 60 push/month. Admin can adjust limits per studio.",
+      "• Daily and monthly AI Question Generator quotas reset automatically at 12:00 AM IST.\n" +
+      "• Failed requests automatically refund used quota.\n" +
+      "• Even at the limit, educators can add unlimited questions manually or by importing PDF, CSV, Excel, or text — or contact AIPC Admin to raise the limit.",
   },
   {
     id: "kb-mocks-results",
@@ -89,17 +89,33 @@ export const SUPPORT_KNOWLEDGE_ARTICLES = [
       "• Daily Quiz Ladder (KBC): 15 MCQs/day IST, safe zones, lifelines (50:50, Gang Help, AI Hint).",
   },
   {
-    id: "kb-tutor-journey-outreach",
-    title: "AI Tutor, Study Journey, Challenges & Job Outreach",
+    id: "kb-study-tools-beginner",
+    title: "Probable Questions, Revision Vault, Focus Timer & Other Exam",
     keywords: [
-      "ai tutor", "tutor", "voice", "tts", "bangla", "bengali", "hindi", "tamil",
-      "study journey", "streak", "duel", "challenge", "group", "leaderboard", "xp",
-      "outreach", "hr", "resume", "cv", "job", "referral", "invite",
+      "probable", "expected", "important", "revision", "mistake", "vault",
+      "flashcard", "flashcards", "pomodoro", "focus", "timer", "other exam",
+      "custom exam", "not listed", "analytics", "past results",
     ],
     body:
-      "• AI Tutor: Streams text + optional TTS voice in Hindi, Bengali, English, Tamil, Telugu, Marathi, etc.\n" +
-      "• Study Journey: Daily MCQ target, streak, 24h friend duels (app), challenge links from mock results.\n" +
-      "• AI Job Outreach: Drafts HR emails from profile/skills (5 free/day; extra via Silver Coins).",
+      "• Probable Questions (Mocks → Probable Questions): High-probability practice MCQs for 280+ Indian exams or any custom Other exam. Tap Save to Vault or Ask AI Tutor on any question.\n" +
+      "• Revision Vault (Mocks → Revision Vault): Saved wrong questions that work offline. Switch between List and Cards (flashcard flip) mode, tap Got It once mastered, or tap AI Tutor.\n" +
+      "• Focus Timer (Mocks → Focus Timer): Offline study & break timer (15m/3m, 25m/5m, 50m/10m) that logs minutes into Study Journey.\n" +
+      "• Other Custom Exam: Pick Other and type your exam name in Onboarding, Menu → Profile → Edit Profile, Probable Questions, 1v1 Duel, or Live PK setup.\n" +
+      "• Past Results vs Growth Analytics (Mocks): Past Results shows finished tests & Create Challenge; Growth Analytics shows charts & weak topics.",
+  },
+  {
+    id: "kb-tutor-journey-outreach",
+    title: "AI Study Tutor, Study Journey, Battle Modes & Challenges",
+    keywords: [
+      "ai tutor", "tutor", "voice", "tts", "bangla", "bengali", "hindi", "tamil",
+      "study journey", "streak", "duel", "challenge", "pk", "live room", "1v1",
+      "leaderboard", "xp", "referral", "invite", "gold", "silver", "swap",
+    ],
+    body:
+      "• AI Study Tutor (Menu → AI Study Tutor): Step-by-step explanations with examples, memory tricks, and Listen aloud voice in Hindi, Bengali, English, Tamil, Telugu, Marathi, etc.\n" +
+      "• 3 Battle Modes: Live PK Voice Rooms (Challenge → Live PK Rooms), free 1v1 Instant Duel (vs AI practice rival), and Friend Bank Duel (Challenge → PK Battle tab).\n" +
+      "• Study Journey: Daily question target, streak, timetable, Focus Timer minutes, Revision Vault, and 24h friend duels.\n" +
+      "• Create Challenge: Finish a test → Mocks → Past Results → create a Free or Paid challenge link (1–30 days) for friends.",
   },
   {
     id: "kb-login-troubleshoot-support",
@@ -112,7 +128,7 @@ export const SUPPORT_KNOWLEDGE_ARTICLES = [
     body:
       `• OTP: Wait 60s, check SMS spam/DND, toggle Airplane Mode, verify phone number, or use Google Sign-In.\n` +
       `• Crash/Freeze: Update app, check internet, Android Settings → Apps → AIPC → Clear Cache → Force Stop → restart phone.\n` +
-      `• Human Support & Tickets: Profile → Help & Support → Open a ticket (goal: ${SUPPORT_SLA_DAYS}-day resolve). Email: ${SUPPORT_CONTACT_EMAIL} or ${SUPPORT_WEB_EMAIL}. Ban appeals: appeals@aipcportal.in.`,
+      `• Human Support & Tickets: Menu → Help & Support → Help Tickets (goal: reply within ${SUPPORT_SLA_DAYS} days). Email: ${SUPPORT_CONTACT_EMAIL}.`,
   },
 ];
 

@@ -60,6 +60,43 @@ const creatorAutomationSchema = new mongoose.Schema(
                     'Hi {{studentName}}, it has been a few days since your last test at {{orgName}}. Attempt your pending exams today to keep your rank strong!',
             },
             sendPush: { type: Boolean, default: false },
+            dailyBatchCap: { type: Number, default: 250, min: 10, max: 2000 },
+            lastRunDayKey: { type: String, default: '' },
+        },
+        autoLowScoreNudge: {
+            enabled: { type: Boolean, default: false },
+            thresholdPct: { type: Number, default: 45, min: 10, max: 80 },
+            subject: { type: String, default: 'Keep practicing — we can help!' },
+            message: {
+                type: String,
+                default:
+                    'Hi {{studentName}}, you scored {{score}} in {{examTitle}} at {{orgName}}. Review the solutions and retry weak topics today — you can bounce back fast!',
+            },
+            sendPush: { type: Boolean, default: false },
+        },
+        autoFreeToPaidFollowUp: {
+            enabled: { type: Boolean, default: false },
+            minDaysSinceJoin: { type: Number, default: 3, min: 1, max: 30 },
+            dailyBatchCap: { type: Number, default: 200, min: 10, max: 2000 },
+            subject: { type: String, default: 'Unlock Full Coaching & Mock Tests' },
+            message: {
+                type: String,
+                default:
+                    'Hi {{studentName}}, thanks for learning with {{orgName}}! Upgrade to our full paid batches, ad-free video playlists, and ranked mock tests to boost your selection chance.',
+            },
+            sendPush: { type: Boolean, default: false },
+            lastRunDayKey: { type: String, default: '' },
+        },
+        autoWeeklyProgressDigest: {
+            enabled: { type: Boolean, default: false },
+            dayOfWeek: { type: Number, default: 0, min: 0, max: 6 },
+            subject: { type: String, default: 'Your Weekly Progress Summary' },
+            message: {
+                type: String,
+                default:
+                    'Hi {{studentName}}, check your latest rank, accuracy, and upcoming live tests at {{orgName}} inside Creator\'s Hub!',
+            },
+            sendPush: { type: Boolean, default: false },
             lastRunDayKey: { type: String, default: '' },
         },
         stats: {

@@ -4,6 +4,7 @@
  */
 import User from "../../models/userModel.js";
 import StudyDailyLog from "../../models/StudyDailyLog.js";
+import Mistake from "../../models/Mistake.js";
 import redis, { isRedisReady } from "../../config/redis.js";
 import { sendAIPCNotification } from "../retentionEngine.js";
 import { getStudyJourneyConfig } from "./studyJourneyConfigService.js";
@@ -349,4 +350,98 @@ export async function runFocusGuardMidSlotCheck() {
         );
     }
     if (sent > 0) console.log(`[FocusGuard] Mid-slot block push sent: ${sent}`);
+}
+
+/**
+ * 5:30 PM IST — Smart Study Focus push (max 1/day via Redis NX).
+ * Picks the highest-value actionable deep link for students who haven't warmed up today:
+ *   1. Unmastered Revision Vault mistakes -> /study-journey/mistakes
+ *   2. Active friend circle peer ahead -> /study-journey
+ *   3. Otherwise 25-min Focus Timer -> /study-journey/pomodoro
+ */
+export async function runSmartStudyFocusPush() {
+    if (!(await isAutomationEnabled("studyJourneySmartFocus"))) return;
+    const config = await getStudyJourneyConfig();
+    if (!config.enabled) return;
+
+    const dateKey = todayIST();
+    const since = new Date(Date.now() - 14 * 86400000);
+
+    const users = await User.find({
+        isBanned: { $ne: true },
+        lastActive: { $gte: since },
+        $or: [{ fcmToken: { $exists: true, $nin: [null, ""] } }, { "fcmTokens.0": { $exists: true } }],
+    })
+        .select("_id name feedStreak following")
+        .sort({ lastActive: -1 })
+        .limit(300)
+        .lean();
+
+    if (!users.length) return;
+
+    const userIds = users.map((u) => u._id);
+    const logs = await StudyDailyLog.find({ userId: { $in: userIds }, dateKey })
+        .select("userId mcqDone studyMinutes goalMet")
+        .lean();
+    const logMap = new Map(logs.map((l) => [String(l.userId), l]));
+
+    let sent = 0;
+    for (const u of users) {
+        const log = logMap.get(String(u._id));
+        if (log?.goalMet || (log?.mcqDone || 0) >= 5 || (log?.studyMinutes || 0) >= 20) continue;
+
+        await pushOncePerKey(String(u._id), `sj_push:smart_focus:${u._id}:${dateKey}`, 86400, async () => {
+            const firstName = u.name?.split(" ")[0] || "Student";
+            const mistakeCount = await Mistake.countDocuments({
+                userId: u._id,
+                mastered: { $ne: true },
+            }).catch(() => 0);
+
+            let title = `25-min focus sprint, ${firstName}? ⏱️`;
+            let body = (u.feedStreak || 0) > 0
+                ? `Start a quick Pomodoro session to keep your ${u.feedStreak}-day streak strong.`
+                : "One distraction-free 25-minute timer block is all it takes to build momentum today.";
+            let route = `${STUDY_JOURNEY_ROUTE}/pomodoro`;
+            let actionLabel = "Start Sprint";
+            let imageUrl = "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1080&q=80&fm=webp";
+            let badge = "3D QUEST";
+
+            if (mistakeCount >= 3) {
+                title = `${mistakeCount} mistakes ready to master 📚`;
+                body = "Flip through your Revision Vault flashcards for 5 minutes and lock in easy exam marks.";
+                route = `${STUDY_JOURNEY_ROUTE}/mistakes`;
+                actionLabel = "Revise Now";
+                imageUrl = "https://images.unsplash.com/photo-1634017839464-5c339ebe3cb4?auto=format&fit=crop&w=1080&q=80&fm=webp";
+                badge = "VAULT DROP";
+            } else if (Array.isArray(u.following) && u.following.length > 0) {
+                const friends = await getFriendsActivity(u._id).catch(() => []);
+                const ahead = friends.find((f) => (f.mcqToday || 0) >= 5);
+                if (ahead) {
+                    const peer = ahead.name?.split(" ")[0] || "Your friend";
+                    title = `${peer} solved ${ahead.mcqToday} MCQs today 🔥`;
+                    body = "Your study circle is active right now — open Study Journey and solve 10 quick MCQs!";
+                    route = STUDY_JOURNEY_ROUTE;
+                    actionLabel = "Study Together";
+                    imageUrl = "https://images.unsplash.com/photo-1614850523296-d8c1af93d400?auto=format&fit=crop&w=1080&q=80&fm=webp";
+                    badge = "SQUAD LIVE";
+                }
+            }
+
+            const timerEndsAt = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+            const ok = await sendAIPCNotification(u._id, title, body, {
+                link: route,
+                route,
+                type: "study_journey_smart_focus",
+                actionLabel,
+                bigText: body,
+                imageUrl,
+                badge,
+                timerEndsAt,
+                channelId: "aipc-adventure-3d-v1",
+                categoryId: "aipc_study_adventure",
+            });
+            if (ok) sent += 1;
+        });
+    }
+    if (sent > 0) console.log(`[StudyJourney] Smart focus push sent: ${sent}`);
 }

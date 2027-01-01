@@ -816,13 +816,14 @@ async function runMcqProviderWaterfall(prompt, requestedQuestions = 15, options 
 /**
  * Generic chat prompt → JSON array (used by Agent 2 critic).
  */
-export async function executeChatPromptForJsonArray(prompt) {
+export async function executeChatPromptForJsonArray(prompt, requestedQuestions = 12) {
     const tiers = await resolveMcqCascadeTiers();
     const legacyGemini = process.env.GEMINI_API_KEY?.trim();
     if (!hasConfiguredMcqKeys(tiers) && !legacyGemini) {
         throw new Error('No AI API keys configured for critic');
     }
-    return runMcqProviderWaterfall(prompt, 12);
+    const safeCount = Math.min(20, Math.max(1, Number.parseInt(requestedQuestions, 10) || 12));
+    return runMcqProviderWaterfall(prompt, safeCount);
 }
 
 /**

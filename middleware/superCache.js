@@ -23,13 +23,14 @@
  * ============================================================
  */
 
-import redis, { createLocalSubscriber } from "../config/redis.js";
+import crypto from "crypto";
+import redis, { createLocalSubscriber, isRedisReady } from "../config/redis.js";
 
 /** Tell every PM2 / cluster worker to drop matching L1 keys (L1 is not shared across processes). */
 const SUPER_CACHE_L1_PUB_CHANNEL = "aipc:supercache:l1:bust";
 
 // ─── L1: Process-level Map (ultra-fast, evicted on restart) ─────────────────
-const L1 = new Map();       // key → { body: Buffer, exp: ms-timestamp }
+const L1 = new Map();       // key → { body: string, etag: string, exp: ms-timestamp }
 // Higher cap for shared banks/exams keys; bounded for ~1GB VPS (~2–8 MB worst case).
 // L1 cap — spike keys only (~2–12 MB on 1GB VPS)
 const L1_MAX = 1200;
@@ -51,22 +52,32 @@ const l1Evict = () => {
     }
 };
 
+const computeWeakEtag = (serialized) => {
+    const hash = crypto.createHash("sha1").update(serialized).digest("base64url").slice(0, 16);
+    return `W/"${serialized.length}-${hash}"`;
+};
+
+const etagMatches = (req, etag) => {
+    const inm = req.headers["if-none-match"];
+    if (!inm || !etag) return false;
+    return String(inm).split(",").some((part) => part.trim() === etag || part.trim() === "*");
+};
+
 // ─── L1 helpers ──────────────────────────────────────────────────────────────
 const fromL1 = (key) => {
     const e = L1.get(key);
     if (!e) return null;
     if (e.exp <= Date.now()) { L1.delete(key); return null; }
-    return e.body;
+    return e;
 };
 
-const toL1 = (key, serialized, ttlMs) => {
+const toL1 = (key, serialized, ttlMs, etag) => {
     if (L1.size >= L1_MAX) l1Evict();
-    L1.set(key, { body: serialized, exp: Date.now() + ttlMs });
+    L1.set(key, { body: serialized, etag: etag || computeWeakEtag(serialized), exp: Date.now() + ttlMs });
 };
 
-// ─── L2: Redis helpers (fail-silent) ─────────────────────────────────────────
-const isRedisLive = () =>
-    redis && redis.status === "ready";
+// ─── L2: Redis helpers (fail-silent, never stalls 15s when Redis is down) ────
+const isRedisLive = () => isRedisReady();
 
 const fromL2 = async (key) => {
     if (!isRedisLive()) return null;
@@ -81,21 +92,26 @@ const toL2 = (key, serialized, ttlSec) => {
 };
 
 // ─── Cache key builder ────────────────────────────────────────────────────────
-// Global:   sc:g:/api/v1/banks/all
-// Per-user: sc:u:/api/v1/auth/verify-session:AbCd1234...xYz (last 20 chars of JWT)
+// Global:   sc:g:/api/v1/banks/all?page=1
+// Per-user: sc:u:/api/v1/auth/verify-session:<sha256-16-of-token> (collision-free)
 const buildKey = (req, scope) => {
-    const urlPath = String(req.originalUrl || req.url || "").split("?")[0];
-    const base = `sc:${scope === "user" ? "u" : "g"}:${urlPath}`;
+    const rawUrl = String(req.originalUrl || req.url || "");
+    const base = `sc:${scope === "user" ? "u" : "g"}:${rawUrl}`;
     if (scope !== "user") return base;
-    const token = req.headers.authorization || "";
-    return `${base}:${token.slice(-20) || "anon"}`;
+    if (req.user?._id || req.user?.id) {
+        return `${base}:uid:${String(req.user._id || req.user.id)}`;
+    }
+    const token = String(req.headers.authorization || "");
+    if (!token) return `${base}:anon`;
+    const digest = crypto.createHash("sha256").update(token).digest("hex").slice(0, 16);
+    return `${base}:t:${digest}`;
 };
 
 // ─── Main factory ─────────────────────────────────────────────────────────────
 /**
  * @param {number}           ttl   - Cache TTL in seconds
  * @param {'global'|'user'}  scope - 'global' = L1+L2 (same response for everyone)
- *                                   'user'   = L2 only  (per-user response)
+ *                                   'user'   = L1 (short)+L2 (per-user response)
  */
 export const cache = (ttl, scope = "global") => async (req, res, next) => {
     // Only cache GET — pass everything else straight through
@@ -109,8 +125,10 @@ export const cache = (ttl, scope = "global") => async (req, res, next) => {
         const hit = fromL1(key);
         if (hit) {
             res.setHeader("X-Cache", "L1");
+            res.setHeader("ETag", hit.etag);
+            if (etagMatches(req, hit.etag)) return res.status(304).end();
             res.setHeader("Content-Type", "application/json; charset=utf-8");
-            return res.send(hit);
+            return res.send(hit.body);
         }
     }
 
@@ -120,8 +138,11 @@ export const cache = (ttl, scope = "global") => async (req, res, next) => {
         const l1TtlMs = scope === "user"
             ? Math.min(ttlMs * 0.9, L1_USER_TTL_CAP_MS)
             : ttlMs * 0.9;
-        toL1(key, l2Hit, l1TtlMs);
+        const etag = computeWeakEtag(l2Hit);
+        toL1(key, l2Hit, l1TtlMs, etag);
         res.setHeader("X-Cache", "L2");
+        res.setHeader("ETag", etag);
+        if (etagMatches(req, etag)) return res.status(304).end();
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         return res.send(l2Hit);
     }

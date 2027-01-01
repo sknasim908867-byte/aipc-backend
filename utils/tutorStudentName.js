@@ -17,12 +17,10 @@ export function personalizeTutorExplanation(text, firstName) {
   const name = String(firstName || '').trim();
   if (!text || !name || name === 'Friend') return text;
   let out = String(text);
+  out = out.replace(/\bthe student('s)?\b/gi, (_, ap) => `${name}${ap || ''}`);
   out = out.replace(/\bStudent ne\b/gi, `${name} ne`);
   out = out.replace(/\bStudent ने\b/g, `${name} ने`);
   out = out.replace(/\bStudent ta\b/gi, `${name} ta`);
   out = out.replace(/\bStudent(\s+skip)/gi, `${name}$1`);
-  out = out.replace(/\bthe student('s)?\b/gi, (_, ap) => `${name}${ap || ''}`);
-  out = out.replace(/\bStudent\b/g, name);
-  out = out.replace(/\bstudent\b/g, name);
   return out;
 }

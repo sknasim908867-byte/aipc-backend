@@ -58,9 +58,9 @@ import { getMaxTokensForLanguage, isResponseTruncated, getRetryTokenBudget, sign
 
 
 
-/** 0.2 — tighter factual MCQ answers (less creative drift / hallucination). */
+/** 0.45 — natural, warm, student-friendly explanations while staying accurate. */
 
-const TUTOR_LLM_TEMPERATURE = 0.2;
+const TUTOR_LLM_TEMPERATURE = 0.45;
 
 /** Allow 1500–2500 output tokens to complete without axios aborting early. */
 const TUTOR_PROVIDER_TIMEOUT_MS = 30_000;
@@ -157,61 +157,67 @@ function isNoStudentAnswer(userOption) {
 
  */
 
-function buildTutorSystemPrompt({ replyLanguage, detailLevel, isFreechat, noAnswer, hasMcqOptions = false, studentFirstName = 'Friend' }) {
+function cleanTutorOutput(raw) {
+    return String(raw || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/<think>[\s\S]*/gi, '')
+        .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[a-z]*\n?/gi, '').replace(/```/g, ''))
+        .replace(/\*\*(.*?)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/^\s*#{1,4}\s+/gm, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+}
 
+function buildTutorSystemPrompt({
+    replyLanguage,
+    detailLevel,
+    isFreechat,
+    noAnswer,
+    hasMcqOptions = false,
+    studentFirstName = 'Friend',
+    targetExam = '',
+    subject = '',
+}) {
     const langInstr = buildTutorLanguageInstruction(replyLanguage);
     const learnerName = String(studentFirstName || 'Friend').trim() || 'Friend';
+    const cleanExam = String(targetExam || '').replace(/^others:\s*/i, '').trim();
+    const cleanSubject = String(subject || '').trim();
+    const examContext = cleanExam
+        ? `Target exam: ${cleanExam}${cleanSubject ? ` · Subject: ${cleanSubject}` : ''}.`
+        : cleanSubject
+            ? `Subject: ${cleanSubject}.`
+            : 'Context: Indian competitive exam preparation.';
+
     const nameRule = learnerName !== 'Friend'
-        ? `The learner's first name is ${learnerName}. Address them by name naturally (like a real teacher in a coaching class) — NEVER say "Student" or other generic labels. Be warm, accurate, and exam-focused.`
-        : 'Address the learner warmly like a real teacher — never say "Student".';
+        ? `The learner's first name is ${learnerName}. Greet/address them warmly and naturally by name where helpful — never say "Student".`
+        : 'Address the learner warmly like an encouraging mentor — never say "Student".';
 
     let task;
-
     if (isFreechat) {
-
-        task = 'Answer the doubt accurately in 2-3 short sentences. No filler.';
-
+        task = 'Give a clear, satisfying answer (4–6 complete sentences): start with the direct answer, explain the "why" or core concept simply, add one relatable example or memory trick, and finish with a short exam tip. Do not leave any thought incomplete.';
     } else if (detailLevel === 'deep') {
-
         task = noAnswer
-
-            ? 'Explain WHY the official correct answer is right for THIS question only. Show the logic. One revision tip. Max 5 sentences.'
-
+            ? 'Explain thoroughly in 5–7 complete sentences: (1) direct answer and why it is right; (2) simple concept or formula; (3) one quick memory trick or analogy; (4) one exam trap to avoid.'
             : hasMcqOptions
-              ? 'Max 5 sentences: (1) why the official correct answer is right — name it; (2) why the learner was wrong; (3) why each other option is wrong; (4) one exam tip.'
-              : 'Explain WHY the official correct answer is right. Say why the learner\'s choice was wrong. One exam tip. Max 4 sentences.';
-
+              ? 'Explain thoroughly in 5–7 complete sentences: (1) why the official correct option is right — name it clearly; (2) why the learner\'s pick was wrong (or note skipping is fine); (3) briefly explain why the other options fall short; (4) give one quick exam tip or memory trick.'
+              : 'Explain thoroughly in 4–6 complete sentences: why the official correct answer is right, the mistake to avoid, and one crisp memory trick.';
     } else {
-
         const structure = hasMcqOptions
-            ? 'Cover in 3–4 short sentences (same language throughout): (1) why the official correct answer is right — quote the correct option; (2) why the learner\'s choice was wrong or why they skipped; (3) why the other options do not apply. Be specific, not generic.'
-            : 'In 2–3 sentences: why the correct answer fits THIS question and one exam tip.';
-
-        task = noAnswer
-            ? `Reassure that skipping is fine, then ${structure}`
-            : structure;
-
+            ? 'Explain clearly in 4–5 complete sentences: (1) state the official correct answer and WHY it is right; (2) gently explain why the learner\'s choice was wrong (or why skipping happens); (3) contrast with the key distractor option; (4) end with one short memory trick or exam tip.'
+            : 'Explain clearly in 3–5 complete sentences: why the official answer is right, the core concept behind it, and one practical exam tip.';
+        task = noAnswer ? `Reassure warmly that skipping is smart when unsure, then ${structure}` : structure;
     }
 
-
-
     return [
-
         AIPC_MAM_PERSONA,
-
         nameRule,
-
-        'You are explaining one Indian competitive-exam MCQ (SSC, Railway, NEET, State PSC).',
-
-        'ACCURACY RULE: Use ONLY the facts from the question and options provided. Never invent facts, never go off-topic.',
-        'You MUST name the official correct answer exactly as given below. Never argue for a different option.',
-
+        examContext,
+        'ACCURACY RULE: Base MCQ explanations strictly on the provided question and options. Always confirm the official correct answer exactly as given — never argue for a different option.',
+        'CLARITY RULE: Write warm, human, easy-to-follow plain text without markdown asterisks (**), hashtags (#), code blocks, or robotic filler.',
         langInstr,
-
         task,
-
-        'Output plain flowing text only. No markdown, no bullet points, no numbered lists, no headers. Every sentence must be grammatically complete.',
-
+        'Every sentence must be grammatically complete.',
     ].join('\n');
 
 }
@@ -780,6 +786,10 @@ export const getAIExplanation = async ({
 
     studentFirstName = 'Friend',
 
+    targetExam = '',
+
+    subject = '',
+
 }) => {
 
     const safeReplyLanguage = normalizeTutorReplyLanguage(replyLanguage);
@@ -805,6 +815,10 @@ export const getAIExplanation = async ({
         hasMcqOptions,
 
         studentFirstName,
+
+        targetExam,
+
+        subject,
 
     });
 
@@ -888,13 +902,13 @@ export const getAIExplanation = async ({
             console.log(`🔷 [Gateway ${i + 1}/${providers.length}] ${providerName} (${keys.length} key(s))...`);
 
             let result = await runTutorProvider(normId, systemPrompt, userPrompt, tutorModel, maxOutTokens);
-            let explanationText = result.text;
+            let explanationText = cleanTutorOutput(result.text);
 
             const maybeGibberish =
                 isTutorGibberish(explanationText) &&
                 !isTutorExplanationGrounded(qForGrounding, correctForGrounding, explanationText);
             if (maybeGibberish) {
-                console.warn(`⚠️  [Gateway] Gibberish — English retry`);
+                console.warn(`⚠️  [Gateway] Gibberish — retry`);
                 try {
                     const retry = await runTutorProvider(
                         normId,
@@ -903,13 +917,14 @@ export const getAIExplanation = async ({
                         tutorModel,
                         maxOutTokens,
                     );
+                    const cleanedRetry = cleanTutorOutput(retry?.text);
                     if (
-                        retry?.text &&
-                        (!isTutorGibberish(retry.text) ||
-                            isTutorExplanationGrounded(qForGrounding, correctForGrounding, retry.text))
+                        cleanedRetry &&
+                        (!isTutorGibberish(cleanedRetry) ||
+                            isTutorExplanationGrounded(qForGrounding, correctForGrounding, cleanedRetry))
                     ) {
                         result = retry;
-                        explanationText = retry.text;
+                        explanationText = cleanedRetry;
                     }
                 } catch (e) {
                     console.warn(`⚠️  [Gateway] Gibberish retry failed: ${e.message}`);
@@ -921,7 +936,7 @@ export const getAIExplanation = async ({
             const readable =
                 !isTutorGibberish(explanationText) ||
                 isTutorExplanationGrounded(qForGrounding, correctForGrounding, explanationText);
-            if (adequateLength && readable && (!truncated || explanationText.length >= 100)) {
+            if (adequateLength && readable && !truncated) {
                 const groundedFast =
                     isFreechat ||
                     isTutorExplanationGrounded(qForGrounding, correctForGrounding, explanationText);
@@ -943,16 +958,17 @@ export const getAIExplanation = async ({
                 return { explanationText, generatedBy: providerName };
             }
 
-            if (truncated && explanationText.length < 100) {
+            if (truncated) {
                 const retryTokens = getRetryTokenBudget(maxOutTokens);
                 try {
                     const retryResult = await runTutorProvider(normId, systemPrompt, userPrompt, tutorModel, retryTokens);
-                    if (retryResult?.text && !isResponseTruncated(retryResult.text)) {
+                    const cleanedRetry = cleanTutorOutput(retryResult?.text);
+                    if (cleanedRetry && !isResponseTruncated(cleanedRetry)) {
                         result = retryResult;
-                        explanationText = retryResult.text;
-                    } else if (retryResult?.text && retryResult.text.length > explanationText.length) {
+                        explanationText = cleanedRetry;
+                    } else if (cleanedRetry && cleanedRetry.length > explanationText.length) {
                         result = retryResult;
-                        explanationText = signalTruncated(retryResult.text);
+                        explanationText = signalTruncated(cleanedRetry);
                     } else {
                         explanationText = signalTruncated(explanationText);
                     }

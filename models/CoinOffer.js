@@ -52,10 +52,18 @@ const CoinOfferSchema = new mongoose.Schema(
       default: null,
     },
 
-    /** Bonus coins on top of goldCoins (e.g. "+50 bonus!"). */
+    /** Bonus Gold coins on top of goldCoins (e.g. "+10 bonus!"). */
     bonusCoins: {
       type: Number,
       default: 0,
+      min: 0,
+    },
+
+    /** Bonus Silver coins gifted alongside this recharge offer. */
+    bonusSilver: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
 
     /** Sort order for the app carousel (lower = shown first). */

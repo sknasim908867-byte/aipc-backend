@@ -307,7 +307,11 @@ export async function upsertSupportCacheEntry(opts) {
                 isProfitDriven,
             },
             $push: {
-                variations: { compressedText: compressed, variationScore: 0 },
+                variations: {
+                    compressedText: compressed,
+                    variationScore: 0,
+                    language: String(opts.language || "English").trim() || "English",
+                },
             },
             $inc: { frequency: 1 },
         },
