@@ -344,7 +344,10 @@ const creatorMembershipSchema = new mongoose.Schema(
     { timestamps: false }
 );
 
+creatorSchema.index({ isActive: 1, approvalStatus: 1, 'ratingStats.average': -1, isVerified: -1 });
 creatorMembershipSchema.index({ creatorId: 1, studentId: 1 }, { unique: true });
+creatorMembershipSchema.index({ creatorId: 1, joinedAt: 1 });
+creatorMembershipSchema.index({ creatorId: 1, joinedAt: -1 });
 creatorMembershipSchema.index({ studentId: 1, joinedAt: -1 });
 
 export const CreatorMembership =

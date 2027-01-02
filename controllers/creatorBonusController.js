@@ -179,7 +179,7 @@ export async function adminAdjustCreatorBonus(req, res) {
 
         // Grant or Revoke monetary bonus
         const amountInr = Number(req.body?.amountInr);
-        if (!Number.isFinite(amountInr) || amountInr <= 0 || amountInr > 500000) {
+        if (!Number.isFinite(amountInr) || amountInr < 1 || amountInr > 500000) {
             return res.status(400).json({
                 success: false,
                 message: 'Bonus amount must be between ₹1 and ₹5,00,000.',
@@ -193,6 +193,12 @@ export async function adminAdjustCreatorBonus(req, res) {
         }
 
         const amountPaise = Math.round(amountInr * 100);
+        if (amountPaise < 100) {
+            return res.status(400).json({
+                success: false,
+                message: 'Minimum bonus adjustment is ₹1.',
+            });
+        }
         let updated = null;
 
         if (action === 'grant') {
@@ -209,21 +215,29 @@ export async function adminAdjustCreatorBonus(req, res) {
                 .select('name channelName creatorCode wallet bonusPaused')
                 .lean();
         } else {
-            // Revoke atomically — prevent negative wallet balance
-            const updateDoc = {
-                $inc: {
-                    'wallet.availablePaise': -amountPaise,
-                    'wallet.totalRewardEarnedPaise': -Math.min(
-                        amountPaise,
-                        Number(existing?.wallet?.totalRewardEarnedPaise || 0)
-                    ),
+            // Revoke atomically with aggregation pipeline — zero race condition or negative counters
+            const setStage = {
+                'wallet.availablePaise': { $subtract: ['$wallet.availablePaise', amountPaise] },
+                'wallet.totalRewardEarnedPaise': {
+                    $max: [0, { $subtract: [{ $ifNull: ['$wallet.totalRewardEarnedPaise', 0] }, amountPaise] }],
                 },
-                $set: { 'wallet.updatedAt': new Date() },
+                'wallet.totalEarnedPaise': {
+                    $max: [0, { $subtract: [{ $ifNull: ['$wallet.totalEarnedPaise', 0] }, amountPaise] }],
+                },
+                'wallet.updatedAt': new Date(),
             };
-            if (tierId) updateDoc.$pull = { 'wallet.claimedTargetIds': tierId };
+            if (tierId) {
+                setStage['wallet.claimedTargetIds'] = {
+                    $filter: {
+                        input: { $ifNull: ['$wallet.claimedTargetIds', []] },
+                        as: 'tid',
+                        cond: { $ne: ['$$tid', tierId] },
+                    },
+                };
+            }
             updated = await Creator.findOneAndUpdate(
                 { _id: creatorId, 'wallet.availablePaise': { $gte: amountPaise } },
-                updateDoc,
+                [{ $set: setStage }],
                 { new: true }
             )
                 .select('name channelName creatorCode wallet bonusPaused')

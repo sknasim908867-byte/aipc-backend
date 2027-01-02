@@ -204,7 +204,7 @@ export async function getCreatorAutomationSegments(creatorId) {
     const [totalMembers, paidEnrollIds, paidLedgerIds, resultStats, activeIds7d] = await Promise.all([
         CreatorMembership.countDocuments({ creatorId: oid }),
         CreatorEnrollment.distinct('userId', { creatorId: oid }),
-        CreatorEarningLedger.distinct('userId', { creatorId: oid }),
+        CreatorEarningLedger.distinct('studentId', { creatorId: oid }),
         CreatorExamResult.aggregate([
             { $match: { creatorId: oid } },
             {
@@ -311,7 +311,7 @@ export async function triggerExamAutomationAction({
         const [allIds, paidEnroll, paidLedger] = await Promise.all([
             CreatorMembership.find({ creatorId: oid }).select('studentId').limit(5000).lean(),
             CreatorEnrollment.distinct('userId', { creatorId: oid }),
-            CreatorEarningLedger.distinct('userId', { creatorId: oid }),
+            CreatorEarningLedger.distinct('studentId', { creatorId: oid }),
         ]);
         const paidSet = new Set([...paidEnroll.map(String), ...paidLedger.map(String)]);
         targetIds =
@@ -377,16 +377,16 @@ export async function triggerExamAutomationAction({
     if (sendPush) {
         const q = await consumePushQuota(creator, config).catch(() => ({ ok: false }));
         if (q?.ok) {
-            pushSent = await dispatchPushToStudentIds({
+            const pushRes = await dispatchPushToStudentIds({
+                creator,
                 studentIds: targetIds.slice(0, 2000),
                 title: tpl.subject,
                 body: applyTemplate(messageBody, { studentName: 'Student', orgName, examTitle: exam.title }),
-                data: {
-                    type: 'creator_exam',
-                    creatorCode: creator.creatorCode || '',
-                    examId: String(exam._id),
-                },
-            }).catch(() => 0);
+                route: `/creators-hub/live-exam?examId=${exam._id}`,
+                type: 'creator_exam',
+                examId: exam._id,
+            }).catch(() => ({ pushSentCount: 0 }));
+            pushSent = Number(pushRes?.pushSentCount || 0);
         }
     }
 
@@ -687,15 +687,18 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
             if (auto.autoInactiveNudge.sendPush) {
                 const q = await consumePushQuota(creator, config).catch(() => ({ ok: false }));
                 if (q?.ok) {
-                    pushed = await dispatchPushToStudentIds({
+                    const pushRes = await dispatchPushToStudentIds({
+                        creator,
                         studentIds: targetIds,
                         title: auto.autoInactiveNudge.subject || 'We miss you in class!',
                         body: applyTemplate(auto.autoInactiveNudge.message, {
                             studentName: 'Student',
                             orgName: creator.channelName || creator.name || 'Institute',
                         }),
-                        data: { type: 'creator_nudge', creatorCode: creator.creatorCode || '' },
-                    }).catch(() => 0);
+                        route: `/creators-hub/hub?code=${creator.creatorCode}`,
+                        type: 'creator_nudge',
+                    }).catch(() => ({ pushSentCount: 0 }));
+                    pushed = Number(pushRes?.pushSentCount || 0);
                 }
             }
         }
@@ -730,7 +733,7 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
         const cutoff = new Date(now.getTime() - minDays * 24 * 60 * 60 * 1000);
         const [paidEnrollIds, paidLedgerIds] = await Promise.all([
             CreatorEnrollment.distinct('userId', { creatorId: creator._id }),
-            CreatorEarningLedger.distinct('userId', { creatorId: creator._id }),
+            CreatorEarningLedger.distinct('studentId', { creatorId: creator._id }),
         ]);
         const paidSet = new Set([...paidEnrollIds.map(String), ...paidLedgerIds.map(String)]);
 
@@ -782,6 +785,23 @@ export async function runCreatorAutomationTick({ onlyCreatorId = null } = {}) {
                 await CreatorMessage.insertMany(docs.slice(i, i + 200), { ordered: false }).catch(() => {});
             }
             sent = docs.length;
+            if (auto.autoFreeToPaidFollowUp.sendPush) {
+                const q = await consumePushQuota(creator, config).catch(() => ({ ok: false }));
+                if (q?.ok) {
+                    const pushRes = await dispatchPushToStudentIds({
+                        creator,
+                        studentIds: targetIds,
+                        title: auto.autoFreeToPaidFollowUp.subject || 'Unlock Full Coaching & Mock Tests',
+                        body: applyTemplate(auto.autoFreeToPaidFollowUp.message, {
+                            studentName: 'Student',
+                            orgName: creator.channelName || creator.name || 'Institute',
+                        }),
+                        route: `/creators-hub/hub?code=${creator.creatorCode}`,
+                        type: 'creator_nudge',
+                    }).catch(() => ({ pushSentCount: 0 }));
+                    pushed = Number(pushRes?.pushSentCount || 0);
+                }
+            }
         }
 
         await CreatorAutomation.updateOne(

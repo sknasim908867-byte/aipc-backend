@@ -130,7 +130,7 @@ export async function getCreatorTracker(req, res) {
                 { $match: { creatorId: oid } },
                 {
                     $group: {
-                        _id: '$userId',
+                        _id: '$studentId',
                         ordersCount: { $sum: 1 },
                         spentPaise: { $sum: '$grossAmountPaise' },
                         items: { $addToSet: '$itemTitle' },
@@ -328,13 +328,10 @@ export async function getCreatorStudentProgress(req, res) {
         const studentId = String(req.params.studentId || '').trim();
         if (!studentId) return res.status(400).json({ success: false, message: 'Invalid student ID.' });
 
-        const [membership, user, results, messages, events, reports, ledgerPurchases, enrollments] = await Promise.all([
+        const [membership, results, messages, events, reports, ledgerPurchases, enrollments] = await Promise.all([
             CreatorMembership.findOne({ creatorId, studentId }).lean(),
-            mongoose.isValidObjectId(studentId)
-                ? User.findById(studentId).select('name email phone photoUrl targetExam targetExams').lean()
-                : null,
             CreatorExamResult.find({ creatorId, studentId })
-                .select('examId examTitle score totalMarks percentage accuracy passed rank totalParticipants timeTakenSeconds submittedAt analytics')
+                .select('examId examTitle studentName studentEmail score totalMarks percentage accuracy passed rank totalParticipants timeTakenSeconds submittedAt analytics')
                 .sort({ submittedAt: -1 })
                 .limit(50)
                 .lean(),
@@ -351,7 +348,7 @@ export async function getCreatorStudentProgress(req, res) {
                 .sort({ createdAt: -1 })
                 .limit(15)
                 .lean(),
-            CreatorEarningLedger.find({ creatorId: oid, userId: studentId })
+            CreatorEarningLedger.find({ creatorId: oid, studentId })
                 .select('orderId itemType itemTitle grossAmountPaise teacherEarningPaise adminVerifyStatus dispatchedStatus createdAt')
                 .sort({ createdAt: -1 })
                 .limit(50)
@@ -364,6 +361,21 @@ export async function getCreatorStudentProgress(req, res) {
                 .lean()
                 .catch(() => []),
         ]);
+
+        // IDOR Guard: only allow teacher to view PII for students linked to THIS teacher
+        const hasRelationship = Boolean(
+            membership || results.length || messages.length || events.length || reports.length || ledgerPurchases.length || enrollments.length
+        );
+        if (!hasRelationship) {
+            return res.status(403).json({
+                success: false,
+                message: 'This student is not enrolled with your institute.',
+            });
+        }
+
+        const user = mongoose.isValidObjectId(studentId)
+            ? await User.findById(studentId).select('name email phone photoUrl targetExam targetExams').lean()
+            : null;
 
         const eventHistory = events.map((ev) => {
             const mine = (ev.rsvps || []).find((r) => r.studentId === studentId);

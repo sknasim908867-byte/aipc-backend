@@ -149,7 +149,7 @@ const creatorActivityAlertSchema = new mongoose.Schema(
         creatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Creator', required: true, index: true },
         type: {
             type: String,
-            enum: ['playlist', 'new_student', 'sale', 'doubt', 'payout', 'milestone', 'kyc', 'settlement', 'report'],
+            enum: ['playlist', 'new_student', 'sale', 'doubt', 'payout', 'milestone', 'kyc', 'settlement', 'report', 'review_moderation'],
             required: true,
             index: true,
         },

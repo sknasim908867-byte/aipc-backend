@@ -543,6 +543,11 @@ export async function updateCreatorProfile(req, res) {
         if (updates.brandColor && !/^#[0-9a-fA-F]{6}$/.test(updates.brandColor)) {
             updates.brandColor = '#6366f1';
         }
+        for (const urlField of ['websiteUrl', 'youtubeUrl', 'telegramUrl', 'avatarUrl', 'whatsappGroupUrl']) {
+            if (updates[urlField] && !/^https?:\/\//i.test(updates[urlField])) {
+                delete updates[urlField];
+            }
+        }
         if (Array.isArray(req.body?.batches)) {
             updates.batches = [...new Set(req.body.batches.map((b) => String(b || '').trim()).filter(Boolean))].slice(0, 30);
         }
@@ -1233,7 +1238,7 @@ export async function getCreatorStudents(req, res) {
                     { $match: { creatorId: oid } },
                     {
                         $group: {
-                            _id: '$userId',
+                            _id: '$studentId',
                             paidOrdersCount: { $sum: 1 },
                             totalSpentPaise: { $sum: '$grossAmountPaise' },
                             items: { $addToSet: '$itemTitle' },
@@ -1483,7 +1488,7 @@ export async function appDiscoverCreators(req, res) {
         const sortBy = String(req.query.sort || 'recommended').trim().toLowerCase();
 
         const [memberships, catalog, myResults, myEnrollments, studentUser] = await Promise.all([
-            CreatorMembership.find({ studentId }).sort({ joinedAt: -1 }).lean(),
+            CreatorMembership.find({ studentId }).sort({ joinedAt: -1 }).limit(200).lean(),
             getCachedDiscoverCatalog(),
             CreatorExamResult.find({ studentId })
                 .select('examId creatorId creatorCode creatorBranding examTitle score totalMarks percentage rank totalParticipants submittedAt')
@@ -1491,7 +1496,7 @@ export async function appDiscoverCreators(req, res) {
                 .sort({ submittedAt: -1 })
                 .limit(15)
                 .lean(),
-            CreatorEnrollment.find({ userId: studentId }).select('itemType itemId').lean(),
+            CreatorEnrollment.find({ userId: studentId }).select('itemType itemId').limit(500).lean(),
             mongoose.isValidObjectId(studentId)
                 ? User.findById(studentId)
                       .select('targetExams profile.targetExam preferredLanguage appLanguage userPsychology.weakSubjects')
@@ -1824,10 +1829,12 @@ export async function appGetCreatorHubDetail(req, res) {
             })
                 .select('-questions')
                 .sort({ createdAt: -1 })
+                .limit(100)
                 .lean(),
             CreatorExamResult.find({ creatorId: creator._id, studentId })
                 .select('examId score totalMarks percentage rank totalParticipants submittedAt')
                 .sort({ submittedAt: -1 })
+                .limit(200)
                 .lean(),
             CreatorMembership.exists({ creatorId: creator._id, studentId }),
             CreatorAnnouncement.find({ creatorId: creator._id })
@@ -1836,13 +1843,16 @@ export async function appGetCreatorHubDetail(req, res) {
                 .lean(),
             CreatorEnrollment.find({ userId: studentId, creatorId: creator._id, itemType: 'exam' })
                 .select('itemId')
+                .limit(500)
                 .lean(),
             CreatorReview.find({ creatorId: creator._id, status: { $in: ['visible', 'flagged'] } })
-                .select('-flagRequests.reporterId')
+                .select('-flagRequests -moderatedBy')
                 .sort({ createdAt: -1 })
                 .limit(3)
                 .lean(),
-            CreatorReview.findOne({ creatorId: creator._id, userId: studentId, targetType: 'creator', targetId: null }).lean(),
+            CreatorReview.findOne({ creatorId: creator._id, userId: studentId, targetType: 'creator', targetId: null })
+                .select('-flagRequests -moderatedBy -adminNote')
+                .lean(),
         ]);
 
         const enrolledExamIds = new Set(examEnrollments.map((e) => String(e.itemId)));
@@ -1874,8 +1884,8 @@ export async function appGetCreatorHubDetail(req, res) {
             isJoined: Boolean(membership),
             canReview: Boolean(membership || myResults.length > 0 || examEnrollments.length > 0),
             ratingStats: creator.ratingStats || { average: 0, count: 0, distribution: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
-            topReviews: topReviews.map((r) => ({ ...r, flagRequests: undefined, isMine: String(r.userId) === studentId })),
-            myReview,
+            topReviews: topReviews.map((r) => ({ ...r, isMine: String(r.userId) === studentId, userId: undefined })),
+            myReview: myReview ? { ...myReview, isMine: true, userId: undefined } : null,
             exams: enrichedExams,
             announcements,
         });

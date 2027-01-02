@@ -76,31 +76,92 @@ export async function recalculateCreatorRatingStats(creatorId) {
     return stats;
 }
 
-async function resolveTargetTitle(targetType, targetId, creator) {
-    if (targetType === 'creator' || !targetId || !mongoose.isValidObjectId(targetId)) {
-        return creator?.channelName || creator?.name || '';
+async function resolveAndVerifyTarget(targetType, targetId, creator) {
+    if (targetType === 'creator') {
+        return { ok: true, title: creator?.channelName || creator?.name || '' };
     }
-    try {
-        if (targetType === 'exam') {
-            const doc = await CreatorExam.findById(targetId).select('title').lean();
-            return doc?.title || '';
-        }
-        if (targetType === 'playlist') {
-            const doc = await TeacherPlaylist.findById(targetId).select('title').lean();
-            return doc?.title || '';
-        }
-        if (targetType === 'class') {
-            const doc = await CreatorClass.findById(targetId).select('title').lean();
-            return doc?.title || '';
-        }
-        if (targetType === 'material') {
-            const doc = await CreatorMaterial.findById(targetId).select('title').lean();
-            return doc?.title || '';
-        }
-    } catch {
-        // non-blocking
+    if (!targetId || !mongoose.isValidObjectId(targetId)) {
+        return { ok: false, message: 'A valid targetId belonging to this teacher is required.' };
     }
-    return '';
+    const creatorId = creator?._id;
+    let doc = null;
+    if (targetType === 'exam') {
+        doc = await CreatorExam.findOne({ _id: targetId, creatorId }).select('title').lean();
+    } else if (targetType === 'playlist') {
+        doc = await TeacherPlaylist.findOne({ _id: targetId, creatorId }).select('title').lean();
+    } else if (targetType === 'class') {
+        doc = await CreatorClass.findOne({ _id: targetId, creatorId }).select('title').lean();
+    } else if (targetType === 'material') {
+        doc = await CreatorMaterial.findOne({ _id: targetId, creatorId }).select('title').lean();
+    }
+    if (!doc) {
+        return { ok: false, message: `Selected ${targetType} was not found under this teacher.` };
+    }
+    return { ok: true, title: doc.title || '' };
+}
+
+function sanitizeReviewForStudent(doc, userId) {
+    if (!doc) return null;
+    const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+    const flags = Array.isArray(obj.flagRequests) ? obj.flagRequests : [];
+    const isMine = Boolean(userId && String(obj.userId) === String(userId));
+    return {
+        _id: obj._id,
+        creatorId: obj.creatorId,
+        creatorCode: obj.creatorCode,
+        reviewerName: obj.reviewerName,
+        reviewerPhoto: obj.reviewerPhoto,
+        targetType: obj.targetType,
+        targetId: obj.targetId,
+        targetTitle: obj.targetTitle,
+        rating: obj.rating,
+        comment: obj.comment,
+        isVerifiedMember: Boolean(obj.isVerifiedMember),
+        isVerifiedBuyer: Boolean(obj.isVerifiedBuyer),
+        editCount: Number(obj.editCount || 0),
+        editedAt: obj.editedAt || null,
+        teacherReply: obj.teacherReply || null,
+        status: obj.status,
+        createdAt: obj.createdAt,
+        updatedAt: obj.updatedAt,
+        isMine,
+        flagCount: flags.length,
+        myFlagSubmitted: Boolean(
+            userId && flags.some((f) => f.reporterRole === 'student' && String(f.reporterId) === String(userId))
+        ),
+    };
+}
+
+function sanitizeReviewForTeacher(doc, creatorId) {
+    if (!doc) return null;
+    const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+    const flags = Array.isArray(obj.flagRequests) ? obj.flagRequests : [];
+    return {
+        _id: obj._id,
+        creatorId: obj.creatorId,
+        creatorCode: obj.creatorCode,
+        reviewerName: obj.reviewerName,
+        reviewerPhoto: obj.reviewerPhoto,
+        targetType: obj.targetType,
+        targetId: obj.targetId,
+        targetTitle: obj.targetTitle,
+        rating: obj.rating,
+        comment: obj.comment,
+        isVerifiedMember: Boolean(obj.isVerifiedMember),
+        isVerifiedBuyer: Boolean(obj.isVerifiedBuyer),
+        editCount: Number(obj.editCount || 0),
+        editedAt: obj.editedAt || null,
+        teacherReply: obj.teacherReply || null,
+        status: obj.status,
+        adminNote: obj.adminNote || '',
+        moderatedAt: obj.moderatedAt || null,
+        createdAt: obj.createdAt,
+        updatedAt: obj.updatedAt,
+        flagCount: flags.length,
+        myFlagSubmitted: Boolean(
+            creatorId && flags.some((f) => f.reporterRole === 'teacher' && String(f.reporterId) === String(creatorId))
+        ),
+    };
 }
 
 function formatReviewerInfo(user) {
@@ -125,10 +186,10 @@ export async function appUpsertReview(req, res) {
         const rawTargetType = String(req.body?.targetType || 'creator').trim().toLowerCase();
         const targetType = VALID_TARGET_TYPES.has(rawTargetType) ? rawTargetType : 'creator';
         const rawTargetId = req.body?.targetId ? String(req.body.targetId).trim() : '';
-        const targetId =
-            targetType !== 'creator' && rawTargetId && mongoose.isValidObjectId(rawTargetId)
-                ? new mongoose.Types.ObjectId(rawTargetId)
-                : null;
+        if (targetType !== 'creator' && (!rawTargetId || !mongoose.isValidObjectId(rawTargetId))) {
+            return res.status(400).json({ success: false, message: `Valid targetId is required for ${targetType} reviews.` });
+        }
+        const targetId = targetType !== 'creator' ? new mongoose.Types.ObjectId(rawTargetId) : null;
 
         const rating = Number(req.body?.rating);
         if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
@@ -164,7 +225,11 @@ export async function appUpsertReview(req, res) {
         const isVerifiedMember = Boolean(isMember || hasAttempt);
         const isVerifiedBuyer = Boolean(hasPaidOrder);
         const { name: reviewerName, photo: reviewerPhoto } = formatReviewerInfo(req.user);
-        const targetTitle = await resolveTargetTitle(targetType, targetId, creator);
+        const targetCheck = await resolveAndVerifyTarget(targetType, targetId, creator);
+        if (!targetCheck.ok) {
+            return res.status(404).json({ success: false, message: targetCheck.message });
+        }
+        const targetTitle = targetCheck.title;
 
         const filter = { userId, creatorId: creator._id, targetType, targetId };
         const existing = await CreatorReview.findOne(filter);
@@ -216,7 +281,7 @@ export async function appUpsertReview(req, res) {
             message: isEdit
                 ? 'Your review has been updated!'
                 : 'Thank you for rating! Your verified review is now live.',
-            review,
+            review: sanitizeReviewForStudent(review, userId),
             ratingStats,
         });
     } catch (err) {
@@ -284,15 +349,7 @@ export async function appGetCreatorReviews(req, res) {
             userId ? CreatorOrder.exists({ creatorId: creator._id, userId, status: 'paid' }) : false,
         ]);
 
-        const sanitized = reviews.map((r) => ({
-            ...r,
-            isMine: userId && String(r.userId) === userId,
-            flagCount: Array.isArray(r.flagRequests) ? r.flagRequests.length : 0,
-            myFlagSubmitted: Boolean(
-                userId && (r.flagRequests || []).some((f) => f.reporterRole === 'student' && String(f.reporterId) === userId)
-            ),
-            flagRequests: undefined,
-        }));
+        const sanitized = reviews.map((r) => sanitizeReviewForStudent(r, userId));
 
         const summary = creator.ratingStats && creator.ratingStats.count >= 0
             ? {
@@ -312,7 +369,7 @@ export async function appGetCreatorReviews(req, res) {
             success: true,
             summary,
             reviews: sanitized,
-            myReview,
+            myReview: sanitizeReviewForStudent(myReview, userId),
             canReview: Boolean(canMember || canAttempt || canEnroll || canBuy),
             pagination: {
                 page,
@@ -335,41 +392,66 @@ export async function appFlagReview(req, res) {
             return res.status(400).json({ success: false, message: 'Invalid review ID.' });
         }
 
-        const review = await CreatorReview.findById(reviewId);
-        if (!review || review.status === 'hidden') {
+        const existing = await CreatorReview.findById(reviewId).select('_id creatorId status userId').lean();
+        if (!existing || existing.status === 'hidden') {
             return res.status(404).json({ success: false, message: 'Review not found.' });
+        }
+
+        // Require relationship with the coaching center OR being the review author to prevent flag raids
+        const isAuthor = String(existing.userId) === userId;
+        if (!isAuthor) {
+            const [isMember, hasAttempt, hasEnroll] = await Promise.all([
+                CreatorMembership.exists({ creatorId: existing.creatorId, studentId: userId }),
+                CreatorExamResult.exists({ creatorId: existing.creatorId, studentId: userId }),
+                CreatorEnrollment.exists({ creatorId: existing.creatorId, userId }),
+            ]);
+            if (!isMember && !hasAttempt && !hasEnroll) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Only enrolled students or the review author can flag a review for Admin verification.',
+                });
+            }
         }
 
         const rawReason = String(req.body?.reason || 'wrong_rating').trim();
         const reason = VALID_FLAG_REASONS.has(rawReason) ? rawReason : 'other';
         const details = String(req.body?.details || '').trim().slice(0, 600);
+        const { name } = formatReviewerInfo(req.user);
 
-        const alreadyFlagged = (review.flagRequests || []).some(
-            (f) => f.reporterRole === 'student' && String(f.reporterId) === userId
-        );
-        if (alreadyFlagged) {
+        // Atomic push prevents duplicate flags on concurrent submits
+        const updated = await CreatorReview.findOneAndUpdate(
+            {
+                _id: reviewId,
+                status: { $ne: 'hidden' },
+                flagRequests: { $not: { $elemMatch: { reporterRole: 'student', reporterId: userId } } },
+            },
+            {
+                $push: {
+                    flagRequests: {
+                        reporterRole: 'student',
+                        reporterId: userId,
+                        reporterName: name,
+                        reason,
+                        details,
+                        createdAt: new Date(),
+                    },
+                },
+                $set: { status: 'flagged' },
+            },
+            { new: true }
+        ).select('status').lean();
+
+        if (!updated) {
             return res.status(409).json({
                 success: false,
                 message: 'You have already applied to Admin to review this rating.',
             });
         }
 
-        const { name } = formatReviewerInfo(req.user);
-        review.flagRequests.push({
-            reporterRole: 'student',
-            reporterId: userId,
-            reporterName: name,
-            reason,
-            details,
-            createdAt: new Date(),
-        });
-        if (review.status === 'visible') review.status = 'flagged';
-        await review.save();
-
         return res.json({
             success: true,
             message: 'Request submitted to AIPC Admin. Our moderation team will verify and take action.',
-            status: review.status,
+            status: updated.status,
         });
     } catch (err) {
         console.error('❌ [APP FLAG REVIEW] error:', err);
@@ -426,7 +508,7 @@ export async function teacherGetReviews(req, res) {
         return res.json({
             success: true,
             summary: { ...summary, flaggedCount, hiddenCount },
-            reviews,
+            reviews: reviews.map((r) => sanitizeReviewForTeacher(r, creatorId)),
             pagination: {
                 page,
                 limit,
@@ -468,7 +550,7 @@ export async function teacherReplyReview(req, res) {
         if (!review) {
             return res.status(404).json({ success: false, message: 'Review not found.' });
         }
-        return res.json({ success: true, message: 'Reply published!', review });
+        return res.json({ success: true, message: 'Reply published!', review: sanitizeReviewForTeacher(review, req.creator._id) });
     } catch (err) {
         return res.status(500).json({ success: false, message: 'Failed to post reply.' });
     }
@@ -480,11 +562,11 @@ export async function teacherFlagReview(req, res) {
         if (!mongoose.isValidObjectId(reviewId)) {
             return res.status(400).json({ success: false, message: 'Invalid review ID.' });
         }
-        const review = await CreatorReview.findOne({ _id: reviewId, creatorId: req.creator._id });
-        if (!review) {
+        const existing = await CreatorReview.findOne({ _id: reviewId, creatorId: req.creator._id }).select('status').lean();
+        if (!existing) {
             return res.status(404).json({ success: false, message: 'Review not found.' });
         }
-        if (review.status === 'hidden') {
+        if (existing.status === 'hidden') {
             return res.status(400).json({ success: false, message: 'This review is already hidden by Admin.' });
         }
 
@@ -499,31 +581,40 @@ export async function teacherFlagReview(req, res) {
         }
 
         const reporterId = String(req.creator._id);
-        const alreadyFlagged = (review.flagRequests || []).some(
-            (f) => f.reporterRole === 'teacher' && String(f.reporterId) === reporterId
-        );
-        if (alreadyFlagged) {
+        const updated = await CreatorReview.findOneAndUpdate(
+            {
+                _id: reviewId,
+                creatorId: req.creator._id,
+                status: { $ne: 'hidden' },
+                flagRequests: { $not: { $elemMatch: { reporterRole: 'teacher', reporterId } } },
+            },
+            {
+                $push: {
+                    flagRequests: {
+                        reporterRole: 'teacher',
+                        reporterId,
+                        reporterName: req.creator.channelName || req.creator.name || 'Teacher',
+                        reason,
+                        details,
+                        createdAt: new Date(),
+                    },
+                },
+                $set: { status: 'flagged' },
+            },
+            { new: true }
+        ).lean();
+
+        if (!updated) {
             return res.status(409).json({
                 success: false,
                 message: 'Removal request for this review is already pending with Admin.',
             });
         }
 
-        review.flagRequests.push({
-            reporterRole: 'teacher',
-            reporterId,
-            reporterName: req.creator.channelName || req.creator.name || 'Teacher',
-            reason,
-            details,
-            createdAt: new Date(),
-        });
-        review.status = 'flagged';
-        await review.save();
-
         return res.json({
             success: true,
             message: 'Dispute submitted to AIPC Admin for removal verification.',
-            review,
+            review: sanitizeReviewForTeacher(updated, req.creator._id),
         });
     } catch (err) {
         console.error('❌ [TEACHER FLAG REVIEW] error:', err);
